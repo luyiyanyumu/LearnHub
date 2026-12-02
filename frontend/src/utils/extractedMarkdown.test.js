@@ -5,9 +5,9 @@ import { extractedAssetUrl, extractedBlockAssetUrl, extractedImageDimensions, re
 
 const hash = 'b'.repeat(64), revision = 'a'.repeat(64)
 const artifact = { fileId: 41, sourceSha256: revision, assets: [{ name: `${hash}.png`, mediaType: 'image/png', sha256: hash, bytes: 512 }] }
-function render(source, changes = {}) {
+function render(source, changes = {}, options) {
   const document = domino.createWindow().document
-  const result = renderExtractedMarkdown(source, { ...artifact, ...changes }, document)
+  const result = renderExtractedMarkdown(source, { ...artifact, ...changes }, document, options)
   const root = document.createElement('div')
   root.innerHTML = result.html
   return { ...result, root }
@@ -20,6 +20,45 @@ test('structured Markdown preserves headings, lists, tables, code and validated 
   assert.ok(output.root.querySelector('table math'))
   assert.ok(output.root.querySelector('mfrac'))
   assert.match(output.root.querySelector('pre code').textContent, /\$5/)
+  assert.deepEqual(output.errors, [])
+})
+
+test('structured Markdown renders formulas after the former document-wide limit', () => {
+  const output = render(`${'合成 $x^2$\n\n'.repeat(1000)}最后一项 $y^3$`)
+  assert.equal(output.root.querySelectorAll('math').length, 1001)
+  assert.deepEqual(output.errors, [])
+})
+
+test('pipe and merged tables scroll independently with surrounding structured content', () => {
+  const source = [
+    '3. **合成步骤**\n   - 子项',
+    '> 样例解释[^note]',
+    '| 变量 | 含义 |\n| --- | ---: |\n| `total` | $x_1$ |',
+    '<table><tr><th colspan="2">合成记录</th></tr><tr><td rowspan="2">分组</td><td>第一行<br>第二行</td></tr><tr><td>~~旧值~~</td></tr></table>',
+    '---',
+    '[^note]: 脚注合成内容。',
+  ].join('\n\n')
+  const output = render(source)
+  const regions = Array.from(output.root.querySelectorAll('.structured-table-scroll'))
+  assert.equal(regions.length, 2)
+  for (const region of regions) {
+    assert.equal(region.getAttribute('role'), 'region')
+    assert.equal(region.getAttribute('aria-label'), '表格')
+    assert.equal(region.getAttribute('tabindex'), '0')
+    assert.equal(region.firstElementChild.tagName, 'TABLE')
+  }
+  assert.equal(regions[0].querySelector('thead th').textContent, '变量')
+  assert.equal(regions[0].querySelector('tbody code').textContent, 'total')
+  assert.ok(regions[0].querySelector('tbody math'))
+  assert.equal(regions[1].querySelector('th').getAttribute('colspan'), '2')
+  assert.equal(regions[1].querySelector('td').getAttribute('rowspan'), '2')
+  assert.ok(regions[1].querySelector('td br'))
+  assert.equal(regions[1].querySelector('td s').textContent, '旧值')
+  assert.equal(output.root.querySelector('ol').getAttribute('start'), '3')
+  assert.equal(output.root.querySelector('ol li ul li').textContent, '子项')
+  assert.ok(output.root.querySelector('blockquote .footnote-ref'))
+  assert.match(output.root.querySelector('.footnote-item').textContent, /脚注合成内容/)
+  assert.ok(output.root.querySelector('.structured-table-scroll + hr'))
   assert.deepEqual(output.errors, [])
 })
 
@@ -126,10 +165,82 @@ test('nested tables, incomplete HTML and code fences preserve adjacent document 
   assert.match(code.root.querySelector('code').textContent, /<table>/)
 })
 
+test('recognized Java, HTML and SQL remain literal code with their original indentation', () => {
+  const samples = [
+    ['java', '    List<String> items = List.of("原样");\n\treturn items.size() > 0;\n'],
+    ['html', '  <script type="text/plain">合成示例</script>\n    <img src="https://example.invalid/fixture.png" alt="合成图片">\n'],
+    ['sql', '    SELECT sku\n      FROM products\n    WHERE enabled = 1;\n'],
+  ]
+  const source = samples.map(([language, code]) => '```' + language + '\n' + code + '```').join('\n\n')
+  const output = render(source)
+  const blocks = Array.from(output.root.querySelectorAll('pre code'))
+  assert.deepEqual(blocks.map(block => [block.className, block.textContent]),
+    samples.map(([language, code]) => [`language-${language}`, code]))
+  assert.equal(output.root.querySelectorAll('script,img,a').length, 0)
+  assert.equal(output.blockedImages, 0)
+  assert.deepEqual(output.errors, [])
+})
+
 function reviewBlock(source, text, changes = {}) {
   return { id: 'review-1', page: 1, type: 'text', quality: 'low_confidence', indexed: false,
     markdown: text, markdownStart: source.indexOf(text), markdownEnd: source.indexOf(text) + text.length, ...changes }
 }
+
+test('standalone figures pair their original image with the exact saved question span', () => {
+  const firstImage = `<img src="assets/${hash}.png" width="360" height="120" alt="合成图">`
+  const secondImage = `![旧图](assets/${hash}.png)`
+  const question = '已知 $x_1=3$，求结果。\n\n- 计算数值\n- 写出推导'
+  const pair = `${firstImage}\n\n${question}`
+  const source = `${pair}\n\n普通正文。\n\n${secondImage}\n\n## 清洗后的下一节`
+  const blocks = [
+    reviewBlock(source, pair, { id: 'pair', type: 'figure', quality: 'accepted', indexed: true,
+      src: `assets/${hash}.png`, presentation: { placement: 'block', questionText: question } }),
+    reviewBlock(source, secondImage, { id: 'old', type: 'figure', quality: 'non_text', src: `assets/${hash}.png` }),
+  ]
+  const output = render(source, { pages: [{ page: 1, blocks }] }, { figureQuestions: true })
+  const cards = output.root.querySelectorAll('.structured-figure')
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].children[0].className, 'structured-figure-image')
+  assert.equal(cards[0].children[1].className, 'structured-figure-question')
+  assert.equal(cards[0].querySelector('img').getAttribute('width'), '360')
+  assert.equal(cards[0].querySelectorAll('figcaption li').length, 2)
+  assert.ok(cards[0].querySelector('figcaption math'))
+  assert.match(cards[0].textContent, /写出推导/)
+  assert.doesNotMatch(cards[0].textContent, /普通正文/)
+  const original = output.root.querySelector('img[alt="旧图"]')
+  assert.equal(original.parentElement.tagName, 'P')
+  assert.equal(original.parentElement.nextElementSibling.tagName, 'H2')
+  assert.doesNotMatch(output.root.textContent, /未提取到图内题目/)
+  assert.equal(output.root.querySelectorAll('img').length, 2)
+  assert.equal(render(source, { pages: [{ page: 1, blocks }] }).root.querySelectorAll('figure').length, 0)
+})
+
+test('figure questions leave stale spans, formula crops, inline images and unbound assets untouched', () => {
+  const image = `![合成图](assets/${hash}.png)`
+  const source = `${image}\n\n安全问题`
+  const metadata = { id: 'choice', type: 'figure', quality: 'accepted', src: `assets/${hash}.png`,
+    presentation: { placement: 'block', questionText: '<img src="https://example.invalid/fixture.png">' } }
+  const block = reviewBlock(source, source, metadata)
+  const view = (value, changes = {}, markdown = source) =>
+    render(markdown, { ...changes, pages: [{ page: 1, blocks: [value] }] }, { figureQuestions: true }).root
+
+  const valid = view(block)
+  assert.equal(valid.querySelector('figcaption').textContent.trim(), '安全问题')
+  assert.equal(valid.querySelectorAll('img').length, 1)
+  assert.equal(valid.querySelectorAll('[src^="https:"]').length, 0)
+  for (const changes of [
+    { markdownEnd: block.markdownEnd - 1 },
+    { type: 'formula' },
+    { presentation: { ...metadata.presentation, placement: 'inline' } },
+    { src: 'https://example.invalid/fixture.png' },
+  ]) assert.equal(view({ ...block, ...changes }).querySelectorAll('figure').length, 0)
+  assert.equal(view(block, { assets: [] }).querySelectorAll('figure,img').length, 0)
+
+  const nested = `<table><tr><td>${image}</td></tr></table>\n\n安全问题`
+  assert.equal(view(reviewBlock(nested, nested, metadata), {}, nested).querySelectorAll('figure').length, 0)
+  const inline = `前文 ${image} 后文。\n\n安全问题`
+  assert.equal(view(reviewBlock(inline, inline, metadata), {}, inline).querySelectorAll('figure').length, 0)
+})
 
 test('review marks remain adjacent to exact selected-artifact blocks without splitting tables or math', () => {
   const table = '|合成值|说明|\n|---|---|\n|$x_1$|待核对文字|'
@@ -149,17 +260,38 @@ test('review marks remain adjacent to exact selected-artifact blocks without spl
   assert.equal(buttons[0].getAttribute('data-review-block'), 'table-1')
   assert.equal(buttons[0].getAttribute('data-source-revision'), revision)
   assert.match(buttons[1].textContent, /待核对：公式转写/)
-  assert.equal(buttons[0].parentNode.nextElementSibling.tagName, 'TABLE')
+  const reviewedTableRegion = buttons[0].parentNode.nextElementSibling
+  assert.ok(reviewedTableRegion.classList.contains('structured-table-scroll'))
+  assert.equal(reviewedTableRegion.querySelector('table').tagName, 'TABLE')
   assert.match(output.root.textContent, /可靠结尾/)
 })
 
 test('review marks reject stale ranges and unbound artifacts and do not label intentional exclusions', () => {
   const source = '合成前文。\n\n可靠正文。'
   for (const changes of [{ markdown: '不同版本' }, { markdownStart: -1 }, { markdownEnd: 999 },
-    { quality: 'page_furniture' }, { quality: 'non_text' }, { quality: 'superseded_by_formula' }]) {
+    { quality: 'page_furniture' }, { quality: 'non_text' }, { quality: 'superseded_by_formula' }, { quality: 'review_decorative' },
+    { quality: 'review_in_original_image' }]) {
     assert.equal(render(source, { pages: [{ page: 1, blocks: [reviewBlock(source, '可靠正文。', changes)] }] }).reviewCount, 0)
   }
   assert.equal(render(source, { sourceSha256: '', pages: [{ page: 1, blocks: [reviewBlock(source, '可靠正文。')] }] }).reviewCount, 0)
+})
+
+test('plain images with a retained original show without review notices while doubtful evidence is still marked', () => {
+  const source = `![合成原图](assets/${hash}.png)`
+  const block = reviewBlock(source, source, { id: 'photo', type: 'figure', src: `assets/${hash}.png` })
+  const view = (changes = {}, artifactChanges = {}) =>
+    render(source, { ...artifactChanges, pages: [{ page: 1, blocks: [{ ...block, ...changes }] }] }, { figureQuestions: true })
+  for (const quality of ['non_text', 'vision_unavailable', 'vision_uncertain', 'pending', 'failed']) {
+    const output = view({ quality })
+    assert.equal(output.reviewCount, 0)
+    assert.equal(output.root.querySelectorAll('img').length, 1)
+    assert.equal(output.root.querySelectorAll('figure, figcaption').length, 0)
+  }
+  const unsupported = view({ quality: 'non_text' }, { assets: [] })
+  assert.equal(unsupported.reviewItems[0].label, '原图不可用')
+  assert.equal(unsupported.root.querySelectorAll('img').length, 0)
+  for (const extra of [{ rawText: '合成文字' }, { presentation: { questionText: '合成问题' } }, { latexStatus: 'needs_review' }])
+    assert.equal(view({ quality: 'vision_uncertain', ...extra }).reviewCount, 1)
 })
 
 test('hidden image scan review is marked at the source image and attributes stay escaped', () => {

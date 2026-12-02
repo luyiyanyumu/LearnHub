@@ -154,16 +154,25 @@ class AgentToolRetrievalTest {
     }
 
     @Test
-    void oversizedToolEvidenceSkipsTheWholeCheckButKeepsAnswerAndReferences() throws Exception {
-        String body = "证".repeat(RetrievalContextService.TOTAL_CHARS + 1) + "末尾的工具证据";
+    void oversizedToolEvidenceChecksEveryBatchAndKeepsAnswerAndReferences() throws Exception {
+        String tail = "末尾的工具证据";
+        String body = "证".repeat(RetrievalContextService.TOTAL_CHARS + 1) + tail;
         when(notes.detail(11L)).thenReturn(note(11, body));
         configureConversation(initialContext(), "get_note", Map.of("note_id", 11));
+        when(grounding.checkBatches(eq(QUESTION), anyList(), eq(ANSWER), any(Duration.class), any())).thenReturn(
+                new GroundingService.Result(true, true, List.of(), "分批核对完成", body.length()));
 
         AiChatVO reply = chat();
 
         assertEquals(ANSWER, reply.getReply());
-        assertSkipped(reply);
-        assertTrue(String.valueOf(reply.getGrounding().get("note")).contains("预算"));
+        assertEquals(true, reply.getGrounding().get("checked"));
+        assertEquals("分批核对完成", reply.getGrounding().get("note"));
+        ArgumentCaptor<List<String>> evidence = ArgumentCaptor.captor();
+        verify(grounding).checkBatches(eq(QUESTION), evidence.capture(), eq(ANSWER), any(Duration.class), any());
+        assertTrue(evidence.getValue().size() > 1);
+        assertTrue(evidence.getValue().stream().allMatch(batch -> batch.length() <= RetrievalContextService.TOTAL_CHARS));
+        assertTrue(evidence.getValue().getFirst().contains(INITIAL));
+        assertTrue(evidence.getValue().getLast().contains(tail));
         verify(grounding, never()).check(anyString(), anyString(), anyString());
         assertToolReference(reply, "note", 11);
         assertEquals(2, reply.getRetrieved().size());

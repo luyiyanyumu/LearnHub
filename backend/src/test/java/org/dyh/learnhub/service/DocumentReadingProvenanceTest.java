@@ -1,5 +1,9 @@
 package org.dyh.learnhub.service;
 
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.dyh.learnhub.entity.FileInfo;
 import org.dyh.learnhub.mapper.FileInfoMapper;
 import org.junit.jupiter.api.AfterEach;
@@ -10,6 +14,7 @@ import javax.imageio.ImageIO;
 import javax.imageio.IIOImage;
 import java.awt.Color;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -80,5 +85,63 @@ class DocumentReadingProvenanceTest {
         assertEquals(Color.BLUE.getRGB(),rendered.getRGB(20,20));
         assertThrows(IllegalArgumentException.class,() -> files.extractionPageImage(61L,3,revision));
         assertThrows(IllegalArgumentException.class,() -> files.extractionPageImage(61L,2,"a".repeat(64)));
+        var crop = ImageIO.read(new ByteArrayInputStream(files.extractionBlockImage(61L, 2, "p2-b1", revision, "published", null)));
+        assertEquals(60, crop.getWidth());
+        assertEquals(70, crop.getHeight());
+        assertEquals(Color.BLUE.getRGB(), crop.getRGB(20, 20));
+    }
+
+    @Test void originalCropUsesOnlyTheSelectedVersionAndSavedPhysicalLocation() throws Exception {
+        info.setExt("pdf"); info.setStoreName("synthetic.pdf"); source = work.resolve("uploads/synthetic.pdf");
+        try (var pdf = new PDDocument()) {
+            var page = new PDPage(new PDRectangle(120, 140));
+            pdf.addPage(page);
+            try (var content = new PDPageContentStream(pdf, page)) {
+                content.setNonStrokingColor(Color.RED);
+                content.addRect(0, 0, 60, 140);
+                content.fill();
+                content.setNonStrokingColor(Color.BLUE);
+                content.addRect(60, 0, 60, 140);
+                content.fill();
+            }
+            pdf.save(source.toFile());
+        }
+        String revision = save(List.of(reviewPage(new double[]{20, 25, 32, 45})));
+        var store = new DocumentExtractionStore();
+        var candidate = DocumentMarkdownWriter.render(new DocumentIngestionService.Extraction("ok", "", 0, null, revision,
+                DocumentIngestionService.STRUCTURED_PIPELINE_VERSION, List.of(reviewPage(new double[]{90, 25, 108, 45})),
+                new DocumentIngestionService.QualityReport(1, 1, 1, 0, null, List.of(), false, false)));
+        store.savePendingScan(61L, source, candidate);
+        String artifact = store.artifactRevision(candidate);
+        Path derived = work.resolve("uploads/.derived/61");
+        try (var beforeFiles = Files.list(derived)) {
+            var before = beforeFiles.sorted().toList();
+            var published = ImageIO.read(new ByteArrayInputStream(files.extractionBlockImage(61L, 1, "p1-formula", revision, "published", null)));
+            var pending = ImageIO.read(new ByteArrayInputStream(files.extractionBlockImage(61L, 1, "p1-formula", revision, "candidate", artifact)));
+            assertEquals(Color.RED.getRGB(), published.getRGB(published.getWidth() / 2, published.getHeight() / 2));
+            assertEquals(Color.BLUE.getRGB(), pending.getRGB(pending.getWidth() / 2, pending.getHeight() / 2));
+            assertTrue(published.getWidth() > 12 * 300 / 72, "A margin should include the adjacent source context");
+            var fullPage = ImageIO.read(new ByteArrayInputStream(files.extractionPageImage(61L, 1, revision)));
+            assertEquals(Color.RED.getRGB(), fullPage.getRGB(fullPage.getWidth() / 4, fullPage.getHeight() / 2));
+            assertEquals(Color.BLUE.getRGB(), fullPage.getRGB(fullPage.getWidth() * 3 / 4, fullPage.getHeight() / 2));
+            try (var after = Files.list(derived)) { assertEquals(before, after.sorted().toList(), "Preview must not persist a crop"); }
+        }
+        assertThrows(IllegalArgumentException.class, () -> files.extractionPageImage(61L, 1, null));
+        assertThrows(IllegalArgumentException.class, () -> files.extractionPageImage(61L, 1, "f".repeat(64)));
+        assertThrows(IllegalArgumentException.class, () -> files.extractionBlockImage(61L, 2, "p1-formula", revision, "published", null));
+        assertThrows(IllegalArgumentException.class, () -> files.extractionBlockImage(61L, 1, "missing", revision, "published", null));
+        assertThrows(IllegalArgumentException.class, () -> files.extractionBlockImage(61L, 1, "p1-formula", revision, "latest", null));
+        assertThrows(IllegalStateException.class, () -> files.extractionBlockImage(61L, 1, "p1-formula", revision, "candidate", "f".repeat(64)));
+        assertThrows(IllegalStateException.class, () -> files.extractionBlockImage(61L, 1, "p1-formula", "f".repeat(64), "published", null));
+        store.clearPendingScan(61L, source);
+        assertThrows(IllegalStateException.class, () -> files.extractionBlockImage(61L, 1, "p1-formula", revision, "candidate", artifact));
+        save(List.of(reviewPage(new double[]{160, 160, 200, 200})));
+        assertThrows(IllegalArgumentException.class, () -> files.extractionBlockImage(61L, 1, "p1-formula", revision, "published", null));
+    }
+
+    private static DocumentIngestionService.Page reviewPage(double[] rect) {
+        var block = new DocumentIngestionService.Block("p1-formula", "formula", "", "", 1,
+                rect, 120, 140, null, "non_text", false, -1, -1, 0, null, "x+1", "needs_review", null);
+        return new DocumentIngestionService.Page(1, 120, 140, "pt", "ocr", List.of(block));
     }
 }

@@ -68,6 +68,31 @@ class DocumentStructuredIngestionTest {
         } finally { ingestion.close(); }
     }
 
+    @Test void usesLocatedOcrCodeEvidenceBeforeMathValidation() throws Exception {
+        var structure = mock(DocumentStructureClient.class);
+        when(structure.configured()).thenReturn(true);
+        String xml = "<?xml version=\"1.1\" encoding=\"US-ASCII\"?>";
+        String java = "\tint itemCount = 3;";
+        var xmlBox = new double[]{10, 15, 116, 25};
+        when(structure.recognize(any(), any())).thenReturn(new DocumentStructureClient.Result(120, 80, List.of(
+                new DocumentStructureClient.Block("formula", xml, xmlBox, 0.95, 0, List.of(), "bad formula"),
+                new DocumentStructureClient.Block("formula", java, new double[]{15, 42, 110, 54}, 0.90, 0, List.of(), "")),
+                List.of("pp_formula_needs_review")));
+        var ingestion = new DocumentIngestionService(new PdfLayoutExtractor(), mock(DocumentOcrClient.class), structure);
+        try {
+            var result = DocumentMarkdownWriter.render(ingestion.extractStructured(image(), "png"));
+            var blocks = result.pages().getFirst().blocks();
+            assertEquals(List.of("code", "code"), blocks.stream().map(DocumentIngestionService.Block::type).toList());
+            assertArrayEquals(xmlBox, blocks.getFirst().rect());
+            assertEquals(java, blocks.getLast().rawText());
+            assertTrue(blocks.stream().allMatch(block -> block.indexed() && block.latexStatus() == null));
+            assertTrue(result.markdown().contains(DocumentMarkdownWriter.fenced(xml, "xml")));
+            assertTrue(result.markdown().contains(DocumentMarkdownWriter.fenced(java, "java")));
+            assertTrue(result.text().contains(xml));
+            assertTrue(result.report().warnings().stream().noneMatch(message -> message.contains("公式转写需核对")));
+        } finally { ingestion.close(); }
+    }
+
     @Test void defaultScansBothNativeAndRasterPdfPagesWithOriginalRotatedCoordinates() throws Exception {
         Path path = temp.resolve("mixed.pdf");
         try (PDDocument pdf = new PDDocument()) {

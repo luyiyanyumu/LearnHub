@@ -1,18 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createExtractionTaskMonitor, extractionPageProgress, extractionTaskLabel, extractionTasksFromRoute, pendingScanCoverage, readExtractionTasks, rememberExtractionTask } from './extractionTasks.js'
+import { createExtractionTaskMonitor, extractionPageProgress, extractionTaskFinished, extractionTaskLabel, extractionTaskPauseAction, extractionTasksFromRoute, pendingScanCoverage, readExtractionTasks, rememberExtractionTask } from './extractionTasks.js'
 
 function deferred() { let resolve, reject; const promise = new Promise((ok, fail) => { resolve = ok; reject = fail }); return { promise, resolve, reject } }
 async function flush() { for (let n = 0; n < 10; n++) await Promise.resolve() }
 function harness() {
-  const requests = [], states = [], finished = [], errors = [], scheduled = []
+  const requests = [], states = [], finished = [], paused = [], errors = [], scheduled = []
   const monitor = createExtractionTaskMonitor({
     load(id) { const request = { id, ...deferred() }; requests.push(request); return request.promise },
-    onState: value => states.push(value), onFinished: value => finished.push(value), onError: error => errors.push(error.message),
+    onState: value => states.push(value), onFinished: value => finished.push(value), onPaused: value => paused.push(value), onError: error => errors.push(error.message),
     schedule: callback => { scheduled.push(callback); return callback },
     unschedule: callback => { const index = scheduled.indexOf(callback); if (index >= 0) scheduled.splice(index, 1) },
   })
-  return { monitor, requests, states, finished, errors, scheduled }
+  return { monitor, requests, states, finished, paused, errors, scheduled }
 }
 
 test('queued jobs poll until partial, retain source identity and never claim complete success', async () => {
@@ -70,14 +70,71 @@ test('only unfinished identifiers persist for later route visits; terminal jobs 
   rememberExtractionTask('structure', { id: 'structure-1', fileId: '41', status: 'queued' }, storage)
   assert.equal(readExtractionTasks(storage).media.fileId, '41')
   rememberExtractionTask('media', { id: 'media-1', status: 'partial' }, storage)
-  assert.deepEqual(Object.keys(readExtractionTasks(storage)), ['migration', 'structure'])
-  assert.equal(readExtractionTasks(storage).structure.fileId, '41')
+  assert.deepEqual(Object.keys(readExtractionTasks(storage)), ['migration', 'cleaning'])
+  assert.equal(readExtractionTasks(storage).cleaning[41].fileId, '41')
   rememberExtractionTask('extraction', { id: 'body-1', fileId: '91', status: 'running' }, storage)
   rememberExtractionTask('structure', { id: 'structure-1', status: 'completed' }, storage)
-  assert.deepEqual(readExtractionTasks(storage).extraction, { id: 'body-1', fileId: '91', status: 'running' })
+  assert.deepEqual(readExtractionTasks(storage).cleaning[91], { id: 'body-1', fileId: '91', status: 'running', kind: 'extraction' })
   rememberExtractionTask('extraction', { id: 'body-1', status: 'partial' }, storage)
   assert.deepEqual(Object.keys(readExtractionTasks(storage)), ['migration'])
   assert.deepEqual(readExtractionTasks({ getItem() { throw new Error('storage unavailable') } }), {})
+})
+
+test('pause commands follow server capabilities and a paused checkpoint remains resumable after reload', () => {
+  const running = { id: 'body-1', fileId: '41', status: 'running', pausable: true, canPause: true, canResume: false }
+  const pausing = { ...running, status: 'pausing', canPause: false }
+  const paused = { ...pausing, status: 'paused', canResume: true }
+  assert.equal(extractionTaskPauseAction(running), 'pause')
+  assert.equal(extractionTaskPauseAction(pausing), null)
+  assert.equal(extractionTaskPauseAction(paused), 'resume')
+  assert.equal(extractionTaskPauseAction({ ...running, pausable: false }), null)
+  assert.equal(extractionTaskPauseAction({ ...running, canPause: false }), null)
+  assert.equal(extractionTaskFinished(paused), false)
+  assert.equal(extractionTaskLabel(pausing), '正在暂停')
+  assert.equal(extractionTaskLabel(paused), '已暂停')
+
+  const values = new Map(), storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) }
+  rememberExtractionTask('extraction', paused, storage)
+  assert.deepEqual(readExtractionTasks(storage).cleaning[41], { id: 'body-1', fileId: '41', status: 'paused', kind: 'extraction' })
+})
+
+test('keeping two cleaning checkpoints migrates the legacy single job and finishes only its own file', () => {
+  const values = new Map([['learnhub-document-tasks-v1', JSON.stringify({ extraction: { id: 'legacy', fileId: '41', status: 'paused' } })]])
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) }
+  const cloud = { id: 'deepseek', fileId: 42, status: 'running' }
+  rememberExtractionTask('extraction', cloud, storage)
+  assert.deepEqual(Object.keys(readExtractionTasks(storage).cleaning), ['41', '42'])
+  rememberExtractionTask('extraction', { ...cloud, status: 'completed' }, storage)
+  assert.deepEqual(readExtractionTasks(storage).cleaning, { 41: { id: 'legacy', fileId: '41', status: 'paused', kind: 'extraction' } })
+})
+
+test('polling waits for a saved checkpoint, checks paused task on reload once, then resumes the same job', async () => {
+  const h = harness()
+  const job = { id: 'body-1', status: 'pausing', fileId: '41' }
+  const watching = h.monitor.watch(job)
+  h.requests[0].resolve({ status: 'pausing' })
+  await watching
+  assert.equal(h.scheduled.length, 1)
+  h.scheduled.shift()()
+  const checkpoint = { status: 'paused', pageProgress: { stage: 'extracting', currentPage: 12, completedPages: 11, totalPages: 24 } }
+  h.requests[1].resolve(checkpoint)
+  await flush()
+  assert.equal(h.scheduled.length, 0)
+  assert.equal(h.finished.length, 0)
+  assert.deepEqual(extractionPageProgress(h.paused[0]), { pages: '可用 11 / 24 页', detail: '进度已保存', percentage: 45 })
+
+  const restored = h.monitor.watch({ ...job, status: 'paused' })
+  h.requests[2].resolve(checkpoint)
+  await restored
+  assert.equal(h.scheduled.length, 0)
+  assert.equal(h.paused.length, 2)
+
+  const resumed = h.monitor.watch({ ...job, status: 'queued' })
+  h.requests[3].resolve({ status: 'running' })
+  await resumed
+  assert.equal(h.scheduled.length, 1)
+  assert.ok(h.requests.every(request => request.id === 'body-1'))
+  h.monitor.dispose()
 })
 
 test('page progress uses accepted page coverage and waits for a trustworthy total', () => {
@@ -87,6 +144,9 @@ test('page progress uses accepted page coverage and waits for a trustworthy tota
   })
   assert.deepEqual(extractionPageProgress({ status: 'running', stage: '更新分块与索引', pageProgress: { stage: 'saving', totalPages: 5, completedPages: 5 } }), {
     pages: '可用 5 / 5 页', detail: '更新分块与索引', percentage: 100,
+  })
+  assert.deepEqual(extractionPageProgress({ status: 'running', scanMode: true, pageProgress: { stage: 'repairing', totalPages: 431, completedPages: 422 } }), {
+    pages: '扫描通过 422 / 431 页', detail: 'DeepSeek OCR 正在分区补扫', percentage: 97,
   })
 })
 
@@ -102,14 +162,30 @@ test('scan progress describes the candidate without claiming it is published cov
   const staged = { pendingUpgrade: true, scanProgress: { completedPages: 20, report: { totalPages: 431, processedPages: 21, partial: true } } }
   assert.equal(pendingScanCoverage(staged).completedPages, 20)
   assert.equal(extractionPageProgress({ ...staged, status: 'partial' }).percentage, 4)
+  assert.equal(extractionTaskLabel({ ...staged, status: 'partial', scanProgress: { ...staged.scanProgress, completedPages: 431 } }), '扫描完成，待审核发布')
   assert.equal(pendingScanCoverage({ ...staged, pendingUpgrade: false }), null)
   assert.equal(extractionPageProgress({ scanMode: true, status: 'running', pageProgress: { completedPages: 20 } }).percentage, null)
+})
+
+test('DeepSeek fallback shows the original page and keeps the accepted coverage', () => {
+  const job = {
+    status: 'running', scanMode: true, pendingUpgrade: true,
+    pageProgress: { stage: 'fallback', currentPage: 427, completedPages: 422, totalPages: 431 },
+  }
+  assert.deepEqual(extractionPageProgress(job), {
+    pages: '扫描通过 422 / 431 页',
+    detail: '正在用多模态模型补读 · 正在处理原文第 427 页 · 新结果待发布，原有正文仍可用',
+    percentage: 97,
+  })
+  assert.equal(extractionPageProgress({ ...job, stage: '正在用多模态模型补读原文第 427 页' }).detail,
+    '正在用多模态模型补读原文第 427 页 · 新结果待发布，原有正文仍可用')
 })
 
 test('task links accept UUIDs and bind media only to an exact positive read id', () => {
   const id = '11111111-1111-4111-8111-111111111111'
   assert.deepEqual(extractionTasksFromRoute({ read: '41', mediaJob: id }), { media: { id, fileId: '41', status: 'queued' } })
   assert.deepEqual(extractionTasksFromRoute({ migrationJob: id.toUpperCase() }), { migration: { id, status: 'queued' } })
+  assert.deepEqual(extractionTasksFromRoute({ read: '41', extractionJob: id }), { extraction: { id, fileId: '41', status: 'queued' } })
   for (const read of [undefined, '', '0', '-1', '1?read=2', ['41']]) assert.deepEqual(extractionTasksFromRoute({ read, mediaJob: id }), {})
   for (const mediaJob of [undefined, 'not-a-uuid', '../job', [id]]) assert.deepEqual(extractionTasksFromRoute({ read: '41', mediaJob }), {})
 })

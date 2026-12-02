@@ -14,8 +14,9 @@ const props = defineProps({
   recognitionCapabilities: { type: Object, default: null },
   imageSrc: { type: String, default: '' },
   allowRegionRecognition: { type: Boolean, default: true },
+  draftLatex: { type: String, default: undefined },
 })
-const emit = defineEmits(['open-original', 'open-region', 'update-latex', 'persisted'])
+const emit = defineEmits(['open-original', 'open-region', 'update-latex', 'persisted', 'recognition-active'])
 const source = ref('')
 const baseline = ref('')
 const sourceOpen = ref(false)
@@ -57,6 +58,7 @@ const status = computed(() => {
   if (!source.value.trim()) return imageUrl.value ? '暂无可靠 LaTeX，保留原图' : '暂无可靠 LaTeX，请查看原文核对'
   if (!rendered.value.ok) return imageUrl.value ? 'LaTeX 暂不能渲染，保留源码与原图' : 'LaTeX 暂不能渲染，保留源码'
   if (state.value.manual) return 'LaTeX 已人工核对'
+  if (state.value.automatic) return 'LaTeX 已自动核对'
   if (state.value.visual) return state.value.status === 'partial' ? '视觉识别结果仍有不确定内容，请核对原图' : '视觉识别结果，请核对'
   if (state.value.status === 'partial') return imageUrl.value ? '几何还原不确定，优先显示原图' : '已部分还原，请与原文核对'
   if (state.value.needsReview) return 'LaTeX 预览，请与原文核对'
@@ -65,16 +67,20 @@ const status = computed(() => {
 
 watch([() => props.block, () => props.fileId, () => props.page], () => {
   requestSequence++
-  source.value = restoredSource.value
+  source.value = props.draftLatex ?? restoredSource.value
   baseline.value = restoredSource.value
   recognition.value = null
   recognitionError.value = ''
   forceNextRecognition = false
   recognizing.value = false
   imageFailed.value = false
-  sourceOpen.value = !!source.value && !renderExtractedMath(source.value).ok
+  sourceOpen.value = source.value !== baseline.value || !!source.value && !renderExtractedMath(source.value).ok
 }, { immediate: true, deep: true })
-onBeforeUnmount(() => { requestSequence++ })
+watch(recognizing, value => emit('recognition-active', value))
+onBeforeUnmount(() => {
+  requestSequence++
+  if (recognizing.value) emit('recognition-active', false)
+})
 
 function edit(event) {
   source.value = event.target.value
@@ -163,7 +169,7 @@ function viewOriginal() {
       <p v-else class="formula-message" data-translation-ignore>原图预览不可用，可点击「查看原文」核对。</p>
     </details>
     <p v-else-if="state.needsReview" class="formula-message" data-translation-ignore>可点击「查看原文」核对公式。</p>
-    <p v-if="(recognition?.message || block.latexMessage) && !state.edited" class="formula-message" data-translation-ignore>{{ recognition?.message || block.latexMessage }}</p>
+    <p v-if="(recognition?.message || block.latexMessage) && !state.edited && !state.automatic" class="formula-message" data-translation-ignore>{{ recognition?.message || block.latexMessage }}</p>
     <p v-if="provider" class="formula-provider" data-translation-ignore>{{ provider }}</p>
     <div class="formula-actions" data-translation-ignore>
       <button v-if="region && allowRegionRecognition" type="button" class="reader-btn formula-recognize" :disabled="recognizing" @click="recognize">

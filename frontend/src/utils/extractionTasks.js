@@ -4,9 +4,11 @@ const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i
 
 export function extractionTasksFromRoute(query = {}) {
   const tasks = {}
-  if (typeof query.mediaJob === 'string' && UUID.test(query.mediaJob)
-      && typeof query.read === 'string' && /^[1-9]\d*$/.test(query.read)) {
-    tasks.media = { id: query.mediaJob.toLowerCase(), fileId: query.read, status: 'queued' }
+  if (typeof query.read === 'string' && /^[1-9]\d*$/.test(query.read)) {
+    for (const kind of ['media', 'extraction', 'structure']) {
+      const id = query[`${kind}Job`]
+      if (typeof id === 'string' && UUID.test(id)) tasks[kind] = { id: id.toLowerCase(), fileId: query.read, status: 'queued' }
+    }
   }
   if (typeof query.migrationJob === 'string' && UUID.test(query.migrationJob)) {
     tasks.migration = { id: query.migrationJob.toLowerCase(), status: 'queued' }
@@ -15,11 +17,31 @@ export function extractionTasksFromRoute(query = {}) {
 }
 
 export const extractionTaskFinished = job => TERMINAL.has(job?.status)
-export function extractionTaskLabel(job) {
-  return { queued: '排队中', running: '处理中', completed: '已完成', partial: '部分完成，仍有内容待处理', failed: '处理失败' }[job?.status] || '等待状态'
+export const extractionTaskPaused = job => job?.status === 'paused'
+
+export function extractionTaskPauseAction(job) {
+  if (job?.pausable !== true) return null
+  if (extractionTaskPaused(job) && job.canResume === true) return 'resume'
+  if (['queued', 'running'].includes(job.status) && job.canPause === true) return 'pause'
+  return null
 }
 
-const PAGE_STAGE_LABELS = { preparing: '准备读取原件', extracting: '识别正文', media: '处理公式与图片', saving: '保存正文并更新索引' }
+export function extractionTaskLabel(job) {
+  if (job?.status === 'partial' && job.pendingUpgrade === true) {
+    const coverage = pendingScanCoverage(job)
+    if (coverage?.totalPages > 0 && coverage.completedPages === coverage.totalPages) return '扫描完成，待审核发布'
+  }
+  return { queued: '排队中', running: '处理中', pausing: '正在暂停', paused: '已暂停', completed: '已完成', partial: '部分完成，仍有内容待处理', failed: '处理失败' }[job?.status] || '等待状态'
+}
+
+const PAGE_STAGE_LABELS = {
+  preparing: '准备读取原件',
+  extracting: '识别正文',
+  repairing: 'DeepSeek OCR 正在分区补扫',
+  fallback: '正在用多模态模型补读',
+  media: '处理公式与图片',
+  saving: '保存正文并更新索引',
+}
 const NUMBER = new Intl.NumberFormat('zh-CN')
 
 /** A staged scan is not published coverage: keep these counts separate in the UI. */
@@ -30,6 +52,7 @@ export function pendingScanCoverage(source) {
     ...scan.report,
     completedPages: scan.completedPages ?? scan.report?.completedPages,
     limitReasons: scan.limitReasons ?? scan.report?.limitReasons,
+    canResumeCharacterLimit: scan.canResumeCharacterLimit ?? scan.report?.canResumeCharacterLimit,
   }
 }
 
@@ -40,18 +63,23 @@ export function extractionPageProgress(job) {
   const validTotal = Number.isInteger(totalPages) && totalPages > 0
   const validCount = validTotal && Number.isInteger(completedPages) && completedPages >= 0 && completedPages <= totalPages
   const pages = validCount ? `${scan ? '扫描通过' : '可用'} ${NUMBER.format(completedPages)} / ${NUMBER.format(totalPages)} 页` : ''
-  const current = !extractionTaskFinished(job) && stage === 'extracting' && Number.isInteger(currentPage) && currentPage > 0
+  const working = !extractionTaskFinished(job) && !extractionTaskPaused(job)
+  const current = working && (stage === 'extracting' || stage === 'fallback') && Number.isInteger(currentPage) && currentPage > 0
     ? `正在处理原文第 ${NUMBER.format(currentPage)} 页` : ''
-  const step = job?.stage || (!extractionTaskFinished(job) ? scan && stage === 'extracting' ? '逐页扫描' : PAGE_STAGE_LABELS[stage] : '')
+  const step = extractionTaskPaused(job)
+    ? validCount ? '进度已保存' : ''
+    : job?.status === 'pausing'
+      ? job.stage || '正在保存已处理的页'
+      : job?.stage || (working ? scan && stage === 'extracting' ? '逐页扫描' : PAGE_STAGE_LABELS[stage] : '')
   return {
     pages,
-    detail: [step, !job?.stage && current, job?.pendingUpgrade ? '新结果待发布，原有正文仍可用' : ''].filter(Boolean).join(' · '),
+    detail: [step, !job?.stage && job?.status !== 'pausing' && current, job?.pendingUpgrade ? '新结果待发布，原有正文仍可用' : ''].filter(Boolean).join(' · '),
     percentage: validCount ? Math.floor(completedPages / totalPages * 100) : null,
   }
 }
 
 /** Stops only local polling. It never cancels or re-submits a server-side job. */
-export function createExtractionTaskMonitor({ load, onState, onFinished, onError, interval = 2000, schedule = setTimeout, unschedule = clearTimeout }) {
+export function createExtractionTaskMonitor({ load, onState, onFinished, onPaused, onError, interval = 2000, schedule = setTimeout, unschedule = clearTimeout }) {
   let generation = 0, timer = null, disposed = false
   function stop() { generation++; if (timer !== null) unschedule(timer); timer = null }
   async function poll(job, current) {
@@ -61,6 +89,7 @@ export function createExtractionTaskMonitor({ load, onState, onFinished, onError
       const result = { ...job, ...latest }
       onState(result)
       if (extractionTaskFinished(result)) await onFinished?.(result)
+      else if (extractionTaskPaused(result)) await onPaused?.(result)
       else timer = schedule(() => { timer = null; poll(result, current) }, interval)
     } catch (error) { if (!disposed && current === generation) onError?.(error, job) }
   }
@@ -82,17 +111,38 @@ export function createExtractionTaskMonitor({ load, onState, onFinished, onError
 export function readExtractionTasks(storage = globalThis.localStorage) {
   try {
     const value = JSON.parse(storage?.getItem(STORAGE_KEY) || '{}')
-    return Object.fromEntries(['media', 'migration', 'structure', 'extraction'].flatMap(kind => {
-      const item = value?.[kind]
-      return item && typeof item.id === 'string' && /^[\w-]{1,200}$/.test(item.id) && !extractionTaskFinished(item)
-        ? [[kind, item]] : []
-    }))
+    const tasks = Object.fromEntries(['media', 'migration'].filter(kind => validSavedTask(value?.[kind])).map(kind => [kind, value[kind]]))
+    const cleaning = {}
+    const legacy = ['extraction', 'structure'].map(kind => ({ ...value?.[kind], kind }))
+    for (const item of [...legacy, ...Object.values(value?.cleaning || {})]) {
+      if (validSavedTask(item) && ['extraction', 'structure'].includes(item.kind) && /^[1-9]\d*$/.test(String(item.fileId))) {
+        cleaning[item.fileId] = item
+      }
+    }
+    if (Object.keys(cleaning).length) tasks.cleaning = cleaning
+    return tasks
   } catch { return {} }
 }
+
+function validSavedTask(item) {
+  return typeof item?.id === 'string' && /^[\w-]{1,200}$/.test(item.id) && !extractionTaskFinished(item)
+}
+
 export function rememberExtractionTask(kind, job, storage = globalThis.localStorage) {
   try {
     const tasks = readExtractionTasks(storage)
-    if (job && !extractionTaskFinished(job)) tasks[kind] = { id: String(job.id), fileId: job.fileId, status: job.status }
+    const item = job && { id: String(job.id), fileId: job.fileId, status: job.status }
+    if (kind === 'extraction' || kind === 'structure') {
+      const cleaning = tasks.cleaning || {}
+      if (validSavedTask(item) && /^[1-9]\d*$/.test(String(item.fileId))) cleaning[item.fileId] = { ...item, kind }
+      else if (item) {
+        for (const [id, saved] of Object.entries(cleaning)) {
+          if (saved.id === item.id && saved.kind === kind) delete cleaning[id]
+        }
+      }
+      if (Object.keys(cleaning).length) tasks.cleaning = cleaning
+      else delete tasks.cleaning
+    } else if (validSavedTask(item)) tasks[kind] = item
     else delete tasks[kind]
     storage?.setItem(STORAGE_KEY, JSON.stringify(tasks))
   } catch { /* Polling still works when browser storage is unavailable. */ }

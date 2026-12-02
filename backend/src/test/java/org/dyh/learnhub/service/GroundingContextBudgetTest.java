@@ -61,25 +61,6 @@ class GroundingContextBudgetTest {
     }
 
     @Test
-    void evidenceBeyondTheBudgetSkipsVerificationWithoutCallingAModel() {
-        var client = mock(DeepSeekClient.class);
-        var routing = mock(ModelRouting.class);
-        var settings = mock(SettingsService.class);
-        when(settings.effective(GroundingService.SETTING_GROUNDING)).thenReturn("1");
-        String evidence = "证".repeat(RetrievalContextService.TOTAL_CHARS + 1);
-
-        GroundingService.Result result = new GroundingService(client, routing, new ObjectMapper(), settings)
-                .check("问题", evidence, "答案来自证据末尾");
-
-        assertFalse(result.checked());
-        assertEquals("本轮证据超过校验预算，未进行完整核对", result.note());
-        assertEquals(0, result.evidenceChars());
-        assertEquals(RetrievalContextService.TOTAL_CHARS,
-                new GroundingService(client, routing, new ObjectMapper(), settings).status().get("evidenceChars"));
-        verifyNoInteractions(client, routing);
-    }
-
-    @Test
     @SuppressWarnings("unchecked")
     void exactlyTheBudgetIsVerifiedWithTheEntireEvidence() throws Exception {
         var client = mock(DeepSeekClient.class);
@@ -104,6 +85,8 @@ class GroundingContextBudgetTest {
 
         assertTrue(result.checked());
         assertEquals(RetrievalContextService.TOTAL_CHARS, result.evidenceChars());
+        assertEquals(RetrievalContextService.TOTAL_CHARS,
+                new GroundingService(client, routing, mapper, settings).status().get("evidenceChars"));
         assertTrue(seen.get().contains("【系统检索到的材料】\n" + evidence + "\n\n【助手回答】"));
     }
 

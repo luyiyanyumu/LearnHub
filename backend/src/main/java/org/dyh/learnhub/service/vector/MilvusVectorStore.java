@@ -28,7 +28,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Milvus 实现（ANN），2026-09-29 加入。
+ * Milvus 向量检索，支持近似最近邻和精确余弦全量扫描。
  *
  * <h3>为什么用 REST 而不是官方 Java SDK</h3>
  * {@code milvus-sdk-java} 会带进整套 gRPC + protobuf（十几 MB 依赖 + 版本对齐问题），
@@ -38,8 +38,8 @@ import java.util.Set;
  *
  * <h3>关键取舍</h3>
  * <ul>
- *   <li><b>集合按嵌入空间分</b>（{@code kb_chunk_<sha256>}）：协议、接口或模型变化均隔离，
- *       不会出现"新旧向量维度/语义不同却混在一个索引里"。</li>
+ *   <li><b>集合按嵌入空间和索引类型分</b>：ANN 沿用 {@code kb_chunk_<sha256>}，
+ *       精确全量扫描使用 {@code kb_chunk_<sha256>_flat}。</li>
  *   <li><b>主键用 MySQL 的块 id</b>：检索回来直接 {@code selectBatchIds} 补文本，
  *       不用再维护一套"块 id ↔ 主键 id"的映射表。</li>
  *   <li><b>MySQL 始终写一份向量</b>：Milvus 挂了/写失败时，切回 mysql 后端立刻可用，
@@ -62,12 +62,36 @@ public class MilvusVectorStore implements VectorStore {
     /** 认证：{@code user:password}（Milvus 默认 root:Milvus），留空表示不认证 */
     public static final String KEY_MILVUS_TOKEN = "kb.milvus_token";
 
+    public enum IndexType {
+        ANN("ann", "AUTOINDEX", ""),
+        FLAT("flat", "FLAT", "_flat");
+
+        private final String settingValue;
+        private final String milvusType;
+        private final String collectionSuffix;
+
+        IndexType(String settingValue, String milvusType, String collectionSuffix) {
+            this.settingValue = settingValue;
+            this.milvusType = milvusType;
+            this.collectionSuffix = collectionSuffix;
+        }
+
+        public static IndexType fromSetting(String value) {
+            return value != null && FLAT.settingValue.equalsIgnoreCase(value.trim()) ? FLAT : ANN;
+        }
+
+        public String settingValue() {
+            return settingValue;
+        }
+    }
+
     /** 单次插入的批大小：1024 维向量转成 JSON 后一行约 10KB，50 行 ≈ 0.5MB 请求体 */
     private static final int INSERT_BATCH = 50;
     /** 健康检查结果缓存时长：Milvus 挂了也不该让每轮对话都等一次连接超时 */
     private static final long HEALTH_TTL_MS = 30_000;
     /** "集合存在与否"的缓存时长：批量查询别每次都 list，但也别永久记错 */
     private static final long LIST_TTL_MS = 60_000;
+    private static final Duration METADATA_TIMEOUT = Duration.ofSeconds(3);
 
     private final KbChunkMapper chunkMapper;
     private final EmbeddingClient embedder;
@@ -95,9 +119,12 @@ public class MilvusVectorStore implements VectorStore {
 
     @Override
     public void ensure(String space, int dim) {
-        refreshConnectionCache();
+        ensure(space, dim, IndexType.ANN);
+    }
+
+    public void ensure(String space, int dim, IndexType indexType) {
         if (dim <= 0) throw new IllegalArgumentException("嵌入向量维度必须大于零");
-        String coll = collection(space);
+        String coll = collection(space, indexType);
         if (hasCollection(coll)) {
             int existing = dimensions.computeIfAbsent(coll, this::collectionDimension);
             if (existing != dim) throw new IllegalStateException("嵌入空间的向量维度已变化，需要重建索引");
@@ -128,36 +155,49 @@ public class MilvusVectorStore implements VectorStore {
         p.put("fieldName", "vector");
         p.put("indexName", "vector_idx");
         p.put("metricType", "COSINE");
-        p.put("indexType", "AUTOINDEX");
+        p.putObject("params").put("index_type", indexType.milvusType);
         call("/v2/vectordb/indexes/create", idx);
         // 不 load 的话集合不可查（Milvus 语义）
         call("/v2/vectordb/collections/load", object("collectionName", coll));
         listCache.put(coll, new Exists(true, System.currentTimeMillis()));
         dimensions.put(coll, dim);
-        log.info("Milvus 集合已创建：{}（dim={}, metric=COSINE, AUTOINDEX）", coll, dim);
+        log.info("Milvus 集合已创建：{}（dim={}, metric=COSINE, {}）", coll, dim, indexType.milvusType);
     }
 
     @Override
     public boolean hasVectors(String space) {
-        return space != null && !space.isBlank() && hasCollection(collection(space));
+        return hasVectors(space, IndexType.ANN);
+    }
+
+    public boolean hasVectors(String space, IndexType indexType) {
+        return space != null && !space.isBlank() && hasCollection(collection(space, indexType));
+    }
+
+    /** 运维状态应反映服务上仍然存在的集合。 */
+    public boolean collectionAvailable(String space, IndexType indexType) {
+        return hasCollection(collection(space, indexType), false);
     }
 
     @Override
     public void replaceSource(String space, String sourceType, Long sourceId, List<VecItem> items) {
+        replaceSource(space, sourceType, sourceId, items, IndexType.ANN);
+    }
+
+    public void replaceSource(String space, String sourceType, Long sourceId, List<VecItem> items, IndexType indexType) {
         if (items.isEmpty()) {
-            deleteSource(space, sourceType, sourceId);
+            deleteSource(space, sourceType, sourceId, indexType);
             return;
         }
-        String coll = collection(space);
+        String coll = collection(space, indexType);
         int dim = items.get(0).vec().length;
         for (VecItem item : items) {
             if (item.vec().length != dim) throw new IllegalArgumentException("同一空间向量维度不一致");
             for (float value : item.vec()) if (!Float.isFinite(value))
                 throw new IllegalArgumentException("嵌入向量包含无效值");
         }
-        ensure(space, dim);
+        ensure(space, dim, indexType);
         // 先删该来源：重新索引会分配新的块 id，只插不删会留下查不到正文的孤儿向量
-        deleteSource(space, sourceType, sourceId);
+        deleteSource(space, sourceType, sourceId, indexType);
         int done = 0;
         for (int i = 0; i < items.size(); i += INSERT_BATCH) {
             List<VecItem> batch = items.subList(i, Math.min(items.size(), i + INSERT_BATCH));
@@ -182,8 +222,12 @@ public class MilvusVectorStore implements VectorStore {
 
     @Override
     public void deleteSource(String space, String sourceType, Long sourceId) {
+        deleteSource(space, sourceType, sourceId, IndexType.ANN);
+    }
+
+    public void deleteSource(String space, String sourceType, Long sourceId, IndexType indexType) {
         if (space == null || space.isBlank()) return;
-        String coll = collection(space);
+        String coll = collection(space, indexType);
         if (!hasCollection(coll)) {
             return;
         }
@@ -195,7 +239,11 @@ public class MilvusVectorStore implements VectorStore {
 
     @Override
     public void clear(String space) {
-        String coll = collection(space);
+        clear(space, IndexType.ANN);
+    }
+
+    public void clear(String space, IndexType indexType) {
+        String coll = collection(space, indexType);
         if (!hasCollection(coll)) {
             return;
         }
@@ -211,10 +259,14 @@ public class MilvusVectorStore implements VectorStore {
 
     @Override
     public List<VecHit> search(String space, float[] query, int pool) {
+        return search(space, query, pool, IndexType.ANN);
+    }
+
+    public List<VecHit> search(String space, float[] query, int pool, IndexType indexType) {
         if (space == null || space.isBlank() || query == null || query.length == 0) {
             return List.of();
         }
-        String coll = collection(space);
+        String coll = collection(space, indexType);
         if (!hasCollection(coll)) {
             // 集合不存在 = 这个模型的向量还没建（或换了嵌入模型但没重建）。
             // 这里**不抛异常**：抛出去只会让调用方多做一次无意义的降级；
@@ -283,7 +335,7 @@ public class MilvusVectorStore implements VectorStore {
             return lastHealthy;
         }
         try {
-            call("/v2/vectordb/collections/list", JsonNodeFactory.instance.objectNode());
+            call("/v2/vectordb/collections/list", JsonNodeFactory.instance.objectNode(), METADATA_TIMEOUT);
             lastHealthy = true;
             lastHealthError = "";
         } catch (Exception e) {
@@ -313,8 +365,13 @@ public class MilvusVectorStore implements VectorStore {
 
     @Override
     public Map<String, Object> stats() {
+        return stats(IndexType.ANN);
+    }
+
+    public Map<String, Object> stats(IndexType indexType) {
         Map<String, Object> o = new LinkedHashMap<>();
         o.put("backend", name());
+        o.put("indexType", indexType.settingValue());
         o.put("uri", uri());
         o.put("healthy", healthy());
         EmbeddingClient.Snapshot target = embedder.snapshot();
@@ -322,7 +379,7 @@ public class MilvusVectorStore implements VectorStore {
             o.put("collectionExists", false);
             return o;
         }
-        String coll = collection(target.spaceFingerprint());
+        String coll = collection(target.spaceFingerprint(), indexType);
         o.put("collection", coll);
         boolean exists = hasCollection(coll);
         o.put("collectionExists", exists);
@@ -354,11 +411,13 @@ public class MilvusVectorStore implements VectorStore {
     }
 
     public long vectorCount(String space) {
-        String coll = collection(space);
-        if (!hasCollection(coll)) {
-            return -1;
-        }
+        return vectorCount(space, IndexType.ANN);
+    }
+
+    public long vectorCount(String space, IndexType indexType) {
+        String coll = collection(space, indexType);
         try {
+            if (!hasCollection(coll)) return -1;
             ObjectNode body = JsonNodeFactory.instance.objectNode();
             body.put("collectionName", coll);
             body.put("filter", "");
@@ -395,14 +454,18 @@ public class MilvusVectorStore implements VectorStore {
     private final Map<String, Exists> listCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     private boolean hasCollection(String name) {
+        return hasCollection(name, true);
+    }
+
+    private boolean hasCollection(String name, boolean useCache) {
         refreshConnectionCache();
         Exists cached = listCache.get(name);
         long now = System.currentTimeMillis();
         // 带 TTL：不让"集合存在与否"这件事永久缓存（否则在别处 drop / 重建后本进程会一直看错）
-        if (cached != null && now - cached.at() < LIST_TTL_MS) {
+        if (useCache && cached != null && now - cached.at() < LIST_TTL_MS) {
             return cached.exists();
         }
-        JsonNode data = call("/v2/vectordb/collections/list", JsonNodeFactory.instance.objectNode());
+        JsonNode data = call("/v2/vectordb/collections/list", JsonNodeFactory.instance.objectNode(), METADATA_TIMEOUT);
         JsonNode arr = data.isArray() ? data : data.path("data");
         Set<String> names = new LinkedHashSet<>();
         for (JsonNode n : arr) {
@@ -422,9 +485,13 @@ public class MilvusVectorStore implements VectorStore {
     }
 
     static String collection(String space) {
+        return collection(space, IndexType.ANN);
+    }
+
+    static String collection(String space, IndexType indexType) {
         if (space == null || !space.matches("[0-9a-f]{64}"))
             throw new IllegalArgumentException("缺少有效的嵌入空间标识");
-        return "kb_chunk_" + space;
+        return "kb_chunk_" + space + indexType.collectionSuffix;
     }
 
     private int collectionDimension(String name) {
@@ -466,9 +533,13 @@ public class MilvusVectorStore implements VectorStore {
 
     /** 发一条 REST 调用并返回 {@code data} 节点；code != 0 抛异常（调用方负责降级） */
     private JsonNode call(String path, ObjectNode body) {
+        return call(path, body, Duration.ofSeconds(60));
+    }
+
+    private JsonNode call(String path, ObjectNode body, Duration timeout) {
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(uri() + path))
-                    .timeout(Duration.ofSeconds(60))
+                    .timeout(timeout)
                     .header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + token())
                     .POST(HttpRequest.BodyPublishers.ofString(

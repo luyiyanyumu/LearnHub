@@ -53,6 +53,24 @@ test('failed acceptance keeps the recognized result local and never refreshes it
   } finally { h.close() }
 })
 
+test('an agreed formula displays automatic review, and an unsaved edit retains its local status', async () => {
+  const h = harness({ block: { id: 'formula-1', type: 'formula', page: 1, rect: [10, 20, 80, 60],
+    latex: 'x_1', latexStatus: 'recognized', latexMessage: '合成候选，请核对；已通过重新识别一致性核对' } })
+  try {
+    assert.equal(h.state.status, 'LaTeX 已自动核对')
+    assert.equal(h.state.state.needsReview, false)
+    h.state.edit({ target: { value: 'x_2' } })
+    assert.equal(h.state.status, '当前视图已修正')
+    h.state.reset()
+    assert.equal(h.state.status, 'LaTeX 已自动核对')
+    h.setRecognize(async () => ({ status: 'recognized', latex: 'x_3', cacheKey: 'synthetic-recheck' }))
+    h.setAccept(() => Promise.reject(new Error('合成保存失败')))
+    await h.state.recognize()
+    assert.equal(h.calls[0].payload.force, true)
+    assert.equal(h.state.status, '视觉识别结果，请核对')
+  } finally { h.close() }
+})
+
 test('Word and image formulas use supplied artifact images and never call the PDF-only recognizer', async () => {
   const image = `/api/files/41/extracted-assets/${'b'.repeat(64)}.png?sourceRevision=${'a'.repeat(64)}`
   const h = harness({ allowRegionRecognition: false, imageSrc: image })

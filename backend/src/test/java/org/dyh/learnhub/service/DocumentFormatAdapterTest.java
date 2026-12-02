@@ -1,5 +1,10 @@
 package org.dyh.learnhub.service;
 
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.apache.poi.xslf.usermodel.XMLSlideShow;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.xssf.usermodel.XSSFClientAnchor;
@@ -20,6 +25,67 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DocumentFormatAdapterTest {
     @TempDir Path temp;
+
+    @Test void textKeepsContentAfterTheFormerCharacterAndInputPrefixLimits() throws Exception {
+        Path source = temp.resolve("long-synthetic.txt");
+        String prefix = ("Synthetic row " + "a".repeat(900) + "\n").repeat(4700);
+        String tail = "Synthetic text after the former input boundary";
+        Files.writeString(source, prefix + "\n" + tail);
+        assertTrue(Files.size(source) > 4L * 1024 * 1024);
+
+        var service = new DocumentTextService();
+        var parsed = service.extractDetailed(source, "txt", Files.size(source));
+        var plain = service.extract(source, "txt", Files.size(source));
+
+        assertEquals("ok", parsed.status());
+        assertTrue(parsed.text().endsWith(tail));
+        assertTrue(parsed.markdown().endsWith(tail));
+        assertFalse(parsed.report().truncated());
+        assertEquals(prefix + "\n" + tail, plain.text());
+        assertEquals(plain.text().length(), plain.chars());
+        DocumentMarkdownWriterTest.assertOffsets(parsed);
+    }
+
+    @Test void nativePdfReadsPastPage300WhileLegacyEvidenceUsesItsOriginalProjection() throws Exception {
+        Path source = temp.resolve("long-synthetic.pdf");
+        try (PDDocument document = new PDDocument()) {
+            var font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int page = 1; page <= 301; page++) {
+                var original = new PDPage();
+                document.addPage(original);
+                if (page != 1 && page != 301) continue;
+                try (var content = new PDPageContentStream(document, original)) {
+                    content.beginText();
+                    content.setFont(font, 10);
+                    content.newLineAtOffset(40, 60);
+                    content.showText(page == 1 ? "Synthetic PDF start" : "Synthetic PDF tail");
+                    content.endText();
+                }
+            }
+            document.save(source.toFile());
+        }
+
+        var extracted = new DocumentTextService().extract(source, "pdf", Files.size(source));
+        assertEquals("ok", extracted.status());
+        assertTrue(extracted.text().contains("Synthetic PDF start"));
+        assertTrue(extracted.text().endsWith("Synthetic PDF tail"));
+        assertEquals("Synthetic PDF start", DocumentTextService.legacyPdfText(source));
+    }
+
+    @Test void wordKeepsContentBeyondTheFormerParagraphCharacterAndBlockLimits() throws Exception {
+        String paragraph = "<w:p><w:r><w:t>Synthetic small paragraph</w:t></w:r></w:p>";
+        String tail = "Synthetic Word tail";
+        Path source = word(paragraph.repeat(20_001) + "<w:p><w:r><w:t>" + "z".repeat(810_000)
+                + " " + tail + "</w:t></w:r></w:p>");
+
+        var extracted = new DocumentTextService().extractDetailed(source, "docx", Files.size(source));
+
+        assertEquals("ok", extracted.status());
+        assertEquals(20_002, extracted.pages().getFirst().blocks().size());
+        assertTrue(extracted.text().endsWith(tail));
+        assertFalse(extracted.report().truncated());
+        DocumentMarkdownWriterTest.assertOffsets(extracted);
+    }
 
     @Test void wordKeepsHeadingEquationTableAndInlineImageOrderWithoutEmbeddingAWordRelationship() throws Exception {
         Path source = word("<w:p><w:pPr><w:outlineLvl w:val=\"1\"/></w:pPr><w:r><w:t>Synthetic heading</w:t></w:r></w:p>"
@@ -69,6 +135,27 @@ class DocumentFormatAdapterTest {
         assertTrue(result.text().contains("| Cedar |  | =1+1 |"));
         assertEquals("sheet", result.pages().getFirst().coordinateUnit());
         DocumentMarkdownWriterTest.assertOffsets(result);
+    }
+
+    @Test void spreadsheetsKeepAllSheetsPastTheFormerDocumentCellBudget() throws Exception {
+        Path source = temp.resolve("multi-sheet-synthetic.xlsx");
+        try (var book = new XSSFWorkbook()) {
+            for (String label : List.of("First synthetic", "Second synthetic")) {
+                var sheet = book.createSheet(label);
+                sheet.createRow(0).createCell(99).setCellValue("Synthetic header");
+                sheet.createRow(600).createCell(0).setCellValue(label + " tail");
+            }
+            try (var output = Files.newOutputStream(source)) { book.write(output); }
+        }
+
+        var extracted = new DocumentTextService().extractDetailed(source, "xlsx", Files.size(source));
+
+        assertEquals("ok", extracted.status());
+        assertEquals(2, extracted.pages().size());
+        assertTrue(extracted.markdown().contains("First synthetic tail"));
+        assertTrue(extracted.markdown().contains("Second synthetic tail"));
+        assertFalse(extracted.report().truncated());
+        DocumentMarkdownWriterTest.assertOffsets(extracted);
     }
 
     @Test void presentationsKeepTheSlideBoundaryRatherThanConcatenatingEveryShape() throws Exception {
@@ -123,6 +210,19 @@ class DocumentFormatAdapterTest {
         assertTrue(text.markdown().contains("\\# literal heading"));
         assertFalse(text.markdown().contains("<script>"));
         DocumentMarkdownWriterTest.assertOffsets(table); DocumentMarkdownWriterTest.assertOffsets(text);
+    }
+
+    @Test void delimitedTableKeepsRowsPastTheFormerDocumentCellBudget() throws Exception {
+        Path source = temp.resolve("long-synthetic.csv");
+        Files.writeString(source, ("X,".repeat(500) + "Y\n").repeat(200) + "Synthetic CSV tail");
+
+        var extracted = new DocumentTextService().extractDetailed(source, "csv", Files.size(source));
+
+        assertEquals("ok", extracted.status());
+        assertTrue(extracted.text().contains("Synthetic CSV tail"));
+        assertTrue(extracted.markdown().contains("Synthetic CSV tail"));
+        assertFalse(extracted.report().truncated());
+        DocumentMarkdownWriterTest.assertOffsets(extracted);
     }
 
     @Test void anUnrestoredLegacyFormulaIsVisibleForReviewButCannotBecomeIndexedEvidence() throws Exception {

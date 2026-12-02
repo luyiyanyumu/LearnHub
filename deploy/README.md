@@ -29,7 +29,9 @@ Windows 可使用 [LearnHub.exe 启动器](../launcher/README.md)。将 EXE 放�
 
 ## 模型服务
 
-在「设置 → 模型档案与分工」中管理服务地址、模型名、密钥和用途，再通过「模型分工」指定各任务使用的档案。对话档案用于对话、翻译、主题 wiki 等生成任务；向量嵌入档案用于知识库和图谱的向量索引。智能体会话也可单独选择对话档案。
+在 **设置 → 模型** 中选择 **大语言模型**、**向量模型** 或 **OCR 模型**，管理服务地址、模型名和密钥，再通过 **模型分工** 指定任务使用的档案。对话档案支持对话、翻译和主题 Wiki 等任务。向量嵌入档案用于知识库和图谱的向量索引。智能体会话也可单独选择对话档案。
+
+可以在 **设置 → 模型 → OCR 模型** 接入自己的服务。基础 Compose 部署可独立运行，Tesseract 和 PP-StructureV3 侧车按需安装。使用云端 OCR 时，为当前实例单独填写服务签发的 API Key。[安装后接入 OCR](../docs/document-ocr.md#安装后接入-ocr)
 
 启用语义检索的步骤：
 
@@ -193,21 +195,19 @@ FRONTEND_CONTAINER_NAME=learn-hub-secondary-frontend
 
 ## 可选 Milvus
 
-默认向量存储为 MySQL。需要使用 Milvus 时，在本目录叠加 Compose 配置：
+默认使用 MySQL 全量扫描。在项目的 `deploy` 目录下，从 PowerShell 或其他终端运行以下命令以启动可选的 Milvus 服务。
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.milvus.yml --profile milvus up -d
 ```
 
-后端容器应通过 `http://milvus:19530` 连接服务。配置地址、切换后端并同步现有兼容向量：
+`docker compose` 管理这组容器。两个 `-f` 分别指定基础配置和叠加的 Milvus 配置。`--profile milvus` 启用可选服务，`up -d` 在后台启动服务。命令成功且服务就绪后，在 LearnHub 中打开 **设置 → 知识库**，设置向量检索后端。
 
-```bash
-curl -X PUT "http://localhost:18080/api/settings" \
-  -H 'Content-Type: application/json' -d '{"milvusUri":"http://milvus:19530"}'
-curl -X POST "http://localhost:18080/api/kb/vector/backend?backend=milvus"
-curl -X POST "http://localhost:18080/api/kb/vector/sync"
-curl "http://localhost:18080/api/kb/vector/status"
-```
+- **MySQL（全量扫描）** 在应用内逐条计算余弦相似度。
+- **Milvus → 精确全量扫描（FLAT）** 由 Milvus 对集合中的向量逐条计算余弦相似度。
+- **Milvus → 近似最近邻（ANN）** 由 Milvus 使用近邻索引加速查询。
+
+使用同一 Compose 网络时，将 **Milvus 服务地址** 填为 `http://milvus:19530`。保存设置后，在索引状态中使用 **同步到 Milvus**，从 MySQL 复制与当前嵌入空间匹配的向量，无需再次调用嵌入模型。FLAT 和 ANN 各使用独立的 Milvus 集合。切换检索方式后，等待自动维护完成，或手动同步当前方式使用的集合。同步完成前或 Milvus 不可用时，查询使用 MySQL 全量扫描，页面会显示实际生效的后端。
 
 上述 curl 多行命令使用 Bash 语法。同步复用当前嵌入空间中已有的向量；更换嵌入服务或模型时，应重建索引。
 

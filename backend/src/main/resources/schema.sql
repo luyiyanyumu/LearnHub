@@ -53,9 +53,9 @@ CREATE TABLE IF NOT EXISTS file_info (
     -- 文本层：资料要"融进知识库"（检索 / wiki / 图谱 / 智能体召回）就必须先有正文。
     -- 抽不出正文的类型（图片、压缩包）靠 summary 手填说明参与检索，仍然是有用的知识入口。
     summary      VARCHAR(500) NULL COMMENT '用户手填说明（抽不出正文的文件靠它参与检索）',
-    text_content MEDIUMTEXT   NULL COMMENT '抽取出的正文（文本/PDF/Office）',
+    text_content LONGTEXT     NULL COMMENT '抽取出的正文（文本/PDF/Office）',
     text_status  VARCHAR(16)  NOT NULL DEFAULT 'pending' COMMENT 'pending/ok/empty/unsupported/skipped/failed',
-    text_chars   INT          NOT NULL DEFAULT 0 COMMENT '正文字数（列表展示，避免查 MEDIUMTEXT）',
+    text_chars   INT          NOT NULL DEFAULT 0 COMMENT '正文字数（列表展示，避免查 LONGTEXT）',
     text_error   VARCHAR(255) NULL COMMENT '抽取失败/跳过的原因',
     extracted_at DATETIME     NULL COMMENT '抽取时间',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -274,7 +274,7 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 SET @c := (SELECT COUNT(*) FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'file_info' AND COLUMN_NAME = 'text_content');
-SET @ddl := IF(@c = 0, 'ALTER TABLE file_info ADD COLUMN text_content MEDIUMTEXT NULL COMMENT ''抽取出的正文'' AFTER summary', 'SELECT 1');
+SET @ddl := IF(@c = 0, 'ALTER TABLE file_info ADD COLUMN text_content LONGTEXT NULL COMMENT ''抽取出的正文'' AFTER summary', 'SELECT 1');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 SET @c := (SELECT COUNT(*) FROM information_schema.COLUMNS
@@ -511,6 +511,22 @@ SET @learnhub_column_exists := (SELECT COUNT(*) FROM information_schema.COLUMNS
   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'model_profile' AND COLUMN_NAME = 'purpose');
 SET @learnhub_ddl := IF(@learnhub_column_exists = 0,
   'ALTER TABLE model_profile ADD COLUMN purpose VARCHAR(16) NOT NULL DEFAULT ''chat'' COMMENT ''chat / embedding'' AFTER provider', 'DO 0');
+PREPARE learnhub_stmt FROM @learnhub_ddl;
+EXECUTE learnhub_stmt;
+DEALLOCATE PREPARE learnhub_stmt;
+
+SET @learnhub_column_exists := (SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'model_profile' AND COLUMN_NAME = 'supports_images');
+SET @learnhub_ddl := IF(@learnhub_column_exists = 0,
+  'ALTER TABLE model_profile ADD COLUMN supports_images TINYINT(1) NULL COMMENT ''支持图片输入；NULL 为未声明'' AFTER model', 'DO 0');
+PREPARE learnhub_stmt FROM @learnhub_ddl;
+EXECUTE learnhub_stmt;
+DEALLOCATE PREPARE learnhub_stmt;
+
+SET @learnhub_column_exists := (SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'model_profile' AND COLUMN_NAME = 'json_prefill');
+SET @learnhub_ddl := IF(@learnhub_column_exists = 0,
+  'ALTER TABLE model_profile ADD COLUMN json_prefill TINYINT(1) NULL COMMENT ''原文自动核对助手 JSON 续写兼容'' AFTER supports_images', 'DO 0');
 PREPARE learnhub_stmt FROM @learnhub_ddl;
 EXECUTE learnhub_stmt;
 DEALLOCATE PREPARE learnhub_stmt;

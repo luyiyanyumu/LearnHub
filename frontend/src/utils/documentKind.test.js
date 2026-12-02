@@ -11,8 +11,9 @@ test('uploaded Word and Markdown original files use their native reading paths',
   assert.equal(documentKind(null), 'other')
 })
 
-test('multi-frame TIFF sources use the image reader and preserve filename fallback', () => {
+test('TIFF and JFIF sources use the image reader with filename fallback', () => {
   assert.equal(documentKind({ ext: 'tif' }), 'image')
   assert.equal(documentKind({ ext: '.TIFF' }), 'image')
   assert.equal(documentKind({ originName: '合成扫描件.TIFF' }), 'image')
+  assert.equal(documentKind({ originName: '合成扫描件.JFIF' }), 'image')
 })

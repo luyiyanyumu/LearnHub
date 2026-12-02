@@ -28,19 +28,25 @@ public class ModelProfile {
     /** 显示名，如「DeepSeek 云端」「本地 Ollama」 */
     private String name;
 
-    /** deepseek / openai / kimi / ark / ollama / lmstudio / vllm / custom */
+    /** 对话、嵌入提供方，或 OCR 引擎 tesseract / ppstructure / deepseek_ocr。 */
     private String provider;
 
-    /** chat（对话/生成）或 embedding（向量嵌入）；历史档案默认 chat。 */
+    /** chat（对话与生成）、embedding（向量嵌入）或 ocr（文档识别）。历史档案默认 chat。 */
     private String purpose;
 
-    /** OpenAI 兼容基址 */
+    /** 由档案用途决定所用协议的服务基址。 */
     private String baseUrl;
 
     /** 密钥；接口层不返回，见 ModelProfileService#mask */
     private String apiKey;
 
     private String model;
+
+    /** User-declared image input for chat profiles. Null identifies a legacy or unspecified capability. */
+    private Boolean supportsImages;
+
+    /** Enables assistant JSON continuation for automatic review of original images. */
+    private Boolean jsonPrefill;
 
     /** 备注：这档准备用来干什么 */
     private String note;

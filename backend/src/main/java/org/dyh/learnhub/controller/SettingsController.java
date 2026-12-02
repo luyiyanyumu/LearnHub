@@ -33,6 +33,8 @@ public class SettingsController {
     private static final List<String> DIAGNOSTIC_KEYS = List.of(
             SettingsService.KEY_EMBED_BASE_URL, SettingsService.KEY_EMBED_MODEL, "kb.vector_enabled",
             SettingsService.KEY_MODEL, SettingsService.KEY_BASE_URL, "kb.vector_backend");
+    private static final String TASK_KEY_PREFIX = SettingsService.modelForTaskKey("");
+    private static final String DECORATIVE_TASK_KEY = SettingsService.modelForTaskKey(ModelRouting.TASK_DECORATIVE);
 
     private final SettingsService settingsService;
     private final ModelProfileService profiles;
@@ -161,12 +163,21 @@ public class SettingsController {
             }
             if (profiles != null && e.getValue() != null && !e.getValue().isBlank()) {
                 String target = e.getValue().trim();
+                String task = key.startsWith(TASK_KEY_PREFIX) ? key.substring(TASK_KEY_PREFIX.length()) : null;
+                String ocrProvider = ModelRouting.ocrProvider(task);
                 try {
-                    if (SettingsService.modelForTaskKey(ModelRouting.TASK_EMBED).equals(key)) {
+                    if (DECORATIVE_TASK_KEY.equals(key)) {
+                        if (!ModelRouting.DECORATIVE_DISABLED.equals(target))
+                            ModelRouting.requireDecorativeProfile(profiles, target);
+                    } else if (ModelRouting.isImageTask(task)) {
+                        ModelRouting.validateImageAssignment(profiles, task, target);
+                    } else if (ocrProvider != null) {
+                        if (!ModelRouting.OCR_DISABLED.equals(target)) profiles.ocrProfile(target, ocrProvider);
+                    } else if (SettingsService.modelForTaskKey(ModelRouting.TASK_EMBED).equals(key)) {
                         if (!ModelRouting.EMBED_DISABLED.equals(target) && !ModelRouting.EMBED_LEGACY.equals(target)) {
                             profiles.embeddingProfile(target);
                         }
-                    } else if ("ai.active_profile".equals(key) || (key.startsWith("ai.model_for_")
+                    } else if ("ai.active_profile".equals(key) || (key.startsWith(TASK_KEY_PREFIX)
                             && !List.of("main", "local", "legacy").contains(target))) {
                         profiles.requireChatProfile(target);
                     }

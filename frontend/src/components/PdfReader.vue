@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist'
 // 官方 viewer 样式：文字层（textLayer）的定位与命中规则都在里面 ——
 // 手写那几条能让 span 位置算对，但鼠标点不到它（实测 elementFromPoint 落在容器上、拖拽选区为空）。
@@ -8,6 +8,8 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { ElMessage } from 'element-plus'
 import { fileApi } from '../api'
 import ReaderTranslation from './ReaderTranslation.vue'
+import SourceCropSelection from './SourceCropSelection.vue'
+import { resolveCropPageSelection } from './sourceCropGeometry.js'
 import { sourceRegionStyle } from '../utils/sourceLocation.js'
 
 /**
@@ -37,7 +39,9 @@ const props = defineProps({
   initial: { type: Object, default: () => ({}) },
   translationCaps: { type: Object, default: () => ({}) },
   sourceLocation: { type: Object, default: null },
+  cropSelection: { type: Object, default: null },
 })
+const emit = defineEmits(['crop-change'])
 
 /**
  * 工作线程 URL 后面挂一个版本查询串。
@@ -76,11 +80,14 @@ let observedWidth = 0
 let io = null
 let saveTimer = null
 let pendingJump = null
-let pendingLocate = false
+let pendingLocate = null
 
 const displayScale = computed(() => scale.value)
 const pageLabel = computed(() => `${pageNo.value} / ${totalPages.value || '–'}`)
 const regionStyle = computed(() => sourceRegionStyle(props.sourceLocation))
+const cropPage = computed(() => Number(props.cropSelection?.page))
+const cropPageDimensions = reactive(new Map())
+const activeCropSelection = computed(() => resolveCropPageSelection(props.cropSelection, cropPageDimensions.get(cropPage.value)))
 
 // ------------------------------------------------------------------
 // 打开与索引
@@ -91,6 +98,7 @@ async function open() {
   error.value = ''
   outline.value = []
   pages.value = []
+  cropPageDimensions.clear()
   try {
     doc = await pdfjsLib.getDocument({ url: props.src, withCredentials: false }).promise
     totalPages.value = doc.numPages
@@ -214,7 +222,10 @@ async function buildContinuous() {
   boxes.forEach((b) => io.observe(b))
   // 先把当前页滚进来
   const cur = host.querySelector(`.pdf-page-box[data-page="${pageNo.value}"]`)
-  if (cur) cur.scrollIntoView({ block: 'start' })
+  if (cur) {
+    cur.scrollIntoView({ block: 'start' })
+    if (Number(pendingLocate?.page) === pageNo.value) await renderOne(pageNo.value, cur, false)
+  }
 }
 
 /**
@@ -223,10 +234,12 @@ async function buildContinuous() {
  */
 async function renderOne(n, holder, fixed) {
   if (!holder) return
-  if (holder.dataset.done === '1') { await revealSourceRegion(n, holder); return }
-  holder.dataset.done = '1'
+  if (holder.dataset.done === '1') { await revealSourceLocation(n, holder); return }
+  if (holder.dataset.done === 'rendering') return
+  holder.dataset.done = 'rendering'
   try {
-    const page = await doc.getPage(n)
+    const currentDocument = doc
+    const page = await currentDocument.getPage(n)
     let s = scale.value
     if (fitWidth.value && wrap.value) {
       const base = page.getViewport({ scale: 1 })
@@ -253,6 +266,12 @@ async function renderOne(n, holder, fixed) {
     })
     if (fixed) renderTask = task
     await task.promise
+    const row = pages.value.find((p) => p.n === n)
+    if (doc === currentDocument && holder.isConnected) {
+      // PDF box coordinates use the top left of the displayed, already-rotated page.
+      const physicalScale = viewport.scale * (viewport.userUnit || 1)
+      cropPageDimensions.set(n, { width: viewport.width / physicalScale, height: viewport.height / physicalScale })
+    }
     // 文字层：透明文字叠在 canvas 上，页面里的文本才能被选中
     const textHost = holder.querySelector('.pdf-textlayer')
     if (textHost) {
@@ -272,23 +291,27 @@ async function renderOne(n, holder, fixed) {
       })
       await layer.render()
       const spans = textHost.querySelectorAll('span').length
-      const row = pages.value.find((p) => p.n === n)
       if (row) row.spans = spans
       textSpans.value += spans
     }
-    await revealSourceRegion(n, holder)
+    holder.dataset.done = '1'
+    await revealSourceLocation(n, holder)
   } catch (e) {
+    holder.dataset.done = '0'
     if (!/cancel/i.test(String(e?.name || e?.message))) {
       error.value = '渲染第 ' + n + ' 页失败：' + (e?.message || e)
     }
   }
 }
 
-async function revealSourceRegion(n, holder) {
-  if (!pendingLocate || Number(props.sourceLocation?.page) !== n) return
+async function revealSourceLocation(n, holder) {
+  const location = pendingLocate
+  if (Number(location?.page) !== n) return
   await nextTick()
-  holder.querySelector('.pdf-source-highlight')?.scrollIntoView({ block: 'center', inline: 'nearest' })
-  pendingLocate = false
+  const target = location.rect ? holder.querySelector('.source-crop-box, .pdf-source-highlight') || holder : holder
+  if (pendingLocate !== location || !target?.getClientRects().length) return
+  target.scrollIntoView({ block: location.rect ? 'center' : 'start', inline: 'nearest' })
+  pendingLocate = null
 }
 
 function go(delta) {
@@ -411,9 +434,16 @@ function onKey(e) {
 
 watch(() => props.src, open)
 watch(() => props.sourceLocation, location => {
-  pendingLocate = !!location?.rect
+  pendingLocate = location?.page ? location : null
   if (location?.page) jump(location.page)
-}, { immediate: true })
+}, { immediate: true, flush: 'post' })
+watch(cropPage, page => {
+  if (!(page > 0)) return
+  pendingLocate = props.cropSelection
+  if (page !== Number(props.sourceLocation?.page)) return jump(page)
+  const holder = wrap.value?.querySelector(`.pdf-page-box[data-page="${page}"]`)
+  if (holder?.dataset.done === '1') revealSourceLocation(page, holder)
+}, { immediate: true, flush: 'post' })
 defineExpose({ jump, focusSource: () => wrap.value?.focus({ preventScroll: true }) })
 onBeforeUnmount(() => {
   if (renderTask) { try { renderTask.cancel() } catch (e) { /* ignore */ } }
@@ -489,7 +519,11 @@ window.addEventListener('keydown', onKey)
             <canvas class="pdf-canvas"></canvas>
             <!-- 透明文字层：让页面里的文字可选中（pdf.js 的 textLayer 样式在全局 CSS 里） -->
             <div class="pdf-textlayer textLayer"></div>
-            <div v-if="regionStyle && Number(sourceLocation?.page) === p.n" class="pdf-source-highlight" :style="regionStyle" role="img" aria-label="原文定位区域"></div>
+            <SourceCropSelection
+              v-if="cropPage === p.n && activeCropSelection"
+              :selection="activeCropSelection" @crop-change="emit('crop-change', $event)"
+            />
+            <div v-else-if="regionStyle && Number(sourceLocation?.page) === p.n" class="pdf-source-highlight" :style="regionStyle" role="img" aria-label="原文定位区域"></div>
             <span class="pdf-page-no">
               {{ p.n }} / {{ totalPages }}
               <template v-if="p.spans"> · {{ p.spans }} 段文字</template>
@@ -608,6 +642,8 @@ window.addEventListener('keydown', onKey)
 }
 .pdf-pages {
   display: flex;
+  width: max-content;
+  min-width: 100%;
   gap: 12px;
   justify-content: center;
   align-items: flex-start;

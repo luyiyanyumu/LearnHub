@@ -1,13 +1,20 @@
 package org.dyh.learnhub.service;
 
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.dyh.learnhub.entity.FileInfo;
 import org.dyh.learnhub.mapper.FileInfoMapper;
+import org.dyh.learnhub.service.FileStorageService.CleaningMethod;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -15,6 +22,8 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.zip.ZipInputStream;
 
 import static org.dyh.learnhub.service.DocumentIngestionService.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -29,6 +38,7 @@ class DocumentScanUpgradeTest {
     FileInfoMapper mapper;
     DocumentTextService parser;
     FileStorageService storage;
+    DocumentMediaProcessor mediaProcessor;
     DocumentExtractionStore store = new DocumentExtractionStore();
 
     @BeforeEach void setup() throws Exception {
@@ -46,18 +56,25 @@ class DocumentScanUpgradeTest {
         storage=new FileStorageService(mapper,null,parser,null,null,null,mock(ApplicationEventPublisher.class),null,null,null);
     }
 
-    @AfterEach void cleanup() { System.setProperty("user.dir",priorDirectory); }
+    @AfterEach void cleanup() {
+        if (mediaProcessor != null) mediaProcessor.close();
+        System.setProperty("user.dir",priorDirectory);
+    }
 
     Extraction result(int scanned,int total,String version,String prefix,boolean partial) {
         var pages=new ArrayList<Page>();
+        String method = VISION_PIPELINE_VERSION.equals(version) ? "vision"
+                : DEEPSEEK_OCR_PIPELINE_VERSION.equals(version) ? DEEPSEEK_OCR_METHOD
+                : STRUCTURED_PIPELINE_VERSION.equals(version) ? "ocr" : "text";
+        Double confidence = Set.of("vision", DEEPSEEK_OCR_METHOD).contains(method) ? null : .98;
         for (int page=1;page<=scanned;page++) {
             String text=prefix+" evidence on source page "+page;
             var block=new Block("p"+page+"-b1","para",text,text,page,new double[]{10,10,110,30},120,160,
-                    .98,"accepted",true,-1,-1);
-            pages.add(new Page(page,120,160,"pt",version.equals(STRUCTURED_PIPELINE_VERSION)?"ocr":"text",List.of(block)));
+                    confidence,"accepted",true,-1,-1);
+            pages.add(new Page(page,120,160,"pt",method,List.of(block)));
         }
         return DocumentMarkdownWriter.render(new Extraction("ok","",0,null,revision,version,List.copyOf(pages),
-                new QualityReport(total,scanned,version.equals(STRUCTURED_PIPELINE_VERSION)?scanned:0,0,.98,
+                new QualityReport(total,scanned,"ocr".equals(method)?scanned:0,0,confidence,
                         scanned<total?List.of("已达到单次 20 页 OCR 上限；再次继续抽取可处理剩余页"):List.of(),scanned<total,partial)));
     }
 
@@ -73,6 +90,7 @@ class DocumentScanUpgradeTest {
         when(parser.extractForJob(eq(source),eq("pdf"),anyLong(),eq(true),isNull(),any())).thenReturn(batch);
         var first=storage.extractInBackground(8L,false,false,ignored -> { });
         assertEquals(true,first.get("pendingUpgrade"));
+        assertNull(first.get("cloudFormulaReviewScan"));
         assertEquals(old.text(),file.getTextContent());
         assertEquals(20,((Map<?,?>)first.get("scanProgress")).get("completedPages"));
         assertEquals(25,((Map<?,?>)first.get("extraction")).get("completedPages"));
@@ -90,6 +108,8 @@ class DocumentScanUpgradeTest {
         assertEquals(true,second.get("pendingUpgrade"));
         assertEquals(old.text(),file.getTextContent());
         var shown=storage.markdownOf(8L);
+        assertEquals(new FileStorageService.CloudFormulaReviewScan("candidate", revision, (String)shown.get("artifactRevision")),
+                second.get("cloudFormulaReviewScan"));
         storage.publishScan(8L,revision,(String)shown.get("artifactRevision"));
         second=storage.detailMap(8L);
         assertNull(second.get("pendingUpgrade"));
@@ -106,6 +126,7 @@ class DocumentScanUpgradeTest {
         when(parser.extractForJob(eq(source),eq("pdf"),anyLong(),eq(true),notNull(),any())).thenReturn(batch);
         var stalled=storage.extractInBackground(8L,false,true,ignored -> { });
         assertEquals(true,stalled.get("noProgress"));
+        assertNull(stalled.get("cloudFormulaReviewScan"));
         assertEquals(true,stalled.get("pendingUpgrade"));
         assertEquals(old.text(),file.getTextContent());
         when(parser.extractForJob(eq(source),eq("pdf"),anyLong(),eq(true),isNull(),any()))
@@ -141,10 +162,29 @@ class DocumentScanUpgradeTest {
         var detail=storage.extractInBackground(8L,false,false,ignored -> { });
         assertEquals(true,detail.get("pendingUpgrade"));
         assertEquals(1L,detail.get("pendingFormulas"));
+        assertInstanceOf(FileStorageService.CloudFormulaReviewScan.class, detail.get("cloudFormulaReviewScan"));
         assertEquals(old.text(),file.getTextContent());
         assertTrue(filesMarkdown().contains("Corrected scan"));
         assertFalse(file.getTextContent().contains("x=8"));
         assertEquals("needs_review",store.readPendingScan(8L,source).orElseThrow().pages().getFirst().blocks().getLast().latexStatus());
+    }
+
+    @Test void aFullyScannedEquationOnlyPageCanStartReviewBeforeItHasIndexedText() throws Exception {
+        publish(result(1, 1, PIPELINE_VERSION, "Synthetic old text", false));
+        var base = result(1, 1, STRUCTURED_PIPELINE_VERSION, "Synthetic equation page", false);
+        var formula = new Block("p1-formula", "formula", "", "", 1, new double[]{20, 50, 90, 80}, 120, 160, null,
+                "non_text", false, -1, -1, 0, null, "x=8", "needs_review", "待核对");
+        var next = DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, revision, STRUCTURED_PIPELINE_VERSION,
+                List.of(new Page(1, 120, 160, "pt", "ocr", List.of(formula))), base.report()));
+        assertEquals("empty", next.status());
+        assertEquals(0, next.completedPages());
+        when(parser.extractForJob(eq(source), eq("pdf"), anyLong(), eq(true), isNull(), any())).thenReturn(next);
+
+        var detail = storage.extractInBackground(8L, true, false, ignored -> { });
+        var candidate = storage.markdownOf(8L, "candidate", null, null);
+        assertEquals(new FileStorageService.CloudFormulaReviewScan("candidate", revision, (String) candidate.get("artifactRevision")),
+                detail.get("cloudFormulaReviewScan"));
+        verify(mapper, never()).updateById(any(FileInfo.class));
     }
 
     @Test void unmatchedOldEvidenceKeepsFullCandidateVisibleAndCandidateFormulaReviewCannotModifyPublishedVersion() throws Exception {
@@ -208,6 +248,256 @@ class DocumentScanUpgradeTest {
         store.savePendingScan(8L,source,result(20,25,STRUCTURED_PIPELINE_VERSION,"Candidate",true));
         when(mapper.selectList(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(List.of(file));
         assertEquals(List.of(8L),storage.markdownCandidates(false,false));
+    }
+
+    @Test void multimodalStagesEvenWithoutExistingTextAndPublishesOnlyAfterReview() throws Exception {
+        var vision = result(1,1,VISION_PIPELINE_VERSION,"Synthetic model",false);
+        when(parser.extractWithVision(eq(source),eq("pdf"),isNull(),any())).thenReturn(vision);
+        var staged = storage.extractInBackground(8L,false,false, ignored -> {},false,CleaningMethod.VISION);
+        assertEquals(true,staged.get("pendingUpgrade"));
+        assertEquals(VISION_PIPELINE_VERSION,store.readPendingScanSummary(8L,source).orElseThrow().get("pipelineVersion"));
+        assertNull(file.getTextContent());
+        assertTrue(storage.hasPendingScan(8L));
+        assertFalse(storage.hasPendingLocalScan(8L));
+        verify(mapper,never()).updateById(any(FileInfo.class));
+        verify(parser,never()).extractForJob(any(),anyString(),anyLong(),anyBoolean(),any(),any());
+        assertThrows(IllegalStateException.class, () -> storage.processMedia(8L,false));
+        assertNull(file.getTextContent(), "media processing cannot publish the first candidate");
+
+        var review = storage.markdownOf(8L);
+        assertEquals("candidate",review.get("selectedVersion"));
+        assertEquals("",review.get("indexedMarkdown"));
+        storage.publishScan(8L,revision,(String)review.get("artifactRevision"));
+        assertEquals(vision.text(),file.getTextContent());
+        assertTrue(storage.isCurrentMarkdown(8L));
+        assertTrue(store.readPendingScan(8L,source).isEmpty());
+    }
+
+    @Test void deepSeekCandidateRemainsSeparateUntilReviewedAndCannotResumeAsAnotherMethod() throws Exception {
+        var cloud = result(1, 1, DEEPSEEK_OCR_PIPELINE_VERSION, "Synthetic cloud OCR", false);
+        file.setSize(DocumentDeepSeekOcrClient.MAX_FILE_BYTES + 1);
+        when(parser.extractWithDeepSeekOcr(eq(source), eq("pdf"), isNull(), any())).thenReturn(cloud);
+        when(parser.supportsPageExtraction("pdf")).thenReturn(true);
+
+        var staged = storage.extractInBackground(8L, false, false, ignored -> {}, false, CleaningMethod.DEEPSEEK_OCR);
+        assertEquals(true, staged.get("pendingUpgrade"));
+        assertEquals(DEEPSEEK_OCR_PIPELINE_VERSION, store.readPendingScan(8L, source).orElseThrow().pipelineVersion());
+        assertFalse(storage.hasPendingLocalScan(8L));
+        assertNull(file.getTextContent());
+        assertThrows(IllegalArgumentException.class,
+                () -> storage.extractInBackground(8L, false, true, ignored -> {}, false, CleaningMethod.VISION));
+
+        var review = storage.markdownOf(8L);
+        assertEquals("candidate", review.get("selectedVersion"));
+        storage.publishScan(8L, revision, (String) review.get("artifactRevision"));
+        assertEquals(cloud.text(), file.getTextContent());
+        assertTrue(storage.isCurrentMarkdown(8L));
+    }
+
+    @Test void deepSeekResumeReusesCompletePublishedSourcePageWithoutCallingEitherCloudRecognizer() throws Exception {
+        var published = result(2, 2, STRUCTURED_PIPELINE_VERSION, "Verified published OCR", false);
+        publish(published);
+        var deepSeek = result(1, 2, DEEPSEEK_OCR_PIPELINE_VERSION, "Verified DeepSeek sibling page", true);
+        var truncated = new Block("p2-cutoff", "para", "Unusable truncated output", "Unusable truncated output", 2,
+                new double[]{10, 10, 110, 30}, 120, 160, null, "deepseek_ocr_truncated", false, -1, -1);
+        var pending = DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, revision, DEEPSEEK_OCR_PIPELINE_VERSION,
+                List.of(deepSeek.pages().getFirst(), new Page(2, 120, 160, "pt", DEEPSEEK_OCR_METHOD, List.of(truncated), "Printed-2")),
+                new QualityReport(2, 2, 2, 1, null, List.of("第 2 页 DeepSeek OCR 上下半页补扫结果仍被截断"), false, true)));
+        store.savePendingScan(8L, source, pending);
+
+        storage.extractInBackground(8L, false, true, ignored -> {}, false, CleaningMethod.DEEPSEEK_OCR);
+
+        var candidate = store.readPendingScan(8L, source).orElseThrow();
+        assertEquals(2, candidate.completedPages());
+        assertEquals(deepSeek.pages().getFirst().blocks().getFirst().cleanText(), candidate.pages().getFirst().blocks().getFirst().cleanText());
+        assertEquals("Printed-2", candidate.pages().getLast().label());
+        var restored = candidate.pages().getLast().blocks().getFirst();
+        assertTrue(restored.id().endsWith("-reused-published"));
+        assertEquals(published.pages().getLast().blocks().getFirst().cleanText(), restored.cleanText());
+        assertArrayEquals(published.pages().getLast().blocks().getFirst().rect(), restored.rect());
+        assertEquals("reused_published", DocumentExtractionStore.locate(candidate, restored.cleanText()).getFirst().method());
+        assertTrue(candidate.report().warnings().stream().anyMatch(warning -> warning.contains("第 2 页已发布的识别结果")));
+        assertEquals(published.text(), file.getTextContent());
+        assertEquals(true, ((Map<?, ?>) storage.markdownOf(8L).get("retrievalReview")).get("canPublish"));
+        verify(parser, never()).extractWithDeepSeekOcr(any(), anyString(), any(), any());
+        verify(parser, never()).extractWithVision(any(), anyString(), any(), any());
+        verify(mapper, never()).updateById(any(FileInfo.class));
+    }
+
+    @Test void multimodalFigureOnlyScanStagesTheOriginalCropWithoutPublishingEmptyRetrieval() throws Exception {
+        usePdfWithOriginalFigures(1);
+        var result = new Extraction("empty", "", 0, null, revision, VISION_PIPELINE_VERSION,
+                List.of(visionFigurePage(1)), new QualityReport(1, 1, 0, 1, null, List.of(), false, true));
+        when(parser.extractWithVision(eq(source), eq("pdf"), isNull(), any())).thenReturn(result);
+
+        var staged = storage.extractInBackground(8L, false, false, ignored -> {}, false, CleaningMethod.VISION);
+
+        assertEquals(true, staged.get("pendingUpgrade"));
+        var saved = store.readPendingScan(8L, source).orElseThrow();
+        assertEquals(1, saved.completedPages());
+        assertTrue(saved.text().isEmpty());
+        var figure = saved.pages().getFirst().blocks().getFirst();
+        assertTrue(isRetainedVisionPicture(figure));
+        assertArrayEquals(new double[]{20, 30, 90, 120}, figure.rect(), .001);
+        assertFalse(figure.indexed());
+
+        var review = storage.markdownOf(8L);
+        assertEquals(true, ((Map<?, ?>) review.get("reviewSummary")).get("complete"));
+        var retrievalReview = (Map<?, ?>) review.get("retrievalReview");
+        assertEquals(false, retrievalReview.get("canPublish"));
+        assertEquals(List.of("没有合格的检索正文，可阅读或下载原图"), retrievalReview.get("blockers"));
+        String artifactRevision = (String) review.get("artifactRevision");
+        assertEquals(saved.markdown(), new String(storage.markdownBytes(8L, "candidate", revision, artifactRevision), StandardCharsets.UTF_8));
+        assertTrue(saved.markdown().contains(figure.src()));
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(storage.markdownBundle(8L, "candidate", revision, artifactRevision)))) {
+            var names = new ArrayList<String>();
+            for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) names.add(entry.getName());
+            assertTrue(names.containsAll(List.of("document.md", "locations.json", figure.src())));
+        }
+        assertThrows(IllegalStateException.class, () -> storage.publishScan(8L, revision, artifactRevision));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+    }
+
+    @Test void multimodalMixedDocumentPublishesItsTextAfterRetainingTheFigureOnlyPage() throws Exception {
+        usePdfWithOriginalFigures(2);
+        var text = result(1, 2, VISION_PIPELINE_VERSION, "Synthetic reading content", true);
+        var result = new Extraction("ok", text.text(), text.chars(), null, revision, VISION_PIPELINE_VERSION,
+                List.of(text.pages().getFirst(), visionFigurePage(2)), new QualityReport(2, 2, 0, 1, null, List.of(), false, true));
+        when(parser.extractWithVision(eq(source), eq("pdf"), isNull(), any())).thenReturn(result);
+
+        storage.extractInBackground(8L, false, false, ignored -> {}, false, CleaningMethod.VISION);
+
+        var review = storage.markdownOf(8L);
+        assertEquals(true, ((Map<?, ?>) review.get("retrievalReview")).get("canPublish"));
+        var pending = store.readPendingScan(8L, source).orElseThrow();
+        assertEquals(2, pending.completedPages());
+        var figure = pending.pages().getLast().blocks().getFirst();
+        assertTrue(isRetainedVisionPicture(figure));
+        assertTrue(pending.markdown().contains("source-page-2"));
+        assertTrue(pending.markdown().contains(figure.src()));
+        storage.publishScan(8L, revision, (String) review.get("artifactRevision"));
+        assertEquals(text.text(), file.getTextContent());
+        assertTrue(storage.isCurrentMarkdown(8L));
+    }
+
+    private void usePdfWithOriginalFigures(int pages) throws Exception {
+        try (var pdf = new PDDocument()) {
+            for (int index = 0; index < pages; index++) {
+                var page = new PDPage(new PDRectangle(120, 160));
+                pdf.addPage(page);
+                try (var stream = new PDPageContentStream(pdf, page)) {
+                    stream.addRect(20, 40, 70, 90);
+                    stream.fill();
+                }
+            }
+            pdf.save(source.toFile());
+        }
+        file.setSize(Files.size(source));
+        revision = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(source)));
+        mediaProcessor = new DocumentMediaProcessor(new PdfLayoutExtractor(), mock(DocumentOcrClient.class), mock(DocumentVisionClient.class));
+        storage.setMediaProcessor(mediaProcessor);
+    }
+
+    private static Page visionFigurePage(int page) {
+        var figure = new Block("p" + page + "-b1", "figure", "", "", page, new double[]{20, 30, 90, 120},
+                120, 160, null, "non_text", false, -1, -1);
+        return new Page(page, 120, 160, "pt", "vision", List.of(figure));
+    }
+
+    @Test void explicitLocalCleaningDoesNotSendImagesForMediaRecognition() {
+        when(parser.prefersStructured("pdf")).thenReturn(false);
+        var local = result(1,1,PIPELINE_VERSION,"Local document",false);
+        when(parser.extractForJob(eq(source),eq("pdf"),anyLong(),eq(false),isNull(),any())).thenReturn(local);
+        var media = mock(DocumentMediaProcessor.class);
+        when(media.process(8L,source,"pdf",local,false,false)).thenReturn(local);
+        storage.setMediaProcessor(media);
+
+        storage.extractInBackground(8L,false,false, ignored -> {},false,CleaningMethod.OCR);
+
+        verify(media).process(8L,source,"pdf",local,false,false);
+        verify(media,never()).process(anyLong(),any(),anyString(),any(),anyBoolean(),eq(true));
+        verify(parser,never()).extractWithVision(any(),anyString(),any(),any());
+    }
+
+    @Test void multimodalResumeAndReplacementRequireMatchingEngineAndUsableResults() throws Exception {
+        var old = result(2,2,STRUCTURED_PIPELINE_VERSION,"Published OCR",false);
+        publish(old);
+        var first = result(1,2,VISION_PIPELINE_VERSION,"Model batch",true);
+        store.savePendingScan(8L,source,first);
+        when(mapper.selectList(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(List.of(file));
+        assertTrue(storage.markdownCandidates(false,true).isEmpty());
+        assertTrue(storage.markdownCandidates(true,true).isEmpty());
+        assertThrows(IllegalArgumentException.class,() -> storage.extractInBackground(8L,true,true,ignored -> {}));
+        verify(parser,never()).extractForJob(any(),anyString(),anyLong(),anyBoolean(),any(),any());
+
+        var failed = new Extraction("failed","",0,"合成识别失败",revision,VISION_PIPELINE_VERSION,
+                List.of(new Page(1,120,160,"pt","vision",List.of())),
+                new QualityReport(2,1,0,1,null,List.of(),false,true));
+        when(parser.extractWithVision(eq(source),eq("pdf"),isNull(),any())).thenReturn(failed);
+        assertThrows(IllegalStateException.class,() -> storage.extractInBackground(8L,false,false, ignored -> {},false,CleaningMethod.VISION));
+        assertEquals(first.text(),store.readPendingScan(8L,source).orElseThrow().text());
+
+        var complete = result(2,2,VISION_PIPELINE_VERSION,"Model batch",false);
+        when(parser.extractWithVision(eq(source),eq("pdf"),notNull(),any())).thenAnswer(call -> {
+            Extraction previous = call.getArgument(2);
+            assertEquals(first.text(),previous.text());
+            return complete;
+        });
+        assertEquals(true,storage.extractInBackground(8L,false,true, ignored -> {},false,CleaningMethod.VISION).get("pendingUpgrade"));
+        assertEquals(complete.text(),store.readPendingScan(8L,source).orElseThrow().text());
+        assertEquals(old.text(),file.getTextContent());
+        verify(mapper,never()).updateById(any(FileInfo.class));
+    }
+
+    @Test void multimodalCannotRemoveAnExistingReviewedFormula() throws Exception {
+        var old = result(1,1,STRUCTURED_PIPELINE_VERSION,"Published OCR",false);
+        var formula = new Block("p1-formula","formula","","x=8",1,new double[]{20,50,90,80},120,160,null,"accepted",true,
+                -1,-1,0,null,"x=8","recognized","已人工核对");
+        var oldBlocks = List.of(old.pages().getFirst().blocks().getFirst(), formula);
+        publish(DocumentMarkdownWriter.render(new Extraction("ok","",0,null,revision,old.pipelineVersion(),
+                List.of(new Page(1,120,160,"pt","ocr",oldBlocks)),old.report())));
+        var vision = result(1,1,VISION_PIPELINE_VERSION,"Model missed formula",false);
+        when(parser.extractWithVision(eq(source),eq("pdf"),isNull(),any())).thenReturn(vision);
+        var staged = storage.extractInBackground(8L,false,false, ignored -> {},false,CleaningMethod.VISION);
+        assertEquals(true,staged.get("pendingUpgrade"));
+        var review = storage.markdownOf(8L);
+        assertFalse((Boolean)((Map<?,?>)review.get("retrievalReview")).get("canPublish"));
+        assertThrows(IllegalStateException.class,() -> storage.publishScan(8L,revision,(String)review.get("artifactRevision")));
+        assertTrue(file.getTextContent().contains("x=8"));
+    }
+
+    @Test void cleaningKeepsPreviouslyTranscribedQuestionWhenTheOriginalCropMatches() throws Exception {
+        String question = "图中共有几个圆？";
+        String asset = "assets/" + "a".repeat(64) + ".png";
+        var oldFigure = new Block("p1-figure", "figure", question, question, 1,
+                new double[]{10, 50, 110, 150}, 120, 160, null, "accepted", true,
+                -1, -1, 0, asset, null, null, null, null, -1, -1,
+                new Presentation(null, "block", null, null, null, "page-image:p1-figure", question));
+        var retainedFigure = new Block("p1-new-figure", "figure", "", "", 1,
+                oldFigure.rect(), 120, 160, null, "non_text", false,
+                -1, -1, 0, asset, null, null, null, null, -1, -1,
+                new Presentation(null, "block", 200.0, null, null, "page-image:p1-new-figure"));
+        var published = result(1, 1, VISION_PIPELINE_VERSION, "Synthetic page", false);
+        var next = result(1, 1, STRUCTURED_PIPELINE_VERSION, "Synthetic page", false);
+        var oldPage = published.pages().getFirst();
+        var nextPage = next.pages().getFirst();
+        publish(DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, revision, published.pipelineVersion(),
+                List.of(new Page(1, 120, 160, "pt", oldPage.method(), List.of(oldPage.blocks().getFirst(), oldFigure))),
+                published.report())));
+        var inferred = new Extraction("ok", "", 0, null, revision, next.pipelineVersion(),
+                List.of(new Page(1, 120, 160, "pt", nextPage.method(), List.of(nextPage.blocks().getFirst(), retainedFigure))),
+                next.report());
+        when(parser.extractForJob(eq(source), eq("pdf"), anyLong(), eq(true), isNull(), any())).thenReturn(inferred);
+        var media = mock(DocumentMediaProcessor.class);
+        when(media.process(8L, source, "pdf", inferred, false, false)).thenReturn(inferred);
+        storage.setMediaProcessor(media);
+
+        assertEquals(true, storage.extractInBackground(8L, true, false, ignored -> { }).get("pendingUpgrade"));
+        var candidate = store.readPendingScan(8L, source).orElseThrow();
+        var figure = candidate.pages().getFirst().blocks().getLast();
+        assertEquals(question, figure.presentation().questionText());
+        assertEquals(200.0, figure.presentation().widthPx());
+        assertEquals(question, candidate.text().substring(figure.start(), figure.end()));
     }
 
     Extraction withAutomaticDescription(Extraction input) {

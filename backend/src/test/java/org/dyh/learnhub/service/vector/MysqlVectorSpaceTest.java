@@ -44,6 +44,40 @@ class MysqlVectorSpaceTest {
         assertEquals(List.of(3L), store.search(space, new float[]{1, 0}, 10).stream().map(VectorStore.VecHit::id).toList());
     }
 
+    @Test void cachedNormsKeepTheExactScoresAndRowOrderIncludingZeroAndInvalidVectors() {
+        String space = "a".repeat(64);
+        float[] query = {0.75f, -0.32f, 0.13f, Float.MIN_NORMAL};
+        float[] first = {0.12f, -0.25f, -0.89f, Float.MAX_VALUE};
+        float[] zero = {0, -0.0f, 0, 0};
+        float[] invalid = {Float.POSITIVE_INFINITY, 0, 0, 0};
+        float[] last = {0.75f, -0.32f, 0.13f, Float.MIN_NORMAL};
+        when(mapper.cacheFingerprint()).thenReturn("stable");
+        when(mapper.loadAll()).thenReturn(List.of(row(8, space, first), row(2, space, zero),
+                row(4, space, invalid), row(1, space, last)));
+
+        var hits = store.search(space, query, 1);
+        assertEquals(List.of(8L, 2L, 1L), hits.stream().map(VectorStore.VecHit::id).toList());
+        assertEquals(EmbeddingClient.cosine(query, first), hits.get(0).score());
+        assertEquals(EmbeddingClient.cosine(query, zero), hits.get(1).score());
+        assertEquals(EmbeddingClient.cosine(query, last), hits.get(2).score());
+        assertEquals(List.of(0d, 0d, EmbeddingClient.cosine(zero, invalid), 0d),
+                store.search(space, zero, 1).stream().map(VectorStore.VecHit::score).toList());
+        verify(mapper).loadAll();
+    }
+
+    @Test void explicitInvalidationRefreshesVectorNormsEvenWithTheSameFingerprint() {
+        String space = "a".repeat(64);
+        float[] query = {1, 2};
+        float[] replacement = {100, -10};
+        when(mapper.cacheFingerprint()).thenReturn("stable");
+        when(mapper.loadAll()).thenReturn(List.of(row(1, space, query)), List.of(row(1, space, replacement)));
+
+        assertEquals(EmbeddingClient.cosine(query, query), store.search(space, query, 1).getFirst().score());
+        store.replaceSource(space, "note", 1L, List.of());
+        assertEquals(EmbeddingClient.cosine(query, replacement), store.search(space, query, 1).getFirst().score());
+        verify(mapper, times(2)).loadAll();
+    }
+
     @Test void cacheRefreshesWhenSpaceChangesWithoutScaleChanging() {
         String a = "a".repeat(64), b = "b".repeat(64);
         when(mapper.cacheFingerprint()).thenReturn("first", "second");

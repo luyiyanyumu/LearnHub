@@ -31,7 +31,9 @@ import java.util.Set;
 /** Local format adapters only. No document can select a model, network endpoint, or output filesystem path. */
 public final class DocumentFormatAdapter {
     private DocumentFormatAdapter() { }
-    private static final int MAX_BLOCKS = 20000, MAX_RAW_CHARS = 800000, MAX_CELLS = 100000;
+    private static final int MAX_SPREADSHEET_COLUMNS = 1000;
+    private static final int MAX_SPREADSHEET_PADDING_CELLS = 100_000;
+    private static final int MAX_DELIMITED_COLUMNS = 100_000;
     private static final Map<String, String> LANGUAGES = Map.ofEntries(
             Map.entry("java", "java"), Map.entry("py", "python"), Map.entry("js", "javascript"), Map.entry("mjs", "javascript"),
             Map.entry("cjs", "javascript"), Map.entry("ts", "typescript"), Map.entry("vue", "vue"), Map.entry("jsx", "jsx"),
@@ -58,7 +60,6 @@ public final class DocumentFormatAdapter {
     }
 
     public static DocumentIngestionService.Extraction fromText(Path path, String ext, String text, boolean truncated) throws IOException {
-        if (text.length() > MAX_RAW_CHARS) throw new IOException("文本文档超过 80 万字符转换上限，原件已保留");
         String content = text.replace("\r\n", "\n").replace('\r', '\n').replace("\uFEFF", "").replace("\u0000", "");
         List<DocumentIngestionService.Block> blocks = new ArrayList<>();
         if (Set.of("md", "markdown").contains(ext)) {
@@ -88,11 +89,6 @@ public final class DocumentFormatAdapter {
 
     static DocumentIngestionService.Extraction wrap(Path path, List<DocumentIngestionService.Page> pages,
                                                     List<String> warnings, boolean truncated) throws IOException {
-        int blocks = 0, chars = 0;
-        for (var page : pages) for (var block : page.blocks()) {
-            chars += block.rawText().length();
-            if (++blocks > MAX_BLOCKS || chars > MAX_RAW_CHARS) throw new IOException("文档超过 20000 块/80 万原始字符转换上限，原件已保留");
-        }
         String hash = DocumentIngestionService.fromLegacy(path, new DocumentTextService.Extracted("empty", "", null, 0)).sourceSha256();
         if (hash.isBlank()) throw new IOException("原件哈希读取失败，未提交无版本的 Markdown 结果");
         var report = new DocumentIngestionService.QualityReport(pages.size(), pages.size(), 0, 0, null,
@@ -112,13 +108,19 @@ public final class DocumentFormatAdapter {
         List<DocumentIngestionService.Page> pages = new ArrayList<>();
         try (Workbook workbook = WorkbookFactory.create(path.toFile())) {
             DataFormatter formatter = new DataFormatter(Locale.ROOT);
-            int cells = 0;
             for (int s = 0; s < workbook.getNumberOfSheets(); s++) {
                 var sheet = workbook.getSheetAt(s);
                 int columns = 0;
-                for (Row row : sheet) columns = Math.max(columns, row.getLastCellNum());
-                if (columns > 1000 || (long) (sheet.getLastRowNum() + 1) * columns > MAX_CELLS - cells)
-                    throw new IOException("工作表超过 10 万单元格转换上限，原件已保留");
+                long occupiedCells = 0;
+                for (Row row : sheet) {
+                    columns = Math.max(columns, row.getLastCellNum());
+                    occupiedCells += row.getPhysicalNumberOfCells();
+                }
+                if (columns > MAX_SPREADSHEET_COLUMNS)
+                    throw new IOException("工作表列数超过 1000，原件已保留");
+                long rectangularCells = (long) (sheet.getLastRowNum() - sheet.getFirstRowNum() + 1) * columns;
+                if (rectangularCells - occupiedCells > MAX_SPREADSHEET_PADDING_CELLS)
+                    throw new IOException("工作表中空白单元格的补齐范围过大，原件已保留");
                 List<List<String>> rows = new ArrayList<>();
                 for (int r = sheet.getFirstRowNum(); r <= sheet.getLastRowNum() && columns > 0; r++) {
                     Row row = sheet.getRow(r); List<String> values = new ArrayList<>();
@@ -126,7 +128,6 @@ public final class DocumentFormatAdapter {
                         var cell = row == null ? null : row.getCell(c, Row.MissingCellPolicy.RETURN_BLANK_AS_NULL);
                         values.add(cell == null ? "" : cell.getCellType() == org.apache.poi.ss.usermodel.CellType.FORMULA
                                 ? "=" + cell.getCellFormula() : formatter.formatCellValue(cell));
-                        cells++;
                     }
                     rows.add(values);
                 }
@@ -212,19 +213,22 @@ public final class DocumentFormatAdapter {
 
     private static List<List<String>> delimited(String text, char delimiter) throws IOException {
         List<List<String>> rows = new ArrayList<>(); List<String> row = new ArrayList<>(); StringBuilder field = new StringBuilder();
-        boolean quoted = false; int cells = 0;
+        boolean quoted = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (c == '"' && quoted && i + 1 < text.length() && text.charAt(i + 1) == '"') { field.append('"'); i++; }
             else if (c == '"' && (quoted || field.isEmpty())) quoted = !quoted;
             else if (!quoted && (c == delimiter || c == '\n')) {
                 row.add(field.toString()); field.setLength(0);
-                if (++cells > MAX_CELLS) throw new IOException("分隔表格超过 10 万单元格上限");
+                if (row.size() > MAX_DELIMITED_COLUMNS) throw new IOException("分隔表格的单行超过 10 万列，原件已保留");
                 if (c == '\n') { rows.add(List.copyOf(row)); row.clear(); }
             } else field.append(c);
         }
         if (quoted) throw new IOException("分隔表格包含未闭合引号，原件已保留");
-        if (!row.isEmpty() || !field.isEmpty()) { row.add(field.toString()); rows.add(List.copyOf(row)); }
+        if (!row.isEmpty() || !field.isEmpty()) {
+            if (row.size() >= MAX_DELIMITED_COLUMNS) throw new IOException("分隔表格的单行超过 10 万列，原件已保留");
+            row.add(field.toString()); rows.add(List.copyOf(row));
+        }
         return rows;
     }
 }

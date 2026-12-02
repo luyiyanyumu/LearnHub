@@ -42,7 +42,8 @@ public class KnowledgeDiagnosticService {
     );
     private static final Set<String> SAFE_INDEX_FIELDS = Set.of("chunks", "indexedChars", "indexedSources", "currentSources",
             "enabled", "configured", "compatibleChunks", "legacyChunks", "embeddingChanged", "annReady", "stale",
-            "vectorBackend", "indexedAt", "sourceLatestChange");
+            "vectorBackend", "milvusIndexType", "activeVectorBackend", "activeVectorSearchMode",
+            "indexedAt", "sourceLatestChange");
 
     public Map<String, Object> cases() {
         return Map.of("cases", CASES, "corpusSummary", Map.of("sources", CORPUS.size(), "chars",

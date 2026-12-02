@@ -1,10 +1,26 @@
 package org.dyh.learnhub.service;
 
+import org.commonmark.node.AbstractVisitor;
+import org.commonmark.node.Code;
+import org.commonmark.node.FencedCodeBlock;
+import org.commonmark.node.HtmlBlock;
+import org.commonmark.node.HtmlInline;
+import org.commonmark.node.Image;
+import org.commonmark.node.IndentedCodeBlock;
+import org.commonmark.node.Link;
+import org.commonmark.node.LinkReferenceDefinition;
+import org.commonmark.node.SourceSpan;
+import org.commonmark.node.Text;
+import org.commonmark.parser.IncludeSourceSpans;
+import org.commonmark.parser.Parser;
+import org.springframework.web.util.HtmlUtils;
+
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -12,20 +28,31 @@ import java.util.regex.Pattern;
 public final class DocumentMarkdownWriter {
     private DocumentMarkdownWriter() { }
     private static final Set<String> ACCEPTED = Set.of("accepted", "legacy", "recognized");
-    private static final Set<String> INTENTIONAL_EXCLUSIONS = Set.of("page_furniture", "superseded_by_formula");
+    private static final Set<String> INTENTIONAL_EXCLUSIONS = Set.of("page_furniture", "superseded_by_formula",
+            DocumentBlockReview.EXCLUDED, DocumentDecorativeReview.QUALITY, DocumentDecorativeReview.ORIGINAL_IMAGE_FRAGMENT,
+            DocumentDecorativeReview.SCAN_ARTIFACT);
     private static final Set<String> SAFE_TAGS = Set.of("table", "thead", "tbody", "tfoot", "tr", "td", "th",
             "caption", "colgroup", "col", "br", "strong", "b", "em", "i", "code", "sub", "sup");
     private static final Pattern TAG = Pattern.compile("<(/?)([A-Za-z][A-Za-z0-9:_-]*)([^<>]*)>");
     private static final Pattern SPAN = Pattern.compile("(?i)\\b(rowspan|colspan)\\s*=\\s*[\"']?(\\d{1,3})[\"']?");
     private static final Pattern ASSET = Pattern.compile("assets/[a-f0-9]{64}\\.png");
+    private static final Pattern VISION_INLINE_TAG = Pattern.compile("(?i)</?(?:sub|sup)>|<br\\s*/?>");
+    private static final Pattern VISION_RESOURCE_TEXT = Pattern.compile(
+            "(?i)!\\[|</?\\s*(?:img|a|table)(?=[\\s/>])[^>]*>");
+    private static final Pattern VISION_BLOCK_MATH = Pattern.compile("(?m)^[ \\t]*(?:\\$\\$|\\\\\\[)");
+    private static final Pattern REVIEW_IMAGE_REFERENCE = Pattern.compile("\\\\[\\p{Punct}]|(!\\[)");
+    private static final Pattern ORDERED_LIST_MARKER = Pattern.compile("^\\d{1,9}[.)](?=\\s|$)");
+    private static final Pattern FOOTNOTE_REFERENCE = Pattern.compile("\\[\\^[^\\]\\s]+\\]");
+    private static final String TABLE_INLINE_PREFIX = "cell ";
+    private static final Parser MARKDOWN_PARSER = Parser.builder()
+            .includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES).build();
     private static final int MAX_IMAGE_DIMENSION = 4096;
 
     public static DocumentIngestionService.Extraction render(DocumentIngestionService.Extraction input) {
         if (input == null) throw new IllegalArgumentException("抽取结果不能为空");
         StringBuilder full = new StringBuilder(), accepted = new StringBuilder();
         List<DocumentIngestionService.Page> pages = new ArrayList<>();
-        List<String> warnings = new ArrayList<>(input.report().warnings());
-        boolean limited = false, rejected = false;
+        boolean rejected = false;
         for (var page : input.pages()) {
             String marker = pageMarker(page);
             if (!marker.isEmpty()) { separate(full); full.append(marker); }
@@ -46,12 +73,7 @@ public final class DocumentMarkdownWriter {
                         && (!picture || !imageLabel(value(block.cleanText()).strip()).isBlank() || reliable(block))
                         && (!"formula".equals(block.type()) || reliable(block));
                 String projection = indexed ? indexMarkdown(block, markdown) : "";
-                String quality = block.quality();
                 String indexSeparator = accepted.isEmpty() ? "" : sameInlineGroup(previousIndex, block) ? " " : "\n\n";
-                if (indexed && !projection.isBlank()
-                        && accepted.length() + indexSeparator.length() + projection.length() > DocumentTextService.MAX_TEXT_CHARS) {
-                    indexed = false; quality = "character_limit"; limited = true;
-                }
                 if (projection.isBlank()) indexed = false;
                 if (indexed) {
                     accepted.append(indexSeparator); start = accepted.length(); accepted.append(projection); end = accepted.length();
@@ -61,22 +83,20 @@ public final class DocumentMarkdownWriter {
                         && (block.indexed() && !indexed || !Set.of("accepted", "legacy", "recognized", "empty", "non_text").contains(value(block.quality())))
                         && !Set.of("figure", "image", "page_break").contains(value(block.type()));
                 blocks.add(new DocumentIngestionService.Block(block.id(), block.type(), block.rawText(), block.cleanText(),
-                        block.page(), block.rect(), block.width(), block.height(), block.confidence(), quality, indexed,
+                        block.page(), block.rect(), block.width(), block.height(), block.confidence(), block.quality(), indexed,
                         start, end, block.level(), block.src(), block.latex(), block.latexStatus(), block.latexMessage(),
                         markdown, markdownStart, markdownEnd, block.presentation()));
             }
             pages.add(new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
                     page.method(), List.copyOf(blocks), page.label()));
         }
-        if (limited && !warnings.contains("Markdown 正文达到 80 万字符上限，未截断代码、公式或表格；剩余块未入索引"))
-            warnings.add("Markdown 正文达到 80 万字符上限，未截断代码、公式或表格；剩余块未入索引");
         var old = input.report();
         var localScan=DocumentMediaProcessor.localScanProgress(input);
         boolean localIncomplete=localScan.requested() && localScan.completed()<localScan.regions();
         int rejectedPages = (int) pages.stream().filter(page -> !DocumentIngestionService.isCompletedPage(page)).count();
         var report = new DocumentIngestionService.QualityReport(old.totalPages(), old.processedPages(), old.ocrPages(),
-                rejectedPages, old.meanConfidence(), List.copyOf(warnings), old.truncated() || limited,
-                old.partial() || limited || rejected || rejectedPages > 0 || localIncomplete);
+                rejectedPages, old.meanConfidence(), old.warnings(), old.truncated(),
+                old.partial() || rejected || rejectedPages > 0 || localIncomplete);
         String status = accepted.isEmpty() ? "ok".equals(input.status()) ? "empty" : input.status() : "ok";
         String error = accepted.isEmpty() ? input.error() == null ? "没有通过质量校验的检索正文" : input.error() : input.error();
         return new DocumentIngestionService.Extraction(status, accepted.toString(), accepted.length(), error,
@@ -100,13 +120,19 @@ public final class DocumentMarkdownWriter {
                 && !block.presentation().sourceRef().isBlank() && block.src() != null && !block.src().isBlank();
     }
     private static String pageMarker(DocumentIngestionService.Page page) {
-        if (page.page() < 1 || !Set.of("pt", "px").contains(value(page.coordinateUnit()))) return "";
+        if (page.page() < 1) return "";
+        if ("normalized".equals(page.coordinateUnit()) && DocumentIngestionService.DEEPSEEK_OCR_METHOD.equals(page.method()))
+            return "###### DeepSeek 识别第 " + page.page() + " 页";
+        if (!Set.of("pt", "px").contains(value(page.coordinateUnit()))) return "";
         String label = page.label() == null || page.label().isBlank() ? "" : "印刷页码 "
                 + inlineText(page.label().replace('\n', ' ').replace('\r', ' ')) + " · ";
         return "<a id=\"source-page-" + page.page() + "\"></a>\n\n###### " + label + "原件第 " + page.page() + " 页";
     }
     private static String displayMarkdown(DocumentIngestionService.Block block, DocumentIngestionService.Page page) {
-        if (hidden(block) || INTENTIONAL_EXCLUSIONS.contains(value(block.quality()))) return "";
+        if (hidden(block)) return "";
+        if (DocumentBlockReview.EXCLUDED.equals(block.quality()))
+            return DocumentBlockReview.isFigure(block) && ASSET.matcher(value(block.src())).matches() ? image(block, page) : "";
+        if (INTENTIONAL_EXCLUSIONS.contains(value(block.quality()))) return "";
         if ("page_break".equals(block.type())) return "---";
         if ("formula".equals(block.type()) && "needs_review".equals(block.latexStatus())) {
             return ASSET.matcher(value(block.src())).matches() ? image(block, page) + "\n\n[公式待核对]" : "[公式待核对，请查看原文]";
@@ -114,12 +140,21 @@ public final class DocumentMarkdownWriter {
         boolean picture = Set.of("figure", "image").contains(value(block.type()));
         // Older Office tables already contain this resolver image in its original cell.
         if (picture && block.presentation() == null && "".equals(block.markdown())) return "";
-        if (picture || "formula".equals(block.type()) && imageOrigin(block)) return image(block, page);
-        if ("formula".equals(block.type())) {
-            if (reliable(block)) return formulaMarkdown(block);
+        if (picture) {
+            String question = block.presentation() == null ? null : block.presentation().questionText();
+            return image(block, page) + (question == null || question.isBlank() ? "" : "\n\n" + inlineText(question));
+        }
+        if ("formula".equals(block.type()) && imageOrigin(block)) return image(block, page);
+        if ("formula".equals(block.type()) && !reliable(block)) {
             return ASSET.matcher(value(block.src())).matches() ? image(block, page) : inlineText(value(block.rawText()).isBlank()
                     ? value(block.cleanText()) : block.rawText());
         }
+        return contentMarkdown(block);
+    }
+
+    /** Serialize a reviewed fragment without the surrounding page. */
+    static String contentMarkdown(DocumentIngestionService.Block block) {
+        if ("formula".equals(block.type())) return formulaMarkdown(block);
         return block.markdown() == null ? format(block) : block.markdown();
     }
     /** Hidden model annotations and figures keep searchable evidence independently of their display image. */
@@ -158,6 +193,111 @@ public final class DocumentMarkdownWriter {
     static String inlineText(String text) { return transform(value(text), false, true, true); }
     static String safeMarkdown(String markdown) { return transform(value(markdown), false, true, false); }
 
+    /** Quote OCR prose so that only separately identified math is interpreted as Markdown. */
+    static String literalText(String text) {
+        var output = new StringJoiner("\n");
+        for (String sourceLine : value(text).replace("\r\n", "\n").replace('\r', '\n').split("\n", -1)) {
+            String line = sourceLine.strip();
+            var marker = ORDERED_LIST_MARKER.matcher(line);
+            int listPunctuation = marker.find() ? marker.end() - 1 : -1;
+            var escaped = new StringBuilder(line.length());
+            for (int i = 0; i < line.length(); i++) {
+                char character = line.charAt(i);
+                switch (character) {
+                    case '&' -> escaped.append("&amp;");
+                    case '<' -> escaped.append("&lt;");
+                    case '>' -> escaped.append("&gt;");
+                    default -> {
+                        if (i == listPunctuation || "\\*_[]`#|~$!-+=".indexOf(character) >= 0)
+                            escaped.append('\\');
+                        escaped.append(character);
+                    }
+                }
+            }
+            output.add(escaped);
+        }
+        return output.toString().strip();
+    }
+
+    static void validateVisionMarkdown(String markdown) {
+        validateVisionMarkdown(markdown, false);
+    }
+
+    static void validateReviewProse(String markdown) {
+        validateVisionMarkdown(markdown, true);
+    }
+
+    private static void validateVisionMarkdown(String markdown, boolean reviewProse) {
+        // Display formulas belong to separate reviewable blocks. The page renderer sees one concatenated document.
+        if (VISION_BLOCK_MATH.matcher(markdown).find()) throw new IllegalArgumentException();
+        if (reviewProse && REVIEW_IMAGE_REFERENCE.matcher(markdown).results().anyMatch(match -> match.group(1) != null))
+            throw new IllegalArgumentException();
+        MARKDOWN_PARSER.parse(markdown).accept(new AbstractVisitor() {
+            @Override public void visit(Image image) { throw new IllegalArgumentException(); }
+            @Override public void visit(HtmlBlock html) { throw new IllegalArgumentException(); }
+            @Override public void visit(FencedCodeBlock code) { throw new IllegalArgumentException(); }
+            @Override public void visit(IndentedCodeBlock code) {
+                if (reviewProse) throw new IllegalArgumentException();
+            }
+            @Override public void visit(Code code) {
+                if (reviewProse) throw new IllegalArgumentException();
+            }
+            @Override public void visit(HtmlInline html) {
+                if (!VISION_INLINE_TAG.matcher(html.getLiteral()).matches()) throw new IllegalArgumentException();
+            }
+            @Override public void visit(Link link) {
+                // CommonMark interprets footnote markers as shortcut links. The reader uses the footnote plugin.
+                List<SourceSpan> spans = link.getSourceSpans();
+                boolean footnote = spans.size() == 1 && FOOTNOTE_REFERENCE.matcher(markdown)
+                        .region(spans.getFirst().getInputIndex(), spans.getFirst().getInputIndex()
+                                + spans.getFirst().getLength()).matches();
+                if (!footnote) validateVisionLink(link.getDestination());
+                visitChildren(link);
+            }
+            @Override public void visit(LinkReferenceDefinition reference) {
+                if (!reference.getLabel().startsWith("^")) validateVisionLink(reference.getDestination());
+            }
+            @Override public void visit(Text text) {
+                // A reference image can otherwise resolve after the page blocks are assembled.
+                if (!reviewProse && VISION_RESOURCE_TEXT.matcher(text.getLiteral()).find()) throw new IllegalArgumentException();
+            }
+        });
+    }
+
+    private static void validateVisionLink(String destination) {
+        if (destination.startsWith("#") && destination.codePoints().noneMatch(cp -> cp <= 32 || cp == 127 || cp == '\\'))
+            return;
+        if (!safeSource(destination).matches("(?i)https?://.+")) throw new IllegalArgumentException();
+    }
+
+    static void validateVisionTableText(String text) {
+        if (text == null || text.isBlank()) return;
+        // The reader parses each cell line inline even when the original is indented.
+        text.lines().forEach(line -> validateVisionMarkdown(TABLE_INLINE_PREFIX + line));
+    }
+
+    static String visionTableInline(String text) {
+        StringJoiner result = new StringJoiner("<br>");
+        for (String line : text.split("\n", -1)) {
+            List<SourceSpan> inlineTags = new ArrayList<>();
+            MARKDOWN_PARSER.parse(TABLE_INLINE_PREFIX + line).accept(new AbstractVisitor() {
+                @Override public void visit(HtmlInline tag) {
+                    if (VISION_INLINE_TAG.matcher(tag.getLiteral()).matches()) inlineTags.addAll(tag.getSourceSpans());
+                }
+            });
+            StringBuilder escaped = new StringBuilder();
+            int previous = 0;
+            for (SourceSpan span : inlineTags) {
+                int start = span.getInputIndex() - TABLE_INLINE_PREFIX.length();
+                int end = start + span.getLength();
+                escaped.append(HtmlUtils.htmlEscape(line.substring(previous, start))).append(line, start, end);
+                previous = end;
+            }
+            result.add(escaped.append(HtmlUtils.htmlEscape(line.substring(previous))));
+        }
+        return result.toString();
+    }
+
     public static String fenced(String source, String language) {
         int longest = 0, run = 0;
         for (char c : source.toCharArray()) { run = c == '`' ? run + 1 : 0; longest = Math.max(longest, run); }
@@ -166,7 +306,7 @@ public final class DocumentMarkdownWriter {
                 + (source.endsWith("\n") ? "" : "\n") + fence;
     }
 
-    private static String image(DocumentIngestionService.Block block, DocumentIngestionService.Page page) {
+    static String image(DocumentIngestionService.Block block, DocumentIngestionService.Page page) {
         String src = value(block.src());
         if (!ASSET.matcher(src).matches()) return "[原图未能提取，请查看原件]";
         Double width = block.presentation() == null ? null : dimension(block.presentation().widthPx());

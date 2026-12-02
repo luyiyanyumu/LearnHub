@@ -59,10 +59,10 @@ public class DocumentTextService {
     @Autowired(required = false)
     public void setDocumentIngestionService(DocumentIngestionService ingestion) { this.ingestion = ingestion; }
 
-    /** 存库正文上限（字符）。再长对检索与模型都没意义，只会拖慢一切 */
+    /** 旧版正文序列化的字符上限，仅用于读取旧报告。 */
     public static final int MAX_TEXT_CHARS = 800_000;
 
-    /** PDF 页数上限：几百页的文档抽完对知识库也无用 */
+    /** 旧版原生 PDF 文本抽取的页数上限，仅用于排查旧报告。 */
     static final int MAX_PDF_PAGES = 300;
 
     public static final String STATUS_OK = "ok";
@@ -103,8 +103,7 @@ public class DocumentTextService {
         String format = ext == null ? "" : ext.toLowerCase(Locale.ROOT);
         try {
             if (DocumentFormatAdapter.structured(format)) return DocumentFormatAdapter.extract(path, format);
-            if (TEXT_EXTS.contains(format)) return DocumentFormatAdapter.fromText(path, format, readPlainText(path),
-                    Files.size(path) > 4L * 1024 * 1024);
+            if (TEXT_EXTS.contains(format)) return DocumentFormatAdapter.fromText(path, format, readPlainText(path), false);
             return DocumentFormatAdapter.fromLegacy(path, format, extractLegacy(path, ext, size));
         } catch (Exception failed) {
             log.warn("文档 Markdown 转换失败: {} ({}) - {}", path.getFileName(), format, failed.getClass().getSimpleName());
@@ -136,6 +135,21 @@ public class DocumentTextService {
         return extractDetailed(path, ext, size);
     }
 
+    DocumentIngestionService.Extraction extractWithVision(Path path, String ext,
+            DocumentIngestionService.Extraction previous,
+            java.util.function.Consumer<DocumentIngestionService.Progress> progress) {
+        if (!supportsPageExtraction(ext)) throw new IllegalArgumentException("多模态识别仅支持 PDF 和扫描图片");
+        return ingestion.extractWithVision(path, ext, previous, progress);
+    }
+
+    DocumentIngestionService.Extraction extractWithDeepSeekOcr(Path path, String ext,
+            DocumentIngestionService.Extraction previous,
+            java.util.function.Consumer<DocumentIngestionService.Progress> progress) {
+        if (ingestion == null || !DocumentIngestionService.supportsDeepSeekOcr(ext))
+            throw new IllegalArgumentException("DeepSeek 官方 OCR 支持 PDF、图片、Word 和 PowerPoint");
+        return ingestion.extractWithDeepSeekOcr(path, ext, previous, progress);
+    }
+
     private Extracted extractLegacy(Path path, String ext, long size) {
         String e = ext == null ? "" : ext.toLowerCase(Locale.ROOT);
         if (e.isEmpty()) {
@@ -147,7 +161,7 @@ public class DocumentTextService {
                 text = readPlainText(path);
             } else {
                 text = switch (e) {
-                    case "pdf" -> pdf(path);
+                    case "pdf" -> pdf(path, Integer.MAX_VALUE);
                     case "docx", "docm" -> wordOoxml(path);
                     case "doc" -> wordLegacy(path);
                     case "xlsx", "xlsm" -> excelOoxml(path);
@@ -166,9 +180,7 @@ public class DocumentTextService {
                 return new Extracted(STATUS_EMPTY, null,
                         "文件里没有可提取的文字（例如扫描版 PDF 或纯图片）", 0);
             }
-            int chars = clean.length();
-            String stored = chars > MAX_TEXT_CHARS ? clean.substring(0, MAX_TEXT_CHARS) : clean;
-            return new Extracted(STATUS_OK, stored, null, chars);
+            return new Extracted(STATUS_OK, clean, null, clean.length());
         } catch (Throwable t) {
             // 关键：抽取失败绝不能影响上传本身
             log.warn("文档抽文失败: {} ({}) - {}", path.getFileName(), e, t.toString());
@@ -181,11 +193,6 @@ public class DocumentTextService {
     /** 纯文本：先按 UTF-8 严格解码，失败再退 GBK（老日志/老 txt 常见） */
     private String readPlainText(Path path) throws IOException {
         byte[] bytes = Files.readAllBytes(path);
-        if (bytes.length > 4 * 1024 * 1024) {
-            byte[] cut = new byte[4 * 1024 * 1024];
-            System.arraycopy(bytes, 0, cut, 0, cut.length);
-            bytes = cut;
-        }
         String utf8 = decodeStrict(bytes, StandardCharsets.UTF_8);
         if (utf8 != null) {
             return utf8;
@@ -206,13 +213,18 @@ public class DocumentTextService {
         }
     }
 
-    private String pdf(Path path) throws IOException {
+    /** Rebuild the former PDF projection only to verify migration of saved retrieval evidence. */
+    static String legacyPdfText(Path path) throws IOException {
+        String text = tidy(pdf(path, MAX_PDF_PAGES));
+        return text.length() > MAX_TEXT_CHARS ? text.substring(0, MAX_TEXT_CHARS) : text;
+    }
+
+    private static String pdf(Path path, int endPage) throws IOException {
         try (PDDocument doc = Loader.loadPDF(path.toFile())) {
             PDFTextStripper stripper = new PDFTextStripper();
             stripper.setSortByPosition(true);
-            int pages = Math.min(doc.getNumberOfPages(), MAX_PDF_PAGES);
             stripper.setStartPage(1);
-            stripper.setEndPage(pages);
+            stripper.setEndPage(Math.min(doc.getNumberOfPages(), endPage));
             return stripper.getText(doc);
         }
     }

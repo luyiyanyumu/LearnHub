@@ -1,6 +1,7 @@
 package org.dyh.learnhub.service;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.fasterxml.jackson.databind.JsonNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.AgentProgressDetails;
@@ -521,8 +522,26 @@ public class AgentSessionService {
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("progress", rows);
             if (node.path("elapsedMs").canConvertToLong()) result.put("elapsedMs", Math.max(0, node.path("elapsedMs").asLong()));
+            Map<String, Object> grounding = displayGrounding(node.path("grounding"));
+            if (!grounding.isEmpty()) result.put("grounding", grounding);
             return result;
         } catch (Exception ignored) { return Map.of(); }
+    }
+
+    private static Map<String, Object> displayGrounding(JsonNode node) {
+        JsonNode evidenceChars = node.path("evidenceChars");
+        if (!node.isObject() || !node.path("checked").isBoolean() || !node.path("grounded").isBoolean()
+                || !node.path("note").isTextual() || !node.path("unsupported").isArray()
+                || !evidenceChars.isIntegralNumber() || !evidenceChars.canConvertToLong() || evidenceChars.asLong() < 0) {
+            return Map.of();
+        }
+        List<String> unsupported = new ArrayList<>();
+        for (JsonNode claim : node.path("unsupported")) {
+            if (!claim.isTextual() || claim.asText().isBlank()) return Map.of();
+            unsupported.add(claim.asText());
+        }
+        return Map.of("checked", node.path("checked").asBoolean(), "grounded", node.path("grounded").asBoolean(),
+                "unsupported", unsupported, "note", node.path("note").asText(), "evidenceChars", evidenceChars.asLong());
     }
 
     private static String nullTo(String s) {

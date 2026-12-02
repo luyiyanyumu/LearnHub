@@ -59,3 +59,22 @@ test('hidden annotations and table resolvers focus their visible source image or
     assert.deepEqual(focused, ['original-image', 'table-owner'])
   } finally { h.close() }
 })
+
+test('block review renders one batch and jumps to a block outside the current pages', async () => {
+  const pages = Array.from({ length: 23 }, (_, index) => {
+    const page = index + 1
+    return { page, coordinateUnit: 'pt', blocks: [{ id: `local-${page}`, type: 'para', text: `Synthetic page ${page}` }] }
+  })
+  const h = harness(pages)
+  try {
+    assert.deepEqual(h.state.visiblePages.map(page => page.page), [1, 2, 3, 4, 5, 6, 7, 8])
+    assert.equal(h.state.renderedText(19, 0).html, '')
+    const focused = []
+    h.state.documentRoot = { querySelectorAll: selector => selector === '[data-block-id]'
+      ? h.state.visiblePages.map(page => ({ dataset: { blockId: `local-${page.page}` }, scrollIntoView() {}, focus() { focused.push(page.page) } })) : [] }
+    await h.focusBlock('local-19', 19)
+    assert.deepEqual(focused, [19])
+    assert.match(h.state.renderedText(19, 0).html, /Synthetic page 19/)
+    assert.equal(h.state.renderedText(1, 0).html, '')
+  } finally { h.close() }
+})

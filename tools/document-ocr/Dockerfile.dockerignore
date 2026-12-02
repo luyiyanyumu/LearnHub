@@ -1,7 +1,4 @@
-# Deliberately narrow build context: no user documents, keys, databases or app tree.
+# Include only the service files copied by the Dockerfile.
 **
-!tools
-!tools/document-ocr
-!tools/document-ocr/**
-**/__pycache__
-**/*.pyc
+!tools/document-ocr/requirements.txt
+!tools/document-ocr/*.py

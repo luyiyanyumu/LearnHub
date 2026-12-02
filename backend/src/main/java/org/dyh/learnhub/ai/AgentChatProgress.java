@@ -166,6 +166,13 @@ final class AgentChatProgress {
         if (actionId > 0 && rows.containsKey(id)) rows.get(id).put("actionId", actionId);
     }
 
+    void updateDetail(String id, String detail) {
+        Map<String, Object> row = rows.get(id);
+        if (row == null) return;
+        row.put("detail", compact(detail, 240));
+        emit(row);
+    }
+
     /** 结束一个步骤：写入最终状态与耗时，推送后清理开始时刻。 */
     void finish(String id, String status, String detail) {
         Map<String, Object> row = rows.get(id);

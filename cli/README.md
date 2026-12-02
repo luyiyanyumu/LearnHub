@@ -131,7 +131,9 @@ npx @luyiyanyumu/learnhub@latest update
 
 API 密钥可在实例目录的 `.env` 中填写，也可在启动后的网页设置中填写。BGE-M3 和 Ollama 均非必需。
 
-启用语义检索时，在「设置 → 模型档案与分工」新增用途为「向量嵌入」的档案，测试服务后将「向量嵌入」分工指向它，再到知识库维护入口手动重建索引。未配置时仍可使用关键词检索。更换嵌入服务或模型后需要重建向量索引。
+启用语义检索时，在 **设置 → 模型 → 向量模型** 新增档案，测试服务后将 **向量嵌入** 分工指向它，再到知识库维护入口重建索引。未配置时仍可使用关键词检索。更换嵌入服务或模型后需要重建向量索引。
+
+OCR 从 **设置 → 模型 → OCR 模型** 接入。选择支持的服务协议，填写自己的地址和该服务要求的 API Key，即可为当前实例配置识别服务。[安装后接入 OCR](https://github.com/luyiyanyumu/LearnHub/blob/master/docs/document-ocr.md#安装后接入-ocr)
 
 后端在容器内运行。连接宿主机模型服务时使用 `host.docker.internal`，并确认服务允许 Docker 网络访问；连接同一 Compose 网络中的服务时使用服务名。Ollama 嵌入地址如 `http://host.docker.internal:11434`，对话地址如 `http://host.docker.internal:11434/v1`。
 

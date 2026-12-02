@@ -131,6 +131,33 @@ test('tool, website and source details survive streamed updates, final delivery 
   } finally { h.dispose() }
 })
 
+test('grounding summaries and their coverage survive reloading a saved answer', async () => {
+  const h = harness()
+  const grounding = { checked: true, grounded: false, unsupported: ['待核对的合成断言'],
+    note: '已核对 3/3 批原文', evidenceChars: 9000 }
+  const partial = { checked: false, grounded: true, unsupported: [], note: '已核对 2/3 批原文', evidenceChars: 7000 }
+  try {
+    await flush()
+    const sending = h.state.send('核对合成资料')
+    h.calls[0].onEvent('session', { sessionId: 'a' })
+    h.calls[0].resolve(result('a', '合成结论', { grounding })); await sending
+    const liveStatus = h.state.messages.at(-1).groundingStatus
+    assert.equal(liveStatus.label, '部分结论缺少依据')
+
+    h.history.set('a', { messages: [
+      { role: 'assistant', content: '合成结论', grounding },
+      { role: 'assistant', content: '合成部分核对结论', grounding: partial },
+      { role: 'assistant', content: '合成旧历史' },
+    ], pendingActions: [] })
+    await h.state.loadSession()
+
+    assert.deepEqual(h.state.messages[0].groundingStatus, liveStatus)
+    assert.equal(h.state.messages[1].groundingStatus.label, '未完整核验')
+    assert.equal(h.state.messages[1].groundingStatus.note, partial.note)
+    assert.equal(h.state.messages[2].groundingStatus, null)
+  } finally { h.dispose() }
+})
+
 test('switching sessions aborts delivery and late callbacks cannot replace the selected session or next run', async () => {
   const h = harness()
   try {

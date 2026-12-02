@@ -302,6 +302,8 @@ async function loadSession() {
       // 思考过程（thinking 模型才有）：刷新后由事件流还原，和当轮显示同一套渲染
       reasoning: m.reasoning || '',
       toolUsed: !!m.toolUsed,
+      grounding: m.grounding,
+      groundingStatus: groundingDisplay(m.grounding),
       replyActions: normalizeReplyActions(m.replyActions),
       noteId: m.noteId ?? s.noteId ?? null,
     }))

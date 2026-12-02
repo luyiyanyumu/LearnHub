@@ -173,7 +173,8 @@ class DatabaseMigrationTest {
         assertThat(db.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
                 Integer.class)).isEqualTo(31); // 30 application tables and Flyway history
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("1", "2", "3", "4", "5", "6", "7");
+                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
+        assertThat(cloudOcrRoute(db)).isEmpty();
         assertThat(db.queryForObject("SELECT DATA_TYPE FROM information_schema.COLUMNS "
                 + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'kb_chunk' AND COLUMN_NAME = 'chunk_text'", String.class))
                 .isEqualTo("mediumtext");
@@ -188,9 +189,11 @@ class DatabaseMigrationTest {
 
         db.update("DELETE FROM note_tag");
         db.update("DELETE FROM note");
+        insertOcrMigrationProfile(db, "first-chat", "chat", "https://api.deepseek.com", "synthetic-key");
         migrate(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM note", Integer.class)).isZero();
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(7);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(11);
+        assertThat(cloudOcrRoute(db)).isEmpty();
     }
 
     @Test
@@ -204,7 +207,7 @@ class DatabaseMigrationTest {
         migrate(url);
         JdbcTemplate db = jdbc(url);
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7");
+                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
         assertThat(structure(url)).containsExactlyElementsOf(structure(freshUrl));
         assertThat(indexes(url)).containsExactlyElementsOf(indexes(freshUrl));
         assertThat(db.queryForObject("SELECT COUNT(*) FROM note", Integer.class)).isEqualTo(1);
@@ -222,7 +225,7 @@ class DatabaseMigrationTest {
                 Integer.class)).isEqualTo(2);
         migrate(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM note", Integer.class)).isEqualTo(1);
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(8);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(12);
     }
 
     @Test
@@ -244,11 +247,13 @@ class DatabaseMigrationTest {
 
         migrate(url);
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("1", "2", "3", "4", "5", "6", "7");
+                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
         assertThat(db.queryForObject("SELECT purpose FROM model_profile WHERE id = 'old-chat'", String.class))
                 .isEqualTo("chat");
         assertThat(db.queryForObject("SELECT api_key FROM model_profile WHERE id = 'old-chat'", String.class))
                 .isEqualTo("synthetic-key");
+        assertThat(db.queryForObject("SELECT json_prefill FROM model_profile WHERE id = 'old-chat'", Boolean.class))
+                .isNull();
         assertThat(db.queryForObject("SELECT content FROM note WHERE id = 92001", String.class))
                 .isEqualTo("用户原有正文");
         assertThat(db.queryForObject("SELECT vec FROM kb_chunk WHERE source_id = 92001", byte[].class))
@@ -264,7 +269,7 @@ class DatabaseMigrationTest {
         assertThat(db.queryForObject("SELECT content_hash FROM kb_index_state WHERE id = 'note:92001'", String.class))
                 .isEqualTo("original-content-hash");
         migrate(url);
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(7);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(11);
     }
 
     @Test
@@ -305,7 +310,7 @@ class DatabaseMigrationTest {
         assertThat(db.queryForObject("SELECT folder_id FROM file_info WHERE id=96001", Long.class)).isEqualTo(96002);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM content_folder", Integer.class)).isEqualTo(2);
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7");
+                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
         migrate(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM content_folder", Integer.class)).isEqualTo(2);
     }
@@ -418,6 +423,68 @@ class DatabaseMigrationTest {
         migrate(url);
         assertThat(db.queryForObject("SELECT chunk_text FROM kb_chunk WHERE source_id=97002", String.class)).isEqualTo(longCode);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE version='7'", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void versionSevenUpgradePreservesBodiesAndAcceptsDocumentsBeyondMediumtext() {
+        String url = emptyDatabase();
+        application(url, "spring.flyway.target=7").run(context -> assertThat(context).hasNotFailed());
+        JdbcTemplate db = jdbc(url);
+        db.update("INSERT INTO file_info (id, origin_name, store_name, text_content) VALUES (98001, 'Synthetic', 'synthetic.pdf', 'prior body')");
+        db.update("INSERT INTO knowledge_model_outbox (file_id, title, revision, text_content) VALUES (98001, 'Synthetic', REPEAT('a', 64), 'prior training body')");
+
+        migrate(url);
+
+        assertThat(db.queryForObject("SELECT text_content FROM file_info WHERE id=98001", String.class)).isEqualTo("prior body");
+        assertThat(db.queryForObject("SELECT text_content FROM knowledge_model_outbox WHERE file_id=98001", String.class)).isEqualTo("prior training body");
+        assertThat(db.queryForList("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+                + "AND TABLE_NAME IN ('file_info', 'knowledge_model_outbox') AND COLUMN_NAME = 'text_content'", String.class))
+                .containsExactlyInAnyOrder("longtext", "longtext");
+        db.execute("SET GLOBAL max_allowed_packet=67108864");
+        db.update("UPDATE file_info SET text_content=CONCAT(REPEAT('x', 16777216), 'tail') WHERE id=98001");
+        db.update("UPDATE knowledge_model_outbox SET text_content=(SELECT text_content FROM file_info WHERE id=98001) WHERE file_id=98001");
+        assertThat(db.queryForObject("SELECT OCTET_LENGTH(text_content) FROM knowledge_model_outbox WHERE file_id=98001", Long.class))
+                .isEqualTo(16777220L);
+        assertThat(db.queryForObject("SELECT RIGHT(text_content, 4) FROM file_info WHERE id=98001", String.class)).isEqualTo("tail");
+    }
+
+    @Test
+    void versionEightUpgradeKeepsLegacyCloudOcrOnlyForEligibleOfficialChatProfiles() throws Exception {
+        String url = emptyDatabase();
+        application(url, "spring.flyway.target=8").run(context -> assertThat(context).hasNotFailed());
+        JdbcTemplate db = jdbc(url);
+        var migration = new ClassPathResource("db/migration/V9__preserve_legacy_cloud_ocr_route.sql");
+        insertOcrMigrationProfile(db, "gateway", "chat", "https://api.deepseek.com.example.test", "synthetic-key");
+        insertOcrMigrationProfile(db, "no-key", "chat", "https://api.deepseek.com", " ");
+        insertOcrMigrationProfile(db, "vector", "embedding", "https://api.deepseek.com", "synthetic-key");
+        try (Connection connection = db.getDataSource().getConnection()) {
+            ScriptUtils.executeSqlScript(connection, migration);
+        }
+        assertThat(cloudOcrRoute(db)).isEmpty();
+
+        insertOcrMigrationProfile(db, "official", "chat", "https://api.deepseek.com:443/v1", "synthetic-official-key");
+        migrate(url);
+        assertThat(cloudOcrRoute(db)).containsExactly("builtin");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM model_profile", Integer.class)).isEqualTo(4);
+        assertThat(db.queryForObject("SELECT api_key FROM model_profile WHERE id = 'official'", String.class))
+                .isEqualTo("synthetic-official-key");
+
+        for (String selection : List.of("disabled", "custom-ocr")) {
+            db.update("UPDATE app_setting SET setting_value = ? WHERE setting_key = 'ai.model_for_ocr_cloud'", selection);
+            try (Connection connection = db.getDataSource().getConnection()) {
+                ScriptUtils.executeSqlScript(connection, migration);
+            }
+            assertThat(cloudOcrRoute(db)).containsExactly(selection);
+        }
+    }
+
+    private static List<String> cloudOcrRoute(JdbcTemplate db) {
+        return db.queryForList("SELECT setting_value FROM app_setting WHERE setting_key = 'ai.model_for_ocr_cloud'", String.class);
+    }
+
+    private static void insertOcrMigrationProfile(JdbcTemplate db, String id, String purpose, String url, String key) {
+        db.update("INSERT INTO model_profile (id, name, purpose, base_url, api_key, model) VALUES (?, ?, ?, ?, ?, 'synthetic')",
+                id, id, purpose, url, key);
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -550,7 +617,8 @@ class DatabaseMigrationTest {
         jdbc(url).update("""
                 INSERT INTO flyway_schema_history
                 (installed_rank, version, description, type, script, checksum, installed_by, execution_time, success)
-                VALUES (8, '999', 'future release', 'SQL', 'V999__future.sql', 1, 'root', 0, true)
+                SELECT MAX(installed_rank) + 1, '999', 'future release', 'SQL', 'V999__future.sql', 1, 'root', 0, true
+                FROM flyway_schema_history
                 """);
         application(url).run(context -> assertThat(context).hasFailed());
     }
@@ -560,7 +628,7 @@ class DatabaseMigrationTest {
         String url = emptyDatabase();
         application(url, "spring.flyway.locations=classpath:db/migration,classpath:db/intentional-failure")
                 .run(context -> assertThat(context).hasFailed());
-        assertThat(jdbc(url).queryForObject("SELECT success FROM flyway_schema_history WHERE version = '8'", Boolean.class))
+        assertThat(jdbc(url).queryForObject("SELECT success FROM flyway_schema_history WHERE version = '12'", Boolean.class))
                 .isFalse();
     }
 }

@@ -91,6 +91,7 @@ public class ModelDiscoveryService {
      */
     public Map<String, Object> discover(String profileId, String baseUrl, String apiKey) {
         ModelProfile stored = StringUtils.hasText(profileId) ? mapper.selectById(profileId) : null;
+        if (ModelProfileService.isOcr(stored)) throw new IllegalArgumentException("OCR 档案请通过测试连接校验服务地址");
         String base = StringUtils.hasText(baseUrl) ? baseUrl : (stored == null ? null : stored.getBaseUrl());
         String key = resolveKey(apiKey, stored);
 

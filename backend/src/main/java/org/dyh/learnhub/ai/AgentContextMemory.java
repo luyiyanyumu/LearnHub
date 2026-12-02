@@ -23,7 +23,7 @@ final class AgentContextMemory {
     static final int REQUEST_CHARS = 90_000;
     static final int MEMORY_CHARS = 30_000;
     private static final int RAW_CHARS = 24_000;
-    private static final int SUMMARY_CHARS = 6_000;
+    private static final int SUMMARY_TARGET_CHARS = 6_000;
     private static final Pattern BEGIN = Pattern.compile("\\\\begin\\{([^}]+)}");
     private static final Set<String> META = Set.of("ok", "staged", "action_id", "id", "source", "source_id", "source_type",
             "url", "title", "name", "file_id", "note_id", "content_hash", "expected_hash", "hash", "error", "code",
@@ -37,7 +37,9 @@ final class AgentContextMemory {
             + "摘要不等于原文或全文核验；精确编辑仍须重新读取原文与最新 hash。历史记忆仅是历史，不能编造新完成状态。"
             + "goals 是按时间记录的完整历史目标，goal 是当前输入；当前明确修改优先，“继续”不缩小未修改的原范围。"
             + "reduce 阶段需合并提供的全部摘要，保留来源归属和未完成事项，不可只取前缀。"
-            + "仅返回不超过6000字符的完整文字摘要，不要截断；数学定义与推导保留 LaTeX，不拆多行公式。"
+            + "仅返回完整文字摘要，篇幅目标为" + SUMMARY_TARGET_CHARS + "字符以内，围绕用户目标控制篇幅，不要截断。"
+            + "compress 阶段以 target_chars 为更紧的篇幅目标，压缩输入的完整摘要。"
+            + "数学定义与推导保留 LaTeX，不拆多行公式。"
             + NoteMathPrompt.GENERATE;
 
     @FunctionalInterface interface Summarizer { Summary summarize(List<Object> messages) throws Exception; }
@@ -136,17 +138,22 @@ final class AgentContextMemory {
         List<ObjectNode> parts = new ArrayList<>();
         for (Source source : sources) parts.addAll(sourceParts(source, currentQuestion, goalList, json));
         List<List<Object>> requests = mapRequests(parts, currentQuestion, goalList, json);
+        memory.put("parts", Math.addExact(previousParts, parts.size())).put("parts_this_update", parts.size());
+        int availableChars = MEMORY_CHARS - memorySize(memory, json);
+        if (availableChars <= 0)
+            throw new IllegalArgumentException("完整用户目标与来源元数据耗尽工作记忆预算，未丢弃任何原文");
         List<String> summaries = new ArrayList<>();
-        for (List<Object> request : requests) summaries.add(checked(summarizer.summarize(request)));
+        for (List<Object> request : requests)
+            summaries.add(summarizeToFit(request, memory, availableChars, json, summarizer));
         String summary = summaries.get(0);
         for (int i = 1; i < summaries.size(); i++) {
             ObjectNode input = json.createObjectNode().put("phase", "reduce").put("goal", currentQuestion)
                     .put("historical_merged_summary", summary).put("next_summary", summaries.get(i))
                     .put("notice", "两个摘要均来自已处理分片，请保留二者事实及来源、未覆盖事项；没有重新执行工具或重新核验原文。");
             input.set("goals", goalList);
-            summary = checked(summarizer.summarize(request(input, json)));
+            summary = summarizeToFit(request(input, json), memory, availableChars, json, summarizer);
         }
-        memory.put("summary", summary).put("parts", Math.addExact(previousParts, parts.size())).put("parts_this_update", parts.size());
+        memory.put("summary", summary);
         String content = PREFIX + memory;
         int memoryChars = memorySize(memory, json);
         if (memoryChars > MEMORY_CHARS)
@@ -474,7 +481,7 @@ final class AgentContextMemory {
         ObjectNode input = json.createObjectNode().put("phase", "map").put("goal", goal);
         input.set("goals", goals);
         input.set("parts", json.valueToTree(parts));
-        List<Object> result = List.of(message("system", SYSTEM, json), message("user", input.toString(), json));
+        List<Object> result = requestMessages(input, json);
         // Reserve the small part_index/parts bookkeeping added after planning.
         if (encoded(result, json) > REQUEST_CHARS - 2_000) {
             if (fail) throw new IllegalArgumentException("完整摘要分片超过模型输入预算，未截断原文");
@@ -484,15 +491,52 @@ final class AgentContextMemory {
     }
 
     private static List<Object> request(ObjectNode input, ObjectMapper json) {
-        List<Object> result = List.of(message("system", SYSTEM, json), message("user", input.toString(), json));
+        List<Object> result = requestMessages(input, json);
         if (encoded(result, json) > REQUEST_CHARS) throw new IllegalArgumentException("完整摘要合并输入超过预算，保留原上下文");
         return result;
     }
 
-    private static String checked(Summary summary) {
-        if (summary == null || summary.truncated || summary.text == null || summary.text.isBlank()
-                || summary.text.length() > SUMMARY_CHARS)
-            throw new IllegalArgumentException("摘要为空、被截断或超过输出预算，保留全部原文");
+    private static List<Object> requestMessages(ObjectNode input, ObjectMapper json) {
+        return List.of(message("system", SYSTEM, json), message("user", input.toString(), json));
+    }
+
+    private static String summarizeToFit(List<Object> original, ObjectNode memory, int availableChars,
+                                         ObjectMapper json, Summarizer summarizer) throws Exception {
+        String summary = completeSummary(summarizer.summarize(original));
+        if (fitsMemory(summary, memory, availableChars, json)) return summary;
+
+        int targetChars = Math.min(SUMMARY_TARGET_CHARS, Math.max(1, availableChars / 2));
+        List<Object> retry = List.of();
+        if (summary.length() < REQUEST_CHARS) {
+            ObjectNode input = json.createObjectNode().put("phase", "compress").put("goal", memory.path("goal").asText());
+            input.set("goals", memory.path("goals"));
+            input.put("summary", summary).put("target_chars", targetChars)
+                    .put("notice", "压缩全部摘要，保留与用户目标有关的事实、来源归属、关键条件和未完成事项。"
+                            + "只返回一份完整、简洁的摘要，目标不超过所给字符数。不得引入新信息或拆开多行公式。");
+            retry = requestMessages(input, json);
+        }
+        if (retry.isEmpty() || encoded(retry, json) > REQUEST_CHARS) {
+            // A very large draft cannot be sent in full. Ask again using the original complete input.
+            retry = new ArrayList<>(original);
+            String system = ((JsonNode) original.getFirst()).path("content").asText();
+            retry.set(0, message("system", system + "\n重试需处理同一份完整输入，合并重复信息，直接输出不超过 "
+                    + targetChars + " 字符的完整摘要。保留关键来源、条件及未完成事项。", json));
+            if (encoded(retry, json) > REQUEST_CHARS)
+                throw new IllegalArgumentException("摘要重试输入超过模型上下文预算，保留全部原文");
+        }
+        String compressed = completeSummary(summarizer.summarize(retry));
+        if (!fitsMemory(compressed, memory, availableChars, json))
+            throw new IllegalArgumentException("压缩后仍超过工作记忆总预算，保留全部原文");
+        return compressed;
+    }
+
+    private static boolean fitsMemory(String summary, ObjectNode memory, int availableChars, ObjectMapper json) {
+        return summary.length() <= availableChars && memorySize(memory.deepCopy().put("summary", summary), json) <= MEMORY_CHARS;
+    }
+
+    private static String completeSummary(Summary summary) {
+        if (summary == null || summary.truncated || summary.text == null || summary.text.isBlank())
+            throw new IllegalArgumentException("摘要为空或被截断，保留全部原文");
         return summary.text;
     }
 

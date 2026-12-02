@@ -25,6 +25,7 @@ class KnowledgeBaseSettingsTest {
         assertTrue(config.vectorEnabled());
         assertFalse(config.rerankEnabled());
         assertEquals("mysql", config.vectorBackend());
+        assertEquals("ann", config.milvusIndexType());
         assertEquals(KnowledgeBaseSettings.fields().size(), config.values().size());
         assertTrue(SettingsService.knownKeys().containsAll(KnowledgeBaseSettings.settingKeys()));
         assertFalse(config.values().containsKey("milvusToken"));
@@ -109,6 +110,21 @@ class KnowledgeBaseSettingsTest {
         assertEquals(4000, config.semanticMinChars());
         assertEquals(85, config.semanticBreakpointPercentile());
         assertEquals(KnowledgeBaseSettings.defaults().indexingFingerprint(), config.indexingFingerprint());
+    }
+
+    @Test void milvusModeChangesOnlyRequireSyncWhenMilvusIsSelected() {
+        var update = service.update(Map.of("vectorBackend", "milvus", "milvusIndexType", "FLAT"));
+        assertEquals(false, update.get("needsRebuild"));
+        assertEquals(true, ((Map<?, ?>) update.get("indexImpact")).get("requiresSync"));
+        assertEquals("flat", ((Map<?, ?>) update.get("values")).get("milvusIndexType"));
+        verify(store).updateAll(Map.of("kb.vector_backend", "milvus", KnowledgeBaseSettings.MILVUS_INDEX_TYPE_KEY, "flat"));
+
+        when(store.effective("kb.vector_backend")).thenReturn("milvus");
+        update = service.update(Map.of("vectorBackend", "mysql"));
+        assertEquals(false, ((Map<?, ?>) update.get("indexImpact")).get("requiresSync"));
+        assertThrows(IllegalArgumentException.class, () -> service.update(Map.of("milvusIndexType", "ivf_flat")));
+        assertEquals(KnowledgeBaseSettings.defaults().indexingFingerprint(),
+                service.validatePatch(Map.of("milvusIndexType", "flat")).indexingFingerprint());
     }
 
     @Test void controllerReturnsReadableValidationFailureAndAcceptsTypedEnvelope() {

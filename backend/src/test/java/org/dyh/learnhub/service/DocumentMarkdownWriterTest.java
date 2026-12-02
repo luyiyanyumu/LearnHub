@@ -1,5 +1,6 @@
 package org.dyh.learnhub.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -99,16 +100,16 @@ class DocumentMarkdownWriterTest {
         assertEquals(result, DocumentMarkdownWriter.render(result));
     }
 
-    @Test void anAtomicBlockOverTheIndexLimitIsReportedAndNeverSilentlyCut() {
+    @Test void keepsWholeCodeInTheIndexBeyondTheFormerCharacterLimit() {
         String line="synthetic code line\n";
         String source = line.repeat(DocumentTextService.MAX_TEXT_CHARS/line.length()+1);
         var result = DocumentMarkdownWriter.render(extraction(List.of(block("code", source, 0, true, "accepted", null, null, null, null))));
-        assertTrue(result.text().isEmpty());
+        assertTrue(result.text().contains(source));
         assertTrue(result.markdown().contains(source));
         assertTrue(result.markdown().endsWith("```"));
-        assertTrue(result.report().partial());
-        assertTrue(result.report().truncated());
-        assertEquals("empty", result.status());
+        assertFalse(result.report().partial());
+        assertFalse(result.report().truncated());
+        assertEquals("ok", result.status());
         assertOffsets(result);
         assertEquals(result, DocumentMarkdownWriter.render(result));
     }
@@ -131,6 +132,27 @@ class DocumentMarkdownWriterTest {
         assertTrue(result.markdown().contains(asset));
         assertFalse(result.pages().getFirst().blocks().get(2).indexed());
         assertFalse(result.pages().getFirst().blocks().get(3).indexed());
+        assertOffsets(result);
+        assertEquals(result, DocumentMarkdownWriter.render(result));
+    }
+
+    @Test void figureQuestionRemainsInTheExportAndOneIndexOffsetWhileLegacyPresentationStaysStable() throws Exception {
+        String asset = "assets/" + "a".repeat(64) + ".png";
+        String question = "Which synthetic shape is larger?\nA. Circle\nB. Square";
+        var old = new DocumentIngestionService.Presentation(null, "block", 240.0, null, null, "synthetic:1");
+        var presentation = new DocumentIngestionService.Presentation(null, "block", 240.0, null, null, "synthetic:1", question);
+        var json = new ObjectMapper();
+        assertFalse(json.valueToTree(old).has("questionText"));
+        assertEquals(old, json.readValue(json.writeValueAsString(old), DocumentIngestionService.Presentation.class));
+        assertEquals(presentation, json.readValue(json.writeValueAsString(presentation), DocumentIngestionService.Presentation.class));
+
+        var figure = new DocumentIngestionService.Block("p1-b1", "figure", question, question, 1,
+                null, 600, 800, null, "accepted", true, -1, -1, 0, asset, null, null, null, null, -1, -1, presentation);
+        var result = DocumentMarkdownWriter.render(extraction(List.of(figure)));
+        assertEquals(question, result.text());
+        assertTrue(result.markdown().contains("src=\"" + asset + "\""));
+        assertTrue(result.markdown().contains("Which synthetic shape is larger?"));
+        assertTrue(result.markdown().contains("Circle\nB. Square"));
         assertOffsets(result);
         assertEquals(result, DocumentMarkdownWriter.render(result));
     }

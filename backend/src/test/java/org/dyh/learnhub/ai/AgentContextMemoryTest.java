@@ -256,16 +256,38 @@ class AgentContextMemoryTest {
         assertTrue(messages.stream().anyMatch(m -> json.valueToTree(m).path("content").asText("").startsWith(AgentContextMemory.PREFIX)));
     }
 
-    @Test void nullEmptyTruncatedAndOversizedSummariesAllLeaveMessagesUnchanged() {
+    @Test void nullEmptyAndTruncatedSummariesLeaveMessagesUnchanged() {
         List<AgentContextMemory.Summary> invalid = Arrays.asList(null, new AgentContextMemory.Summary("", false),
-                new AgentContextMemory.Summary("  ", false), new AgentContextMemory.Summary("partial", true),
-                new AgentContextMemory.Summary("x".repeat(6_001), false));
+                new AgentContextMemory.Summary("  ", false), new AgentContextMemory.Summary("partial", true));
         for (AgentContextMemory.Summary value : invalid) {
             List<Object> messages = conversation("old text ".repeat(14_000), "one", "two");
             JsonNode before = json.valueToTree(messages);
             assertThrows(IllegalArgumentException.class, () -> AgentContextMemory.compact(messages, json, goal, ignored -> value));
             assertEquals(before, json.valueToTree(messages));
         }
+    }
+
+    @Test void acceptsTheComplete6497CharacterSummaryWhenTheTotalMemoryFits() throws Exception {
+        String tail = "REPLAY-6497-SUMMARY-TAIL";
+        String summary = "记".repeat(6_497 - tail.length()) + tail;
+        List<Object> messages = singleMapConversation();
+        ObjectNode originalSource = (ObjectNode) messages.get(4);
+        String original = originalSource.path("content").asText();
+        AtomicInteger calls = new AtomicInteger();
+
+        AgentContextMemory.Update update = AgentContextMemory.compact(messages, json, goal, request -> {
+            calls.incrementAndGet();
+            assertEquals("map", input(request).path("phase").asText());
+            assertTrue(input(request).toString().contains("SYNTHETIC-MAP-TAIL"));
+            return new AgentContextMemory.Summary(summary, false);
+        });
+
+        assertEquals(1, calls.get());
+        assertEquals(summary, memory(update.memory()).path("summary").asText());
+        assertTrue(update.memoryChars() <= AgentContextMemory.MEMORY_CHARS);
+        assertEquals(original, originalSource.path("content").asText());
+        assertNoToolId(messages, "old");
+        assertPairs(messages);
     }
 
     @Test void reducerFailureAfterAllMapPartsStillLeavesEveryOriginalMessage() {
@@ -369,12 +391,70 @@ class AgentContextMemoryTest {
         assertEquals(before, json.valueToTree(messages));
     }
 
-    @Test void summaryMustFitActualSerializedMemoryBudgetNotOnlyCharacterCount() {
-        List<Object> messages = conversation("old source ".repeat(14_000), "one", "two");
+    @Test void compressesTheCompleteDraftWhenItExceedsTheSerializedMemoryBudget() throws Exception {
+        List<Object> messages = singleMapConversation();
+        String oversized = "\u0001".repeat(5_900) + "SYNTHETIC-OVERSIZED-SUMMARY-TAIL";
+        String condensed = "压缩后的合成摘要将字段与校验规则完整归纳。";
+        List<JsonNode> requests = new ArrayList<>();
+        AgentContextMemory.Update update = AgentContextMemory.compact(messages, json, goal, request -> {
+            assertTrue(json.valueToTree(request).toString().length() <= AgentContextMemory.REQUEST_CHARS);
+            requests.add(input(request));
+            if (requests.size() == 1) return new AgentContextMemory.Summary(oversized, false);
+            return new AgentContextMemory.Summary(condensed, false);
+        });
+
+        assertTrue(oversized.length() < 6_000, "escaping rather than raw character count exceeds the total budget");
+        assertEquals(2, requests.size());
+        assertEquals("compress", requests.get(1).path("phase").asText());
+        assertEquals(oversized, requests.get(1).path("summary").asText());
+        assertTrue(requests.get(1).path("target_chars").asInt() > 0);
+        assertTrue(requests.get(1).path("target_chars").asInt() <= 6_000);
+        assertEquals(condensed, memory(update.memory()).path("summary").asText());
+        assertTrue(update.memoryChars() <= AgentContextMemory.MEMORY_CHARS);
+        assertNoToolId(messages, "old");
+        assertPairs(messages);
+    }
+
+    @Test void retriesTheCompleteMapWithATighterTargetWhenItsDraftCannotFitTheRequest() throws Exception {
+        List<Object> messages = singleMapConversation();
+        String oversized = "记".repeat(AgentContextMemory.REQUEST_CHARS) + "SYNTHETIC-DRAFT-TAIL";
+        String condensed = "根据完整合成资料重新生成的摘要。";
+        Recorder recorder = new Recorder();
+        AgentContextMemory.Update update = AgentContextMemory.compact(messages, json, goal, request -> {
+            recorder.requests.add(request);
+            return new AgentContextMemory.Summary(recorder.requests.size() == 1 ? oversized : condensed, false);
+        });
+
+        assertEquals(2, recorder.requests.size());
+        JsonNode original = input(recorder.requests.get(0));
+        JsonNode retry = input(recorder.requests.get(1));
+        assertEquals("map", retry.path("phase").asText());
+        assertEquals(original.path("parts"), retry.path("parts"));
+        assertNotEquals(recorder.requests.get(0).getFirst(), recorder.requests.get(1).getFirst());
+        assertTrue(retry.toString().contains("SYNTHETIC-MAP-TAIL"));
+        assertEquals(condensed, memory(update.memory()).path("summary").asText());
+        assertTrue(update.memoryChars() <= AgentContextMemory.MEMORY_CHARS);
+        recorder.assertBudgetsAndMathPrompt();
+    }
+
+    @Test void failedOversizeRecoveryKeepsOriginalSourcesAndPreviousMemory() throws Exception {
+        List<Object> messages = singleMapConversation();
+        String earlierSummary = "合成历史摘要必须在压缩失败后完整保留。";
+        AgentContextMemory.Update earlier = AgentContextMemory.compact(messages, json, goal,
+                ignored -> new AgentContextMemory.Summary(earlierSummary, false));
+        messages.add(call("newest"));
+        messages.add(result("newest", "SYNTHETIC-NEW-TAIL"));
         JsonNode before = json.valueToTree(messages);
-        assertThrows(IllegalArgumentException.class, () -> AgentContextMemory.compact(messages, json, goal,
-                ignored -> new AgentContextMemory.Summary("\u0001".repeat(5_900), false)));
+        AtomicInteger attempts = new AtomicInteger();
+        assertThrows(IllegalArgumentException.class, () -> AgentContextMemory.compact(messages, json, goal, request -> {
+            attempts.incrementAndGet();
+            assertTrue(json.valueToTree(request).toString().length() <= AgentContextMemory.REQUEST_CHARS);
+            return new AgentContextMemory.Summary("超".repeat(AgentContextMemory.MEMORY_CHARS) + "完整的合成超预算末尾", false);
+        }));
+        assertEquals(2, attempts.get(), "compaction retries must be bounded");
         assertEquals(before, json.valueToTree(messages));
+        assertEquals(earlierSummary, memory(earlier.memory()).path("summary").asText());
+        assertTrue(messages.stream().anyMatch(value -> json.valueToTree(value).path("content").asText().equals(earlier.memory())));
     }
 
     @Test void incompleteToolExchangeIsNeverRemovedOrSummarized() throws Exception {
@@ -392,6 +472,13 @@ class AgentContextMemoryTest {
         return new ArrayList<>(List.of(message("system", "全部合成系统约定"), message("user", goal),
                 call("old"), result("old", old), call("fresh-one"), result("fresh-one", one),
                 call("fresh-two"), result("fresh-two", two)));
+    }
+
+    private List<Object> singleMapConversation() {
+        List<Object> messages = conversation("本合成资料包含表单字段与校验条件。".repeat(450) + "SYNTHETIC-MAP-TAIL",
+                "合成新资料一的内容与来源", "合成新资料二的内容与来源");
+        messages.add(1, message("assistant", "这里是合成历史消息。".repeat(10_500)));
+        return messages;
     }
     private ObjectNode message(String role, String content) { return json.createObjectNode().put("role", role).put("content", content); }
     private ObjectNode call(String id) {

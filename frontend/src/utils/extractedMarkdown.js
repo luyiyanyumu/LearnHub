@@ -3,10 +3,12 @@ import mdMath from './mdMath.js'
 import mdAnchor from './mdAnchor.js'
 import footnote from 'markdown-it-footnote'
 import { renderExtractedMath } from './extractedMath.js'
+import { approvedAssetHash, isImageWithoutRecognizedContent } from './documentExtraction.js'
 
 const SHA = /^[a-f\d]{64}$/i
 const ASSET = /^assets\/([a-f\d]{64})\.png$/i
 const ANCHOR = /^(?:word-bookmark-[A-Za-z0-9_.:-]{1,100}|source-page-[1-9]\d*)$/
+const PAGE_ANCHOR = /^source-page-[1-9]\d*$/
 
 function dimension(value) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(value))) return null
@@ -31,12 +33,21 @@ export function extractedAssetUrl(source, { fileId, sourceSha256, assets = [] } 
   const match = typeof source === 'string' && source.match(ASSET)
   if (!match || !/^[1-9]\d*$/.test(String(fileId)) || !SHA.test(String(sourceSha256))) return ''
   const hash = match[1].toLowerCase()
-  const asset = (Array.isArray(assets) ? assets : []).find(item => {
-    const name = String(item?.name || '').replace(/^assets\//, '')
-    return name.toLowerCase() === `${hash}.png` && item.mediaType === 'image/png'
-      && String(item.sha256).toLowerCase() === hash && Number(item.bytes) > 0
-  })
-  return asset ? `/api/files/${fileId}/extracted-assets/${hash}.png?sourceRevision=${String(sourceSha256).toLowerCase()}` : ''
+  const found = Array.isArray(assets) && assets.some(item => approvedAssetHash(item) === hash)
+  return found ? assetUrl(fileId, sourceSha256, hash) : ''
+}
+
+function assetUrl(fileId, revision, hash) {
+  return `/api/files/${fileId}/extracted-assets/${hash}.png?sourceRevision=${String(revision).toLowerCase()}`
+}
+
+function renderAssetUrl(source, env) {
+  const match = typeof source === 'string' && source.match(ASSET)
+  const { fileId, sourceSha256, assets } = env.artifact
+  if (!match || !/^[1-9]\d*$/.test(String(fileId)) || !SHA.test(String(sourceSha256))) return ''
+  env.approvedAssets ??= new Set((Array.isArray(assets) ? assets : []).map(approvedAssetHash).filter(Boolean))
+  const hash = match[1].toLowerCase()
+  return env.approvedAssets.has(hash) ? assetUrl(fileId, sourceSha256, hash) : ''
 }
 
 export function extractedBlockAssetUrl(block, artifact) {
@@ -61,9 +72,14 @@ function safeLink(value) {
 
 const md = new MarkdownIt({ html: false, linkify: false, breaks: false }).use(mdMath).use(mdAnchor).use(footnote)
 function math(tokens, index, options, env, display, inline = false) {
-  env.mathCount = (env.mathCount || 0) + 1
   const source = tokens[index].content
-  const result = env.mathCount <= 1000 ? renderExtractedMath(source, { display }) : { ok: false, error: '本篇公式较多，剩余公式保留源码。' }
+  env.formulas ??= new Map()
+  const key = (display ? 'display:' : 'inline:') + source
+  let result = env.formulas.get(key)
+  if (!result) {
+    result = renderExtractedMath(source, { display })
+    if (env.formulas.size < 128 && source.length < 512) env.formulas.set(key, result)
+  }
   if (!result.ok) {
     env.errors.add(result.error)
     return `<code class="structured-math-error">${md.utils.escapeHtml(source)}</code>`
@@ -91,9 +107,11 @@ md.renderer.rules.structured_display_math = (tokens, index, options, env) => mat
 
 const TABLE_TAGS = new Set('table thead tbody tfoot tr td th caption colgroup col'.split(' '))
 const INLINE_TAGS = new Set(['img', 'br', 'sup', 'sub', 'a'])
+const TABLE_SCROLL_OPEN = '<div class="structured-table-scroll" role="region" aria-label="表格" tabindex="0">'
+const TABLE_SCROLL_CLOSE = '</div>\n'
 
 function renderImage(source, alt, sizes, env) {
-  const url = extractedAssetUrl(source, env.artifact)
+  const url = renderAssetUrl(source, env)
   const label = md.utils.escapeHtml(alt || '原文图片')
   if (!url) { env.blockedImages++; return `<span class="structured-image-blocked">[图片未加载：${label}]</span>` }
   const { width, height } = extractedImageDimensions(sizes)
@@ -235,8 +253,13 @@ md.core.ruler.at('inline', state => {
     else if (token.type === 'structured_table') token.meta = prepareHtml(token.content, state.env, true)
   }
 })
+md.renderer.rules.table_open = (tokens, index, options, env, renderer) =>
+  TABLE_SCROLL_OPEN + renderer.renderToken(tokens, index, options)
+md.renderer.rules.table_close = (tokens, index, options, env, renderer) =>
+  renderer.renderToken(tokens, index, options) + TABLE_SCROLL_CLOSE
 md.renderer.rules.structured_table = (tokens, index, options, env) => tokens[index].meta
-  ? `<div class="structured-table-scroll">${renderHtml(tokens[index].meta, env)}</div>` : md.utils.escapeHtml(tokens[index].content)
+  ? TABLE_SCROLL_OPEN + renderHtml(tokens[index].meta, env) + TABLE_SCROLL_CLOSE
+  : md.utils.escapeHtml(tokens[index].content)
 md.renderer.rules.image = (tokens, index, options, env) => {
   const token = tokens[index]
   return renderImage(token.attrGet('src'), token.content, {}, env)
@@ -260,13 +283,29 @@ md.renderer.rules.footnote_open = (tokens, index, options, env) => `<li id="lh-f
 md.renderer.rules.footnote_anchor = (tokens, index, options, env) => ` <a href="#lh-fnref-${footnoteKey(tokens, index, env, true)}" class="footnote-backref" aria-label="返回脚注引用">↩</a>`
 
 md.core.ruler.after('inline', 'structured_source_pages', state => {
+  let physicalPages
   for (let index = 3; index < state.tokens.length - 1; index++) {
     const heading = state.tokens[index], inline = state.tokens[index + 1]
     if (heading.type !== 'heading_open' || heading.tag !== 'h6' || inline.type !== 'inline') continue
     const previous = state.tokens[index - 2]
-    const anchor = previous?.type === 'inline' && previous.children?.flatMap(token => token.type === 'structured_inline_html' ? token.meta?.anchors || [] : []).find(id => /^source-page-[1-9]\d*$/.test(id))
+    const anchor = previous?.type === 'inline' && previous.children?.flatMap(token => token.type === 'structured_inline_html' ? token.meta?.anchors || [] : []).find(id => PAGE_ANCHOR.test(id))
     const page = anchor ? anchor.slice('source-page-'.length) : ''
-    if (!page || !verifiedSourcePage(page, state.env.artifact)) continue
+    if (!page) continue
+    if (!physicalPages) {
+      physicalPages = new Set()
+      const artifact = state.env.artifact
+      if (SHA.test(String(artifact.sourceSha256)) && Array.isArray(artifact.pages)) {
+        const seen = new Set()
+        for (const item of artifact.pages) {
+          const n = Number(item.page)
+          if (seen.has(n)) continue
+          seen.add(n)
+          if (Number.isSafeInteger(n) && n > 0 && ['pt', 'px'].includes(item.coordinateUnit)
+              && (!artifact.report?.totalPages || n <= artifact.report.totalPages)) physicalPages.add(n)
+        }
+      }
+    }
+    if (!physicalPages.has(Number(page))) continue
     heading.attrJoin('class', 'structured-page-marker')
     const open = new state.Token('structured_page_button_open', '', 1)
     open.meta = { page, revision: state.env.artifact.sourceSha256 }
@@ -278,6 +317,7 @@ md.renderer.rules.structured_page_button_open = (tokens, index) => `<button type
 md.renderer.rules.structured_page_button_close = () => '</button>'
 
 function reviewLabel(block) {
+  if (['review_excluded', 'review_original', 'review_decorative', 'review_in_original_image', 'review_scan_artifact'].includes(block.quality)) return ''
   if (block.latexStatus === 'needs_review' || block.quality === 'uncertain_formula'
       || block.type === 'formula' && block.indexed !== true
       && !['empty', 'page_furniture', 'superseded_by_formula'].includes(block.quality)) return '公式转写'
@@ -290,37 +330,60 @@ function reviewLabel(block) {
       && !['accepted', 'legacy', 'recognized', 'empty', 'non_text', 'page_furniture', 'superseded_by_formula'].includes(block.quality) ? '识别结果' : '')
 }
 
-// Bind annotations to exact saved UTF-16 ranges, never guessed text matches. Hidden
-// Office image annotations can point to the visible image in the same artifact.
-function reviewRanges(source, artifact) {
-  if (!SHA.test(String(artifact.sourceSha256))) return []
-  const blocks = (Array.isArray(artifact.pages) ? artifact.pages : []).flatMap(page =>
-    (Array.isArray(page.blocks) ? page.blocks : []).map(block => ({ ...block, page: block.page || page.page })))
-  const valid = block => Number.isInteger(block.markdownStart) && Number.isInteger(block.markdownEnd)
+function currentMarkdownRange(source, block) {
+  return Number.isInteger(block.markdownStart) && Number.isInteger(block.markdownEnd)
     && block.markdownStart >= 0 && block.markdownEnd > block.markdownStart && block.markdownEnd <= source.length
     && typeof block.markdown === 'string' && source.slice(block.markdownStart, block.markdownEnd) === block.markdown
-  const visible = blocks.filter(valid)
+}
+
+// Bind annotations to exact saved UTF-16 ranges, never guessed text matches. Hidden
+// Office image annotations can point to the visible image in the same artifact.
+function reviewRanges(source, env) {
+  const { artifact } = env
+  if (!SHA.test(String(artifact.sourceSha256))) return []
   const imageRanges = new Map()
-  for (const block of visible) {
-    for (const match of block.markdown.matchAll(/assets\/[a-f\d]{64}\.png/gi)) {
-      const key = `${block.page}:${match[0].toLowerCase()}`
-      if (!imageRanges.has(key)) imageRanges.set(key, block)
+  const ranges = []
+  for (const page of Array.isArray(artifact.pages) ? artifact.pages : []) {
+    for (const block of Array.isArray(page.blocks) ? page.blocks : []) {
+      const number = block.page || page.page
+      const imageOnly = isImageWithoutRecognizedContent(block)
+      const retained = imageOnly && renderAssetUrl(block.src, env)
+      const label = retained ? '' : reviewLabel(block) || (imageOnly && ASSET.test(block.src || '') ? '原图不可用' : '')
+      const marksReview = label && typeof block.id === 'string' && block.id && block.id.length <= 250
+      const hasImage = typeof block.markdown === 'string' && /assets\//i.test(block.markdown)
+      if (!marksReview && !hasImage) continue
+      if (currentMarkdownRange(source, block)) {
+        if (hasImage) for (const match of block.markdown.matchAll(/assets\/[a-f\d]{64}\.png/gi)) {
+          const key = `${number}:${match[0].toLowerCase()}`
+          if (!imageRanges.has(key)) imageRanges.set(key, block)
+        }
+        if (marksReview) ranges.push({ start: block.markdownStart, end: block.markdownEnd, blockId: block.id, page: number, label })
+      } else if (marksReview && ASSET.test(block.src || '')) {
+        ranges.push({ key: `${number}:${block.src.toLowerCase()}`, blockId: block.id, page: number, label })
+      }
     }
   }
-  return blocks.flatMap(block => {
-    const label = reviewLabel(block)
-    if (!label || typeof block.id !== 'string' || !block.id || block.id.length > 250) return []
-    const target = valid(block) ? block : ASSET.test(block.src || '') ? imageRanges.get(`${block.page}:${block.src.toLowerCase()}`) : null
-    return target ? [{ start: target.markdownStart, end: target.markdownEnd, blockId: block.id, page: block.page, label }] : []
+  return ranges.flatMap(range => {
+    if (!range.key) return [range]
+    const target = imageRanges.get(range.key)
+    if (!target) return []
+    const { key, ...item } = range
+    return [{ ...item, start: target.markdownStart, end: target.markdownEnd }]
   }).sort((a, b) => a.start - b.start)
+}
+
+function sourceLineOffsets(state) {
+  if (state.env.lineOffsets) return state.env.lineOffsets
+  const lines = [0]
+  for (let index = 0; index < state.src.length; index++) if (state.src[index] === '\n') lines.push(index + 1)
+  return state.env.lineOffsets = lines
 }
 
 md.core.ruler.after('structured_source_pages', 'structured_review_marks', state => {
   if (state.inlineMode) return
-  const ranges = reviewRanges(state.src, state.env.artifact)
+  const ranges = reviewRanges(state.src, state.env)
   if (!ranges.length) return
-  const lines = [0]
-  for (let index = 0; index < state.src.length; index++) if (state.src[index] === '\n') lines.push(index + 1)
+  const lines = sourceLineOffsets(state)
   const roots = state.tokens.map((token, index) => ({ token, index }))
     .filter(({ token }) => token.level === 0 && token.map && token.nesting !== -1)
   const insertions = new Map()
@@ -348,9 +411,73 @@ md.renderer.rules.structured_review_notice = (tokens, index, options, env) => {
     `<button type="button" class="structured-review-button" data-review-block="${escape(item.blockId)}" data-review-page="${escape(String(item.page))}" data-source-revision="${escape(env.artifact.sourceSha256)}">待核对：${escape(item.label)}</button>`).join('')}</div>\n`
 }
 
-export function renderExtractedMarkdown(markdown, artifact = {}, document = globalThis.document, { inline = false } = {}) {
+function standaloneImageSource(token) {
+  const [child] = token?.children || []
+  if (token?.children?.length !== 1) return ''
+  if (child.type === 'image') return child.attrGet('src')
+  if (child.type === 'structured_inline_html' && child.meta?.nodes?.length === 1)
+    return child.meta.nodes[0].image?.src || ''
+  return ''
+}
+
+// Use the stored block range for the pairing when the image has a question.
+md.core.ruler.after('structured_review_marks', 'structured_figure_questions', state => {
+  if (state.inlineMode || !state.env.figureQuestions) return
+  const { artifact } = state.env
+  if (!SHA.test(String(artifact.sourceSha256)) || !Array.isArray(artifact.pages)) return
+
+  const figures = new Map()
+  for (const page of artifact.pages) for (const block of Array.isArray(page?.blocks) ? page.blocks : []) {
+    if (!['figure', 'image'].includes(block.type)
+      || ['inline', 'annotation', 'resolver_only'].includes(block.presentation?.placement)
+      || typeof block.presentation?.questionText !== 'string' || !block.presentation.questionText.trim()
+      || !currentMarkdownRange(state.src, block)) continue
+    const url = renderAssetUrl(block.src, state.env)
+    if (url) figures.set(block.markdownStart, { end: block.markdownEnd, url })
+  }
+  if (!figures.size) return
+
+  const lines = sourceLineOffsets(state)
+  const roots = state.tokens.map((token, index) => ({ token, index }))
+    .filter(({ token }) => token.level === 0 && token.map && token.nesting !== -1)
+  const before = new Map(), after = new Map()
+  const marker = type => new state.Token(type, '', 0)
+  for (let current = 0; current < roots.length; current++) {
+    const { token, index } = roots[current]
+    if (token.type !== 'paragraph_open') continue
+    const figure = figures.get(lines[token.map[0]])
+    if (!figure || renderAssetUrl(standaloneImageSource(state.tokens[index + 1]), state.env) !== figure.url
+      || state.tokens[index + 2]?.type !== 'paragraph_close') continue
+
+    let last = current
+    while (last + 1 < roots.length && lines[roots[last + 1].token.map[0]] < figure.end) last++
+    const finalRoot = roots[last]
+    const finalLineEnd = lines[finalRoot.token.map[1]] ?? state.src.length
+    if (last === current || figure.end > finalLineEnd
+      || state.src.slice(figure.end, finalLineEnd).trim()) continue
+    let finalIndex = finalRoot.index
+    if (finalRoot.token.nesting === 1) {
+      do { finalIndex++ } while (finalIndex < state.tokens.length
+        && !(state.tokens[finalIndex].level === 0 && state.tokens[finalIndex].nesting === -1))
+      if (finalIndex === state.tokens.length) continue
+    }
+
+    token.attrJoin('class', 'structured-figure-image')
+    before.set(index, marker('structured_figure_open'))
+    after.set(index + 2, [marker('structured_figure_question_open')])
+    after.set(finalIndex, [marker('structured_figure_close')])
+    current = last
+  }
+  if (before.size) state.tokens = state.tokens.flatMap((token, index) =>
+    [before.get(index), token, ...(after.get(index) || [])].filter(Boolean))
+})
+md.renderer.rules.structured_figure_open = () => '<figure class="structured-figure">\n'
+md.renderer.rules.structured_figure_question_open = () => '<figcaption class="structured-figure-question">\n'
+md.renderer.rules.structured_figure_close = () => '</figcaption>\n</figure>\n'
+
+export function renderExtractedMarkdown(markdown, artifact = {}, document = globalThis.document, { inline = false, figureQuestions = false } = {}) {
   const scope = /^[A-Za-z0-9_-]{1,100}$/.test(String(artifact.renderScope || '')) ? artifact.renderScope : String(artifact.fileId || 'document').replace(/[^\w-]/g, '') || 'document'
-  const env = { artifact, document, errors: new Set(), blockedImages: 0, links: [], mathCount: 0, anchorScope: scope, reviewItems: [] }
+  const env = { artifact, document, figureQuestions, errors: new Set(), blockedImages: 0, links: [], anchorScope: scope, reviewItems: [] }
   const html = inline ? md.renderInline(String(markdown ?? ''), env) : md.render(String(markdown ?? ''), env)
   return { html, errors: [...env.errors], blockedImages: env.blockedImages, reviewCount: env.reviewItems.length, reviewItems: env.reviewItems }
 }

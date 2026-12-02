@@ -1,6 +1,6 @@
 import MarkdownIt from 'markdown-it'
 import katex from 'katex'
-import { isManuallyReviewedFormula } from './documentExtraction.js'
+import { isAutomaticallyReviewedFormula, isManuallyReviewedFormula } from './documentExtraction.js'
 
 export const MAX_EXTRACTED_LATEX_CHARS = 12000
 const MAX_MATH_PER_BLOCK = 100
@@ -159,13 +159,14 @@ export function extractedFormulaState(block, source, { baseline, recognition, ha
   const edited = rendered.latex !== original
   const status = recognition?.status || block?.latexStatus || 'unavailable'
   const manual = !recognition && isManuallyReviewedFormula(block)
+  const automatic = !recognition && isAutomaticallyReviewedFormula(block)
   const visual = !manual && (!!recognition || status === 'recognized' || /视觉模型/.test(block?.latexMessage || ''))
   const mainPreview = rendered.ok && (edited || !hasImage && status !== 'needs_review' || status === 'restored' || status === 'recognized')
   return {
-    rendered, edited, status, visual, manual, mainPreview,
+    rendered, edited, status, visual, manual, automatic, mainPreview,
     candidatePreview: rendered.ok && !mainPreview,
     originalOpen: hasImage && !mainPreview,
-    needsReview: !rendered.ok || (!edited && !manual && status !== 'restored'),
+    needsReview: !rendered.ok || (!edited && !manual && !automatic && status !== 'restored'),
   }
 }
 

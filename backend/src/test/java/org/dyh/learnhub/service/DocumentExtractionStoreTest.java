@@ -32,11 +32,72 @@ class DocumentExtractionStoreTest {
         Path source = temp.resolve("synthetic.png"); Files.writeString(source, "synthetic-source-A");
         var extraction = extraction(source);
         store.save(9L, source, extraction);
-        assertTrue(store.read(9L, source, ACCEPTED).isPresent());
+        var verified = store.read(9L, source, ACCEPTED).orElseThrow();
+        assertSame(verified, store.read(9L, source, ACCEPTED).orElseThrow());
         assertTrue(store.read(9L, source, ACCEPTED + " changed").isEmpty());
+        var originalTime = Files.getLastModifiedTime(source);
         Files.writeString(source, "synthetic-source-B"); // Same length: size alone must not validate a revision.
+        Files.setLastModifiedTime(source, originalTime);
         assertTrue(store.read(9L, source, ACCEPTED).isEmpty());
         assertThrows(java.io.IOException.class, () -> store.save(9L, source, extraction));
+    }
+
+    @Test void artifactRevisionMatchesThePreviousJacksonHashAndTracksPendingReplacement() throws Exception {
+        Path source = temp.resolve("synthetic.pdf");
+        Files.writeString(source, "synthetic-original");
+        var published = extraction(source);
+        store.save(9L, source, published);
+        var verifiedPublished = store.read(9L, source, ACCEPTED).orElseThrow();
+        String previousHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
+                new ObjectMapper().writeValueAsBytes(verifiedPublished)));
+        assertEquals(previousHash, store.artifactRevision(verifiedPublished));
+        assertThrows(UnsupportedOperationException.class, () -> verifiedPublished.pages().clear());
+        assertThrows(UnsupportedOperationException.class, () -> verifiedPublished.pages().getFirst().blocks().clear());
+
+        var candidate = new DocumentIngestionService.Extraction(published.status(), published.text(), published.chars(), null,
+                published.sourceSha256(), DocumentIngestionService.STRUCTURED_PIPELINE_VERSION, published.pages(),
+                published.report(), "A pending synthetic transcription", "markdown");
+        store.savePendingScan(9L, source, candidate);
+        var verifiedCandidate = store.readPendingScan(9L, source).orElseThrow();
+        assertSame(verifiedCandidate, store.readPendingScan(9L, source).orElseThrow());
+        String candidateRevision = store.artifactRevision(verifiedCandidate);
+        assertNotEquals(previousHash, candidateRevision);
+
+        var replacement = new DocumentIngestionService.Extraction(candidate.status(), candidate.text(), candidate.chars(), null,
+                candidate.sourceSha256(), candidate.pipelineVersion(), candidate.pages(), candidate.report(), "Revised synthetic transcription", "markdown");
+        assertNotEquals(candidateRevision, store.artifactRevision(replacement));
+        store.savePendingScan(9L, source, replacement);
+        var next = store.readPendingScan(9L, source).orElseThrow();
+        assertNotSame(verifiedCandidate, next);
+        assertEquals(replacement.markdown(), next.markdown());
+        assertEquals(store.artifactRevision(replacement), store.artifactRevision(next));
+        store.clearPendingScan(9L, source);
+        assertTrue(store.readPendingScan(9L, source).isEmpty());
+        assertSame(verifiedPublished, store.read(9L, source, ACCEPTED).orElseThrow());
+    }
+
+    @Test void warmReadsStillRejectSameSizeReportAndMarkdownEditsWithRestoredTimestamps() throws Exception {
+        Path source = temp.resolve("synthetic.pdf");
+        Files.writeString(source, "synthetic-original");
+        var extraction = extraction(source);
+        store.save(9L, source, extraction);
+        assertTrue(store.read(9L, source, ACCEPTED).isPresent());
+        Path report = DocumentExtractionStore.reportPath(source, 9L, ACCEPTED);
+        var reportTime = Files.getLastModifiedTime(report);
+        Files.writeString(report, Files.readString(report).replace(extraction.sourceSha256(), "0".repeat(64)));
+        Files.setLastModifiedTime(report, reportTime);
+        assertTrue(store.read(9L, source, ACCEPTED).isEmpty());
+
+        store.save(9L, source, extraction);
+        assertTrue(store.read(9L, source, ACCEPTED).isPresent());
+        Path markdown;
+        try (var files = Files.list(report.getParent())) {
+            markdown = files.filter(path -> path.getFileName().toString().endsWith(".md")).findFirst().orElseThrow();
+        }
+        var markdownTime = Files.getLastModifiedTime(markdown);
+        Files.writeString(markdown, '!' + Files.readString(markdown).substring(1));
+        Files.setLastModifiedTime(markdown, markdownTime);
+        assertTrue(store.read(9L, source, ACCEPTED).isEmpty());
     }
 
     @Test void pendingScanIsBoundToSourceAndGenerationWithoutReplacingPublishedEvidence() throws Exception {
@@ -73,6 +134,57 @@ class DocumentExtractionStoreTest {
         }
         assertEquals(1,history.size());
         assertEquals(old.pipelineVersion(),new ObjectMapper().readTree(history.getFirst().toFile()).path("extraction").path("pipelineVersion").asText());
+    }
+
+    @Test void largeMarkdownAndReportsAreSavedAndValidatedInBothGenerations() throws Exception {
+        Path source = temp.resolve("synthetic-long-scan.pdf");
+        Files.writeString(source, "synthetic-original");
+        var old = extraction(source);
+        String markdown = "x".repeat(8191) + "📄" + "x".repeat(20_000_000) + "\n\nSynthetic last page.";
+        var scan = new DocumentIngestionService.Extraction(old.status(), old.text(), old.chars(), null, old.sourceSha256(),
+                DocumentIngestionService.STRUCTURED_PIPELINE_VERSION, old.pages(), old.report(), markdown, "markdown");
+
+        store.savePendingScan(9L, source, scan);
+        assertEquals(scan.pipelineVersion(), store.readPendingScanSummary(9L, source).orElseThrow().get("pipelineVersion"));
+        var pending = store.readPendingScan(9L, source).orElseThrow();
+        assertTrue(markdown.equals(pending.markdown()));
+
+        store.save(9L, source, scan);
+        assertTrue(Files.size(DocumentExtractionStore.reportPath(source, 9L, ACCEPTED)) > 16L * 1024 * 1024);
+        assertEquals(1, store.readCoverage(9L, source, Files.size(source), ACCEPTED).orElseThrow().completedPages());
+        assertTrue(markdown.equals(store.read(9L, source, ACCEPTED).orElseThrow().markdown()));
+
+        Path directory = temp.resolve(".derived/9");
+        try (var entries = Files.list(directory)) {
+            Path exported = entries.filter(path -> path.getFileName().toString().endsWith(".md")).findFirst().orElseThrow();
+            Files.writeString(exported, "changed", java.nio.file.StandardOpenOption.APPEND);
+        }
+        assertTrue(store.read(9L, source, ACCEPTED).isEmpty());
+    }
+
+    @Test void oldProgressSummaryUsesTheCurrentCapacityRecoveryDecision() throws Exception {
+        Path source = temp.resolve("synthetic-capacity.pdf");
+        Files.writeString(source, "synthetic-original");
+        var old = extraction(source);
+        var truncated = new DocumentIngestionService.Block("limited", "para", REJECTED, REJECTED, 3,
+                new double[]{20, 30, 220, 70}, 600, 800, null, "character_limit", false, -1, -1);
+        var scan = new DocumentIngestionService.Extraction("ok", old.text(), old.chars(), null, old.sourceSha256(),
+                DocumentIngestionService.STRUCTURED_PIPELINE_VERSION,
+                List.of(old.pages().getFirst(), new DocumentIngestionService.Page(3, 600, 800, "pt", "ocr", List.of(truncated))),
+                new DocumentIngestionService.QualityReport(3, 2, 2, 1, null,
+                        List.of("累计正文达到 80 万字符上限；请拆分原件以抽取剩余页"), true, true));
+        store.savePendingScan(9L, source, scan);
+        Path progress = temp.resolve(".derived/9/pending-scan-progress.json");
+        var json = new ObjectMapper();
+        var legacy = json.readTree(progress.toFile());
+        ((ObjectNode) legacy.path("summary")).put("canResumeCharacterLimit", false);
+        json.writeValue(progress.toFile(), legacy);
+
+        assertEquals(true, store.readPendingScanSummary(9L, source).orElseThrow().get("canResumeCharacterLimit"));
+        assertFalse(json.readTree(progress.toFile()).path("summary").path("canResumeCharacterLimit").asBoolean());
+        assertEquals(true, store.readPendingScanSummary(9L, source).orElseThrow().get("canResumeCharacterLimit"));
+        store.clearPendingScan(9L, source);
+        assertTrue(store.readPendingScanSummary(9L, source).isEmpty());
     }
 
     @Test void positionsFollowAcceptedRangesAndRejectedCandidatesNeverLocate() throws Exception {
@@ -180,10 +292,20 @@ class DocumentExtractionStoreTest {
                 old.pages(),old.report(),markdown.toString(),"markdown");
         assertEquals(513,store.assets(4L,source,report).size());
         assertArrayEquals(lastBytes,store.asset(4L,source,report,last));
-        assertEquals(513,store.exportAssets(4L,source,report).size());
-        Files.writeString(assets.resolve(last+".png"),"corrupt synthetic asset");
+        var manifest = store.exportAssets(4L, source, report);
+        assertEquals(513, manifest.size());
+        try (var output = new java.io.ByteArrayOutputStream()) {
+            store.writeExportAsset(4L, source, manifest.getLast(), output);
+            assertArrayEquals(lastBytes, output.toByteArray());
+        }
+        Path lastPath = assets.resolve(last+".png");
+        var originalTime = Files.getLastModifiedTime(lastPath);
+        byte[] bad = lastBytes.clone();
+        bad[0] ^= 1;
+        Files.write(lastPath, bad);
+        Files.setLastModifiedTime(lastPath, originalTime);
         assertThrows(java.io.IOException.class,()->store.exportAssets(4L,source,report));
-        Files.delete(assets.resolve(last+".png"));
+        Files.delete(lastPath);
         assertThrows(java.io.IOException.class,()->store.exportAssets(4L,source,report));
     }
 

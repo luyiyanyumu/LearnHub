@@ -141,26 +141,40 @@ public class DocumentMediaProcessor {
 
     private void processPage(Path source, String ext, Page page, PDDocument document, DocumentMediaAssets assets,
                              boolean force, Context context) throws Exception {
+        if (DocumentIngestionService.DEEPSEEK_OCR_METHOD.equals(page.method()) && "normalized".equals(page.coordinateUnit()))
+            return;
         List<Block> result = new ArrayList<>();
         Set<String> existingIds=page.blocks().stream().map(Block::id).collect(java.util.stream.Collectors.toSet());
+        Set<String> reviewedLocalImages = context.localScan ? page.blocks().stream()
+                .filter(block -> localScanBlock(block) && DocumentBlockReview.hasLocalScanDecision(block))
+                .map(DocumentMediaProcessor::localScanParent).collect(java.util.stream.Collectors.toSet()) : Set.of();
         // Legacy successful annotations are separate reliable evidence, not proof of the new review outcome.
         if (context.localScan) for (Block old:page.blocks()) if (localScanBlock(old) && reliable(old)
+                && !DocumentBlockReview.hasLocalScanDecision(old)
                 && "unknown".equals(localOutcome(old)) && !existingIds.contains(old.id()+"-retained"))
             result.add(new Block(old.id()+"-retained",old.type(),old.rawText(),old.cleanText(),old.page(),old.rect(),old.width(),old.height(),
                     old.confidence(),old.quality(),old.indexed(),old.start(),old.end(),old.level(),old.src(),old.latex(),old.latexStatus(),
                     "已保留旧版合格本地文字；当前图片扫描状态由新记录单独判定",old.markdown(),old.markdownStart(),old.markdownEnd(),old.presentation()));
         String wholeId = "p" + page.page() + "-media";
-        boolean structuredPage = context.structured && "ocr".equals(page.method())
+        boolean structuredPage = context.structured && ("ocr".equals(page.method()) || "vision".equals(page.method())
+                || DocumentIngestionService.DEEPSEEK_OCR_METHOD.equals(page.method()))
                 && page.blocks().stream().noneMatch(block -> wholeId.equals(block.id()));
         boolean rotatedImageFallback = !structuredPage && document != null && Math.floorMod(document.getPage(page.page() - 1).getRotation(), 360) != 0
                 && page.blocks().stream().noneMatch(block -> "figure".equals(block.type()) && !block.id().equals(wholeId))
                 && hasRasterImage(document, page.page());
         boolean whole = !structuredPage && (IMAGES.contains(ext) || (document != null && ("ocr".equals(page.method())
-                || rotatedImageFallback || page.blocks().isEmpty() || page.blocks().stream().anyMatch(block -> "ocr_required".equals(block.quality())))));
+                || rotatedImageFallback || page.blocks().isEmpty() || page.blocks().stream().anyMatch(block -> "ocr_required".equals(block.quality())))))
+                && page.blocks().stream().noneMatch(block -> wholeId.equals(block.id()) && DocumentBlockReview.hasManualDecision(block));
         if (rotatedImageFallback && whole) context.info("第 " + page.page() + " 页包含旋转插图，已保留整页原图并使用整页定位；未声明精确插图坐标");
         List<Block> previousWholeFormulas = page.blocks().stream().filter(block -> block.id().startsWith(wholeId + "-vision-formula-")).toList();
+        boolean physicalPage = document != null && "pt".equals(page.coordinateUnit())
+                || IMAGES.contains(ext) && "px".equals(page.coordinateUnit());
         for (Block block : page.blocks()) {
             check(context);
+            if (DocumentBlockReview.hasManualDecision(block) || DocumentBlockReview.automaticFormulaDecision(block) != null) {
+                result.add(block);
+                continue;
+            }
             if (context.localScan && localScanBlock(block) && context.locallyProcessed.contains(localScanParent(block))) continue;
             if (block.id().equals(wholeId)) continue;
             if (whole && block.id().startsWith(wholeId + "-vision-formula-")) continue;
@@ -169,12 +183,17 @@ public class DocumentMediaProcessor {
                 if (!context.refreshed.contains(parent)) result.add(block);
                 continue;
             }
-            if (!Set.of("figure", "formula").contains(block.type()) || (whole && "figure".equals(block.type()))) {
+            boolean picture = DocumentBlockReview.isFigure(block);
+            boolean physicalPicture = picture && physicalPage;
+            if (!(physicalPicture || "figure".equals(block.type()) || "formula".equals(block.type())) || whole && picture) {
                 result.add(block); continue;
             }
             try {
                 Region region = region(source, page, block, document, assets, context);
-                List<Block> processed = processRegion(region, block, assets, force, context, true);
+                Block retained = physicalPicture ? retainStandalonePicture(page, region, block) : null;
+                List<Block> processed = retained == null
+                        ? processRegion(region, block, assets, force, context, !reviewedLocalImages.contains(block.id()))
+                        : List.of(retained);
                 result.addAll(processed);
                 if (officeSource(block.src()) && !processed.isEmpty())
                     context.reference(block.src(), processed.getFirst().src());
@@ -225,6 +244,18 @@ public class DocumentMediaProcessor {
 
     private record Region(DocumentMediaAssets.Asset asset, double[] rect, double width, double height, boolean whole) { }
 
+    private static Block retainStandalonePicture(Page page, Region region, Block original) {
+        if (region.whole()) return null;
+        Block located = locatedBlock(region, original);
+        if (!DocumentDecorativeReview.standaloneRegion(page, located)) return null;
+        // Existing evidence keeps its source and review state when the media task is rerun.
+        if (located.indexed() || located.presentation().questionText() != null || located.latex() != null
+                || "needs_review".equals(located.latexStatus()) || "uncertain_formula".equals(located.quality())) return located;
+        return new Block(located.id(), located.type(), "", "", located.page(), located.rect(), located.width(), located.height(),
+                null, "non_text", false, -1, -1, located.level(), located.src(), null, null, null,
+                null, -1, -1, located.presentation());
+    }
+
     private static boolean hasRasterImage(PDDocument document, int pageNumber) {
         var page = document.getPage(pageNumber - 1); var box = page.getCropBox();
         double area = box.getWidth() * box.getHeight();
@@ -273,7 +304,8 @@ public class DocumentMediaProcessor {
 
     private List<Block> processRegion(Region region, Block original, DocumentMediaAssets assets, boolean force,
                                       Context context, boolean localOcr) throws Exception {
-        LocalScan scanned=context.localScan && localOcr ? scanOfficeImage(region,assets,context) : null;
+        boolean retainedQuestion = original.presentation() != null && original.presentation().questionText() != null;
+        LocalScan scanned=context.localScan && localOcr && !retainedQuestion ? scanOfficeImage(region,assets,context) : null;
         List<Block> result;
         try { result=processRegionVisual(region,original,assets,force,context,localOcr && scanned==null); }
         catch (Stopped stopped) { throw stopped; }
@@ -301,14 +333,10 @@ public class DocumentMediaProcessor {
     private List<Block> processRegionVisual(Region region, Block original, DocumentMediaAssets assets, boolean force,
                                             Context context, boolean localOcr) throws Exception {
         check(context);
-        Presentation presentation=original.presentation();
-        if(presentation==null && "figure".equals(original.type())) presentation=new Presentation(null,"block",null,null,null,
-                original.src()==null?"page-image:"+original.id():original.src());
-        Block located = new Block(original.id(), original.type(), original.rawText(), original.cleanText(), original.page(),
-                region.rect(), region.width(), region.height(), original.confidence(), original.quality(), original.indexed(),
-                original.start(), original.end(), original.level(), region.asset().src(), original.latex(), original.latexStatus(),
-                original.latexMessage(), original.markdown(), -1, -1,presentation);
+        Block located = locatedBlock(region, original);
+        Presentation presentation = located.presentation();
         String image = "![原图](" + region.asset().src() + ")";
+        if (presentation != null && presentation.questionText() != null) return List.of(located);
         if (context.structured && (!context.allowVision || "formula".equals(original.type()))) return List.of(located);
         if ("formula".equals(original.type()) && original.latex() != null && "restored".equals(original.latexStatus()))
             return List.of(copy(located, region.asset().src(), original.quality(), original.indexed(), original.cleanText(),
@@ -379,9 +407,21 @@ public class DocumentMediaProcessor {
             // Whole OCR pages already carry trusted OCR text; avoid indexing a second copy from the vision response.
             boolean existingOcr = region.whole() && context.hasIndexedPage(original.page());
             if (existingOcr) text = recognized.description();
-            output.add(copy(located, region.asset().src(), "recognized", !text.isBlank(), text, null, null,
-                    "视觉模型仅描述可见事实，请核对原图", image + (recognized.description().isBlank() ? "" : "\n\n" + prose(recognized.description()))
-                            + (recognized.ocrText().isBlank() || existingOcr ? "" : "\n\n" + prose(recognized.ocrText()))));
+            // Older responses can place document text exclusively in questionText. Retain it only for the whole-page fallback.
+            String legacyQuestion = region.whole() && !existingOcr ? recognized.questionText() : null;
+            if (legacyQuestion != null && presentation != null && DocumentBlockReview.isFigure(located)) {
+                var paired = new Presentation(presentation.groupId(), presentation.placement(), presentation.widthPx(),
+                        presentation.heightPx(), presentation.align(), presentation.sourceRef(), legacyQuestion);
+                text = join(text, legacyQuestion);
+                output.add(new Block(located.id(), located.type(), legacyQuestion, text, located.page(), located.rect(),
+                        located.width(), located.height(), located.confidence(), "recognized", !text.isBlank(),
+                        -1, -1, located.level(), located.src(), null, null, "视觉模型转写整页图片，请核对原图",
+                        null, -1, -1, paired));
+            } else {
+                output.add(copy(located, region.asset().src(), "recognized", !text.isBlank(), text, null, null,
+                        "视觉模型仅描述可见事实，请核对原图", image + (recognized.description().isBlank() ? "" : "\n\n" + prose(recognized.description()))
+                                + (recognized.ocrText().isBlank() || existingOcr ? "" : "\n\n" + prose(recognized.ocrText()))));
+            }
         }
         int number = 0;
         for (String latex : recognized.formulas()) {
@@ -394,6 +434,17 @@ public class DocumentMediaProcessor {
         }
         context.refreshed.add(original.id());
         return output;
+    }
+
+    private static Block locatedBlock(Region region, Block original) {
+        Presentation presentation = original.presentation();
+        if (presentation == null && DocumentBlockReview.isFigure(original))
+            presentation = new Presentation(null, "block", null, null, null,
+                    original.src() == null ? "page-image:" + original.id() : original.src());
+        return new Block(original.id(), original.type(), original.rawText(), original.cleanText(), original.page(),
+                region.rect(), region.width(), region.height(), original.confidence(), original.quality(), original.indexed(),
+                original.start(), original.end(), original.level(), region.asset().src(), original.latex(), original.latexStatus(),
+                original.latexMessage(), original.markdown(), -1, -1, presentation);
     }
 
     private String localText(byte[] png, Context context) {
@@ -560,7 +611,11 @@ public class DocumentMediaProcessor {
                 if (marker.indexed() && "accepted".equals(marker.quality()) && !marker.cleanText().isBlank()) {
                     textRegions++; textChars+=marker.cleanText().length();
                 }
-                if (Set.of("accepted","empty").contains(outcome) && localAttempts(marker)>0) { completed++; attempted++; }
+                if (DocumentBlockReview.hasLocalScanDecision(marker)) {
+                    completed++;
+                    if (localAttempts(marker) > 0) attempted++;
+                }
+                else if (Set.of("accepted","empty").contains(outcome) && localAttempts(marker)>0) { completed++; attempted++; }
                 else if ("needs_review".equals(outcome) && localAttempts(marker)>0) { review++; attempted++; }
                 else if ("request_failed".equals(outcome) && localAttempts(marker)>0) {
                     failed++; attempted++; if(localTaskAttempts(marker)<2) retryable++;
@@ -590,6 +645,10 @@ public class DocumentMediaProcessor {
                     || result.latex() == null || result.ocrText() == null || result.description() == null
                     || result.formulas().size() > 12 || result.notes().size() > 20 || result.ocrText().length() > 20000
                     || result.description().length() > 2000 || !Set.of("formula", "image", "document").contains(result.kind())) return null;
+            if (result.questionText() != null) {
+                if ("formula".equals(result.kind())) return null;
+                DocumentStructureClient.questionText(json.getNodeFactory().textNode(result.questionText()));
+            }
             if (!result.latex().isBlank()) FormulaRecognitionService.validateLatex(result.latex());
             for (String latex : result.formulas()) FormulaRecognitionService.validateLatex(latex);
             return result;
@@ -621,7 +680,8 @@ public class DocumentMediaProcessor {
         return new Block(block.id(),block.type(),block.rawText(),block.cleanText(),block.page(),block.rect(),block.width(),block.height(),
                 block.confidence(),block.quality(),block.indexed(),block.start(),block.end(),block.level(),block.src(),block.latex(),block.latexStatus(),
                 block.latexMessage(),block.markdown(),block.markdownStart(),block.markdownEnd(),
-                new Presentation(p==null?null:p.groupId(),placement,p==null?null:p.widthPx(),p==null?null:p.heightPx(),p==null?null:p.align(),p==null?null:p.sourceRef()));
+                new Presentation(p==null?null:p.groupId(),placement,p==null?null:p.widthPx(),p==null?null:p.heightPx(),
+                        p==null?null:p.align(),p==null?null:p.sourceRef(),p==null?null:p.questionText()));
     }
     private static Duration remaining(Context context) { check(context); return Duration.ofNanos(Math.max(1, context.deadline - System.nanoTime())); }
     private static void check(Context context) {
@@ -667,7 +727,6 @@ public class DocumentMediaProcessor {
             return !"blank".equals(page.method()) && (pageNumbers == null || pageNumbers.contains(page.page()));
         }
         synchronized void warn(String value, boolean limited) { info(value); partial = true; }
-        synchronized void truncate(String value) { warn(value, true); truncated = true; }
         synchronized void info(String value) {
             int ordinary=warnings.size()-(warnings.contains(LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE)?1:0);
             if (ordinary<200 && !warnings.contains(value)) warnings.add(value);
@@ -730,7 +789,8 @@ public class DocumentMediaProcessor {
             for (Page page : pages) {
                 List<Block> blocks = new ArrayList<>();
                 for (Block block : page.blocks()) {
-                    if (localScan && localScanBlock(block) && "request_failed".equals(localOutcome(block))
+                    if (localScan && localScanBlock(block) && !DocumentBlockReview.hasLocalScanDecision(block)
+                            && "request_failed".equals(localOutcome(block))
                             && block.presentation().sourceRef().equals("local-scan:"+DocumentStructureClient.PROFILE+":"+block.src())) {
                         // A new explicit task grants failed requests a new budget, including untouched checkpoint tails.
                         String message=LOCAL_TASK_ATTEMPTS.matcher(block.latexMessage()).replaceAll("；");
@@ -738,15 +798,20 @@ public class DocumentMediaProcessor {
                         block=copy(block,block.src(),block.quality(),block.indexed(),block.cleanText(),block.latex(),block.latexStatus(),message,block.markdown());
                     }
                     boolean indexed = block.indexed(); int start = -1, end = -1;
-                    if (indexed && text.length() + block.cleanText().length() + 2 > DocumentTextService.MAX_TEXT_CHARS) { indexed = false; truncate("视觉结果超过 80 万字符上限，剩余块未进入索引"); }
                     if (indexed && !block.cleanText().isBlank()) { if (!text.isEmpty()) text.append("\n\n"); start = text.length(); text.append(block.cleanText()); end = text.length(); }
-                    if (!indexed && !Set.of("empty", "non_text", "page_furniture", "superseded_by_formula").contains(block.quality())) incomplete = true;
-                    if (localScanBlock(block) && Set.of("needs_review","request_failed").contains(localOutcome(block))) incomplete=true;
+                    if (!indexed && !DocumentBlockReview.isResolved(block)
+                            && !Set.of("empty", "non_text", "page_furniture", "superseded_by_formula").contains(block.quality())) incomplete = true;
+                    if (localScanBlock(block) && !DocumentBlockReview.hasLocalScanDecision(block)
+                            && Set.of("needs_review","request_failed").contains(localOutcome(block))) incomplete=true;
                     blocks.add(new Block(block.id(), block.type(), block.rawText(), block.cleanText(), block.page(), block.rect(), block.width(), block.height(),
                             block.confidence(), block.quality(), indexed, start, end, block.level(), block.src(), block.latex(), block.latexStatus(), block.latexMessage(), block.markdown(), -1, -1,block.presentation()));
                 }
                 var updated = new Page(page.page(), page.width(), page.height(), page.coordinateUnit(), page.method(), List.copyOf(blocks), page.label());
-                if (!isCompletedPage(updated)) rejected++;
+                if (!isCompletedPage(updated)) {
+                    rejected++;
+                    if ("vision".equals(updated.method()) || DocumentIngestionService.DEEPSEEK_OCR_METHOD.equals(updated.method()))
+                        incomplete = true;
+                }
                 finalPages.add(updated);
             }
             String status = text.isEmpty() ? input.status().equals("failed") ? "failed" : "empty" : "ok";

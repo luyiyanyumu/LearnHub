@@ -90,16 +90,32 @@ class KnowledgeRuntimeParametersTest {
         verifyNoInteractions(retrieval, graph);
     }
 
-    @Test void groundingTracksConfiguredContextAndAnswerBudgets() {
+    @Test void groundingTracksConfiguredContextAndAnswerBudgets() throws Exception {
         var store = mock(SettingsService.class); var config = mock(KnowledgeBaseSettings.class);
         when(config.snapshot()).thenReturn(KnowledgeBaseSettings.validatePatch(KnowledgeBaseSettings.defaults(),
                 Map.of("groundingEnabled", true, "totalChars", 1600, "wikiChars", 0, "globalGraphChars", 0,
                         "groundingAnswerChars", 200)));
         var client = mock(DeepSeekClient.class); var routing = mock(ModelRouting.class);
-        var service = new GroundingService(client, routing, new ObjectMapper(), store); service.setKnowledgeSettings(config);
-        assertFalse(service.check("问题", "证".repeat(1601), "答案").checked());
+        var json = new ObjectMapper();
+        when(routing.forTask(ModelRouting.TASK_GROUNDING)).thenReturn(
+                new ModelRouting.ModelTarget("fixture", "fixture", "http://fixture.test", "", "fixture", true));
+        var claims = new DeepSeekClient.ChatResult(
+                json.createObjectNode().put("content", "{\"claims\":[\"答案\"]}"), "stop", 0, 0, 0);
+        var batch = new DeepSeekClient.ChatResult(
+                json.createObjectNode().put("content", "{\"verdicts\":[\"supported\"]}"), "stop", 0, 0, 0);
+        when(client.chatFull(anyList(), isNull(), anyString(), anyString(), anyString(), anyInt(), anyDouble(),
+                anyString(), isNull(), any(java.time.Duration.class))).thenReturn(claims, batch, batch);
+        var service = new GroundingService(client, routing, json, store); service.setKnowledgeSettings(config);
+
+        var result = service.check("问题", "证".repeat(1601), "答案");
+
+        assertTrue(result.checked());
+        assertEquals(1601, result.evidenceChars());
         assertFalse(service.check("问题", "证据", "答".repeat(201)).checked());
         assertEquals(1600, service.status().get("evidenceChars"));
-        verifyNoInteractions(client, routing);
+        verify(client, times(3)).chatFull(anyList(), isNull(), anyString(), anyString(), anyString(), anyInt(), anyDouble(),
+                anyString(), isNull(), any(java.time.Duration.class));
+        verify(routing).forTask(ModelRouting.TASK_GROUNDING);
+        verifyNoMoreInteractions(client, routing);
     }
 }

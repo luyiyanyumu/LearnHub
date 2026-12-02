@@ -57,7 +57,7 @@ class FileUploadStreamingTest {
         }
     }
 
-    @Test void oversizedPdfKeepsTheOriginalAndSkipsAllExtractionStages() throws Exception {
+    @Test void pdfAboveTheFormerSourceLimitStillReachesExtraction() throws Exception {
         Path source = Files.createDirectories(temp.resolve("uploads")).resolve("oversized.pdf");
         long size = 201L * 1024 * 1024;
         try (var file = new RandomAccessFile(source.toFile(), "rw")) {
@@ -69,17 +69,17 @@ class FileUploadStreamingTest {
         info.setExt("pdf");
         info.setSize(size);
         when(files.selectById(7L)).thenReturn(info);
-        var media = mock(DocumentMediaProcessor.class);
-        storage.setMediaProcessor(media);
+        when(texts.extract(source, "pdf", size))
+                .thenReturn(new DocumentTextService.Extracted("ok", "synthetic result", null, 16));
 
         String originalUserDir = System.getProperty("user.dir");
         try {
             System.setProperty("user.dir", temp.toString());
             var result = storage.reextract(7L);
-            assertEquals("skipped", result.get("textStatus"));
-            assertTrue(result.get("textError").toString().contains("200 MiB"));
+            assertEquals("ok", result.get("textStatus"));
             assertEquals(size, Files.size(source));
-            verifyNoInteractions(texts, media);
+            verify(texts).extractDetailed(source,"pdf",size);
+            verify(texts).extract(source,"pdf",size);
         } finally {
             System.setProperty("user.dir", originalUserDir);
         }

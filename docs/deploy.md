@@ -272,10 +272,4 @@ node smoke-test.mjs          # 自测，不用装任何东西
 
 接进 DSH 的配置方式与 19 个工具清单见 [mcp/README.md](../mcp/README.md)。
 
-可选 Milvus（大规模向量时再用）：
-
-```bash
-docker compose -f docker-compose.milvus.yml up -d
-# 然后切后端：POST /api/kb/vector/backend?backend=milvus
-# 再用 POST /api/kb/vector/sync 把 MySQL 里现成的向量灌进去（不重新嵌入）
-```
+启用可选 Milvus 后，可在 **设置 → 知识库** 选择 MySQL 全量扫描、Milvus 精确全量扫描或 Milvus 近似最近邻。切换 Milvus 检索方式时可同步 MySQL 中的已有向量。具体步骤见 [可选 Milvus 部署配置](../deploy/README.md#可选-milvus)。

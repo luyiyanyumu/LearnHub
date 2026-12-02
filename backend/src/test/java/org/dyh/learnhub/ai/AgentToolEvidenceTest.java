@@ -141,6 +141,23 @@ class AgentToolEvidenceTest {
         assertNull(evidence.skipReason());
     }
 
+    @Test void largeToolSourceKeepsItsIdentityAndAllTextAcrossBatches() throws Exception {
+        String body = "前".repeat(100) + "\n" + "中".repeat(130) + "\n" + "后".repeat(100);
+        String result = json.writeValueAsString(Map.of("ok", true, "file_id", 3, "name", "测试.pdf", "content", body));
+        var evidence = new AgentToolEvidence(RetrievalContextService.Context.empty(), json, 120);
+
+        evidence.capture("get_file", result);
+        evidence.capture("get_file", result);
+
+        var batches = evidence.batches();
+        assertTrue(batches.size() > 1);
+        assertTrue(batches.stream().allMatch(batch -> batch.length() <= 120
+                && batch.startsWith("【工具读取原文 · file #3 · 测试.pdf】")));
+        assertEquals(body, String.join("", batches.stream().map(batch -> batch.substring(batch.indexOf('\n') + 1)).toList()));
+        assertEquals(1, evidence.references().size());
+        assertNull(evidence.skipReason());
+    }
+
     @Test void unsavedEditorEvidenceHasNoPersistedSourceAndDoesNotLeakToAnotherRequest() {
         var first = new AgentToolEvidence(RetrievalContextService.Context.empty(), json);
         var second = new AgentToolEvidence(RetrievalContextService.Context.empty(), json);

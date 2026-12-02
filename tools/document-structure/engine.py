@@ -264,7 +264,7 @@ def assemble_page(payload, width, height, recognize_table):
     parsed_text = normalized_text("".join(region.text for region in regions if region.label not in {"formula", "table"}))
     recognized_text = normalized_text("".join(line.text for line in lines))
     for line in lines:
-        # A formula's raw visual OCR belongs to its candidate, never the search body.
+        # Keep OCR lines assigned to a formula available as evidence without duplicating them in the body.
         matches = [(coverage(line.rect, region.rect), -area(region.rect), index)
                    for index, region in enumerate(regions)]
         formula = max((matches[index] for index in formula_indices), default=(0, 0, -1))
@@ -295,6 +295,11 @@ def assemble_page(payload, width, height, recognize_table):
             block = {"type": "formula", "text": "", "rect": region.rect, "words": 0}
             if overlap >= .60 and len(latex) <= MAX_CELL_CHARS:
                 block["latex"] = latex
+            if part and all(line.confidence >= .80 and coverage(line.rect, region.rect) >= .80 for line in part):
+                evidence = "\n".join(line.text for line in part)
+                if len(evidence) <= MAX_CELL_CHARS:
+                    block["text"] = evidence
+                    block["confidence"] = min(line.confidence for line in part)
             blocks.append(block)
             warnings.add("pp_formula_needs_review")
         elif region.label == "table":

@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.dyh.learnhub.service.vector.MilvusVectorStore.IndexType.FLAT;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -29,6 +30,7 @@ class MilvusVectorSpaceTest {
     private final SettingsService settings = mock(SettingsService.class);
     private final Map<String, Integer> collections = new LinkedHashMap<>();
     private final List<JsonNode> writes = new ArrayList<>();
+    private final List<Request> requests = new ArrayList<>();
     private HttpServer server;
     private MilvusVectorStore store;
     private final String a = "a".repeat(64), b = "b".repeat(64);
@@ -38,6 +40,7 @@ class MilvusVectorSpaceTest {
         server.createContext("/", exchange -> {
             JsonNode body = json.readTree(exchange.getRequestBody());
             String path = exchange.getRequestURI().getPath();
+            requests.add(new Request(path, body));
             Object data = Map.of();
             if (path.endsWith("/list")) data = new ArrayList<>(collections.keySet());
             else if (path.endsWith("/create") && path.contains("/collections/")) {
@@ -47,6 +50,8 @@ class MilvusVectorSpaceTest {
                     List.of(Map.of("key", "dim", "value", String.valueOf(collections.get(body.path("collectionName").asText())))))));
             else if (path.endsWith("/search")) data = List.of(Map.of("id", 1, "distance", .9),
                     Map.of("id", 2, "distance", .8), Map.of("id", 3, "distance", .7));
+            else if (path.endsWith("/query")) data = List.of(Map.of("count(*)", 1));
+            else if (path.endsWith("/drop")) collections.remove(body.path("collectionName").asText());
             else if (path.endsWith("/insert") || path.endsWith("/delete")) writes.add(body);
             byte[] response = json.writeValueAsBytes(Map.of("code", 0, "data", data));
             exchange.sendResponseHeaders(200, response.length);
@@ -83,6 +88,49 @@ class MilvusVectorSpaceTest {
                 List.of(new VectorStore.VecItem(1, 0, new float[]{1, 0}))));
         assertTrue(writes.isEmpty());
     }
+
+    @Test void flatUsesExactCosineIndexAndIsolatesAllOperationsFromTheLegacyCollection() {
+        var target = EmbeddingClient.Snapshot.of("test-model", "http://embeddings.test/v1", "custom", null);
+        when(embedder.snapshot()).thenReturn(target);
+        String space = target.spaceFingerprint();
+        String annCollection = "kb_chunk_" + space;
+        String flatCollection = annCollection + "_flat";
+        List<VectorStore.VecItem> vectors = List.of(new VectorStore.VecItem(1, 0, new float[]{1, 0}));
+
+        store.replaceSource(space, "note", 1L, vectors);
+        store.replaceSource(space, "note", 1L, vectors, FLAT);
+
+        assertEquals(List.of(annCollection, flatCollection), collectionNames("/collections/create"));
+        assertEquals(List.of(annCollection, flatCollection), collectionNames("/collections/load"));
+        assertEquals(List.of(annCollection, flatCollection), collectionNames("/entities/insert"));
+        var indexParams = requests.stream().filter(r -> r.path().endsWith("/indexes/create"))
+                .map(r -> r.body().path("indexParams").path(0)).toList();
+        assertEquals(List.of("AUTOINDEX", "FLAT"), indexParams.stream()
+                .map(p -> p.path("params").path("index_type").asText()).toList());
+        assertTrue(indexParams.stream().allMatch(p -> "COSINE".equals(p.path("metricType").asText())));
+
+        when(mapper.selectBatchIds(anyCollection())).thenReturn(List.of(row(1, space)));
+        assertEquals(List.of(1L), store.search(space, new float[]{1, 0}, 10, FLAT).stream()
+                .map(VectorStore.VecHit::id).toList());
+        assertEquals(List.of(flatCollection), collectionNames("/entities/search"));
+        assertEquals(1L, store.vectorCount(space, FLAT));
+        assertEquals(List.of(flatCollection), collectionNames("/entities/query"));
+        assertEquals(flatCollection, store.stats(FLAT).get("collection"));
+
+        store.deleteSource(space, "note", 1L, FLAT);
+        assertEquals(List.of(annCollection, flatCollection, flatCollection), collectionNames("/entities/delete"));
+        store.clear(space, FLAT);
+        assertEquals(List.of(flatCollection), collectionNames("/collections/drop"));
+        assertFalse(store.hasVectors(space, FLAT));
+        assertTrue(store.hasVectors(space));
+    }
+
+    private List<String> collectionNames(String path) {
+        return requests.stream().filter(r -> r.path().endsWith(path))
+                .map(r -> r.body().path("collectionName").asText()).toList();
+    }
+
+    private record Request(String path, JsonNode body) { }
 
     private KbChunk row(long id, String space) {
         KbChunk row = new KbChunk(); row.setId(id); row.setSourceType("note"); row.setSourceId(id);

@@ -22,7 +22,6 @@ import java.util.Base64;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -103,9 +102,9 @@ public class FormulaRecognitionService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("enabled", reason.isEmpty());
         result.put("reason", reason);
-        result.put("profile", target.label());
-        result.put("model", target.model());
-        result.put("local", target.separate());
+        result.put("profile", target == null ? "" : target.label());
+        result.put("model", target == null ? "" : target.model());
+        result.put("local", target != null && target.separate());
         result.put("task", ModelRouting.TASK_FORMULA);
         return result;
     }
@@ -357,15 +356,10 @@ public class FormulaRecognitionService {
     private static String unavailableReason(ModelRouting.ModelTarget target) {
         if (target == null || target.model() == null || target.model().isBlank()
                 || target.baseUrl() == null || target.baseUrl().isBlank()) {
-            return "请在「模型参数 → 公式原图识别」选择支持图片输入的模型档案";
+            return "请在「设置 → 模型 → 大语言模型」为公式原图识别选择支持图片输入的档案";
         }
         if (!target.separate() && (target.apiKey() == null || target.apiKey().isBlank())) {
-            return "公式图片模型尚未配置密钥，请在模型参数中完成档案配置";
-        }
-        String model = target.model().toLowerCase(Locale.ROOT);
-        if (List.of("deepseek-chat", "deepseek-reasoner").contains(model)
-                || (model.startsWith("qwen3:") && !model.contains("vl"))) {
-            return "当前公式识别档案是纯文本模型，请在「模型参数 → 公式原图识别」选择支持图片输入的模型";
+            return "公式原图识别档案尚未配置密钥";
         }
         return "";
     }

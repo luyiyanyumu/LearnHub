@@ -1,13 +1,12 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelRouting;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayOutputStream;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -22,25 +21,29 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 
-/** Talks only to the operator-configured local OCR service; document content never selects an endpoint. */
+/** Calls the saved text OCR profile assigned to the task. */
 @Service
 public class DocumentOcrClient {
     static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
     static final int MAX_BLOCKS = 5000;
+    static final String MISSING = "请在「设置 → 模型 → OCR 模型」为本地文字 OCR 选择已保存的档案";
     private static final long MAX_PIXELS = 16_000_000;
-    private final URI base;
+    private final OcrModelRouting routing;
     private final HttpClient http;
     private final ObjectMapper json = new ObjectMapper();
-
     @Autowired
-    public DocumentOcrClient(@Value("${learnhub.document-ocr.url:${LEARNHUB_DOCUMENT_OCR_URL:}}") String url) {
-        this(url, HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
+    public DocumentOcrClient(OcrModelRouting routing) {
+        this(routing, HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NEVER).build());
     }
 
-    DocumentOcrClient(String url, HttpClient http) {
-        this.base = configuredBase(url);
+    DocumentOcrClient(OcrModelRouting routing, HttpClient http) {
+        this.routing = routing;
         this.http = http;
+    }
+
+    private OcrModelRouting.Endpoint target() {
+        return routing.resolve(ModelRouting.TASK_OCR_TEXT);
     }
 
     public record Block(String id, String type, String text, double[] rect, double confidence, int words) { }
@@ -48,12 +51,16 @@ public class DocumentOcrClient {
                          List<String> warnings) { }
     public record Health(boolean available, String engine, String version, String reason) { }
 
-    public boolean configured() { return base != null; }
+    public boolean configured() {
+        try { return target() != null; }
+        catch (IllegalStateException invalid) { return false; }
+    }
 
     public Health health() {
-        if (!configured()) return new Health(false, "", "", "未配置本地 OCR 服务 LEARNHUB_DOCUMENT_OCR_URL");
         try {
-            JsonNode body = request("health", null, Duration.ofSeconds(2));
+            var target = target();
+            if (target == null) return new Health(false, "", "", MISSING);
+            JsonNode body = request(target, "health", null, Duration.ofSeconds(2));
             boolean ready = body.path("ok").asBoolean(body.path("ready").asBoolean(false));
             return new Health(ready, boundedText(body, "engine", 100, false),
                     boundedText(body, "version", 100, false), ready ? "" : "本地 OCR 服务尚未就绪");
@@ -63,13 +70,23 @@ public class DocumentOcrClient {
     }
 
     public Map<String, Object> capabilities() {
+        try { return capabilities(target()); }
+        catch (IllegalStateException invalid) {
+            var result = capabilities(null);
+            result.put("message", invalid.getMessage());
+            return result;
+        }
+    }
+
+    Map<String, Object> capabilities(OcrModelRouting.Endpoint target) {
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("configured", configured());
+        result.put("configured", target != null);
         result.put("available", false); result.put("engine", ""); result.put("languages", List.of());
-        result.put("message", "未配置本地 OCR 服务 LEARNHUB_DOCUMENT_OCR_URL");
-        if (!configured()) return result;
+        result.put("message", MISSING);
+        if (target == null) return result;
+        if (!target.label().isEmpty()) result.put("profile", target.label());
         try {
-            JsonNode body = request("health", null, Duration.ofSeconds(2));
+            JsonNode body = request(target, "health", null, Duration.ofSeconds(2));
             boolean ready = body.path("ok").asBoolean(body.path("ready").asBoolean(false));
             result.put("available", ready);
             result.put("engine", boundedText(body, "engine", 100, false));
@@ -82,15 +99,16 @@ public class DocumentOcrClient {
                 result.put("languages", List.copyOf(values));
             }
             result.put("message", ready ? "本地 OCR 服务可用" : "本地 OCR 服务尚未就绪");
-        } catch (Exception unavailable) { result.put("message", "本地 OCR 服务不可用，请检查容器健康状态"); }
+        } catch (Exception unavailable) { result.put("message", "本地 OCR 服务不可用，请检查档案地址和服务状态"); }
         return result;
     }
 
     public Result recognize(byte[] png, Duration remaining) {
-        if (!configured()) throw new IllegalStateException("未配置本地 OCR 服务 LEARNHUB_DOCUMENT_OCR_URL");
+        var target = target();
+        if (target == null) throw new IllegalStateException(MISSING);
         if (png == null || png.length == 0 || png.length > 12 * 1024 * 1024)
             throw new IllegalArgumentException("OCR 图片为空或超过传输上限");
-        JsonNode body = request("ocr", png, remaining.compareTo(Duration.ofSeconds(65)) > 0
+        JsonNode body = request(target, "ocr", png, remaining.compareTo(Duration.ofSeconds(65)) > 0
                 ? Duration.ofSeconds(65) : remaining);
         String engine = boundedText(body, "engine", 100, true);
         String version = boundedText(body, "version", 100, true);
@@ -135,9 +153,10 @@ public class DocumentOcrClient {
         return new Result(engine, version, width, height, List.copyOf(blocks), List.copyOf(warnings));
     }
 
-    private JsonNode request(String endpoint, byte[] png, Duration timeout) {
+    private JsonNode request(OcrModelRouting.Endpoint target, String endpoint, byte[] png, Duration timeout) {
         if (timeout == null || timeout.isNegative() || timeout.isZero()) throw new IllegalStateException("OCR 时间预算已耗尽");
-        var builder = HttpRequest.newBuilder(base.resolve(endpoint)).timeout(timeout).header("Accept", "application/json");
+        var builder = HttpRequest.newBuilder(target.base().resolve(endpoint)).timeout(timeout).header("Accept", "application/json");
+        target.authenticate(builder);
         if (png == null) builder.GET();
         else builder.header("Content-Type", "image/png").POST(HttpRequest.BodyPublishers.ofByteArray(png));
         CompletableFuture<HttpResponse<byte[]>> pending = http.sendAsync(builder.build(), response -> new LimitedBody());
@@ -158,19 +177,6 @@ public class DocumentOcrClient {
             pending.cancel(true);
             // Never echo service response bodies or document text into an exception.
             throw new IllegalStateException("本地 OCR 请求失败、超时或响应超过安全上限");
-        }
-    }
-
-    private static URI configuredBase(String url) {
-        if (url == null || url.isBlank()) return null;
-        try {
-            URI uri = URI.create(url.trim());
-            if (!List.of("http", "https").contains(uri.getScheme()) || uri.getHost() == null
-                    || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null)
-                throw new IllegalArgumentException();
-            return URI.create(uri.toString().replaceAll("/+$", "") + "/");
-        } catch (Exception invalid) {
-            throw new IllegalArgumentException("本地 OCR 服务地址必须是受信任的 HTTP(S) 基础地址，不含凭据、查询或片段");
         }
     }
 

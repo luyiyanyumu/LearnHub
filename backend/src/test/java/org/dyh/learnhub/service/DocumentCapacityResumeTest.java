@@ -97,24 +97,88 @@ class DocumentCapacityResumeTest {
         } finally { ingestion.close(); }
     }
 
-    @Test void stillInsufficientCapacityDoesNotAdvancePastTheUnrepairedBoundary() throws Exception {
+    @Test void aFormerEightyWanCharacterBoundaryCanNowBeRepairedPastTheOldLimit() throws Exception {
         Path source=pdf(); var old=limited(source,"Synthetic body before expansion");
         var first=old.pages().getFirst().blocks().getFirst();
-        var expanded=new Block(first.id(),first.type(),"Compact synthetic source", "a".repeat(DocumentTextService.MAX_TEXT_CHARS-20),1,
-                first.rect(),72,72,.99,"accepted",true,0,DocumentTextService.MAX_TEXT_CHARS-20);
+        var largePrefix = "a".repeat(800_000 - 20);
+        var expanded=new Block(first.id(),first.type(),"Compact synthetic source", largePrefix,1,
+                first.rect(),72,72,.99,"accepted",true,0,largePrefix.length());
         var previous=new Extraction("ok",expanded.cleanText(),expanded.cleanText().length(),null,old.sourceSha256(),old.pipelineVersion(),
-                List.of(new Page(1,72,72,"pt","ocr",List.of(expanded)),old.pages().get(1)),old.report());
-        var scanner=scanner(); when(scanner.recognize(any(),any())).thenReturn(response("Boundary replacement exceeds the remaining character budget"));
+                List.of(new Page(1,72,72,"pt","ocr",List.of(expanded)),old.pages().get(1)),
+                new QualityReport(3,2,2,0,.99,List.of("累计正文达到 80 万字符上限；请拆分原件以抽取剩余内容"),true,true));
+        assertTrue(previous.canResumeCharacterLimit());
+        var scanner=scanner();
+        when(scanner.recognize(any(),any())).thenReturn(response("Boundary replacement exceeds the former character budget"))
+                .thenReturn(response("New page clean text"));
         var ingestion=new DocumentIngestionService(new PdfLayoutExtractor(),mock(DocumentOcrClient.class),scanner);
         try {
-            var result=ingestion.extract(source,"pdf",true,previous,null);
-            assertEquals(2,result.report().processedPages());
-            assertEquals(1,result.completedPages());
-            assertTrue(result.report().truncated());
-            assertTrue(result.limitReasons().stream().anyMatch(limit -> limit.code().equals("document_capacity")));
-            assertTrue(result.pages().get(1).blocks().stream().anyMatch(b -> "character_limit".equals(b.quality())));
-            assertFalse(canResumeCharacterLimit(result),"the current capacity must stop automatic continuation");
-            verify(scanner,times(1)).recognize(any(),any());
+            var result=DocumentMarkdownWriter.render(ingestion.extract(source,"pdf",true,previous,null));
+            assertEquals(3,result.report().processedPages());
+            assertEquals(3,result.completedPages());
+            assertFalse(result.report().truncated());
+            assertTrue(result.limitReasons().isEmpty());
+            assertTrue(result.text().startsWith(largePrefix));
+            assertTrue(result.text().contains("New page clean text"));
+            assertTrue(result.chars() > 800_000);
+            verify(scanner,times(2)).recognize(any(),any());
+        } finally { ingestion.close(); }
+    }
+
+    @Test void deepSeekLegacyStructureLimitReopensThePhysicalBoundaryAndKeepsItAfterAFailedRetry() throws Exception {
+        Path source = pdf();
+        var old = limited(source, "Preserved synthetic first page");
+        String legacyWarning = "累计抽取结构达到 20000 块/80 万原始字符上限；请拆分原件以抽取剩余内容";
+        var previous = new Extraction("ok", old.text(), old.chars(), null, old.sourceSha256(), DEEPSEEK_OCR_PIPELINE_VERSION,
+                List.of(new Page(1,72,72,"pt",DEEPSEEK_OCR_METHOD,old.pages().getFirst().blocks()),
+                        new Page(2,72,72,"pt",DEEPSEEK_OCR_METHOD,List.of(old.pages().get(1).blocks().getFirst()))),
+                new QualityReport(3,2,2,0,.99,List.of(legacyWarning),true,true));
+        assertEquals(1, previous.completedPages(), "the saved boundary prefix cannot certify that the page was complete");
+        assertTrue(new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(previous).path("canResumeCharacterLimit").asBoolean());
+
+        String region = "<｜ref｜>text<｜/ref｜><｜box｜>[[100,200,700,800]]<｜/box｜>\n";
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var cloud = mock(DocumentDeepSeekOcrClient.class);
+        when(cloud.recognize(any(), any(), any())).thenAnswer(call -> {
+            Path batch = call.getArgument(0);
+            try (var pdf = org.apache.pdfbox.Loader.loadPDF(batch.toFile())) {
+                var text = new org.apache.pdfbox.text.PDFTextStripper().getText(pdf);
+                assertTrue(text.contains("Synthetic page 2"));
+                assertFalse(text.contains("Synthetic page 1"));
+                if (calls.incrementAndGet() == 1) {
+                    assertEquals(2, pdf.getNumberOfPages());
+                    assertTrue(text.contains("Synthetic page 3"));
+                    return new DocumentDeepSeekOcrClient.Result(List.of(
+                            new DocumentDeepSeekOcrClient.Page(0, "", "stop"),
+                            new DocumentDeepSeekOcrClient.Page(1, region + "New third page", "stop")));
+                }
+                assertEquals(1, pdf.getNumberOfPages());
+                return new DocumentDeepSeekOcrClient.Result(List.of(
+                        new DocumentDeepSeekOcrClient.Page(0, region + "Recovered entire second page including omitted tail", "stop")));
+            }
+        });
+
+        var ingestion = new DocumentIngestionService(new PdfLayoutExtractor(), mock(DocumentOcrClient.class), null, null, cloud);
+        try {
+            var partial = DocumentMarkdownWriter.render(ingestion.extractWithDeepSeekOcr(source, "pdf", previous, null));
+            assertEquals(2, partial.completedPages());
+            assertEquals(3, partial.report().processedPages());
+            assertTrue(partial.report().warnings().contains(legacyWarning));
+            assertTrue(partial.canResumeCharacterLimit());
+            assertTrue(partial.text().contains("Boundary prefix accepted"));
+            assertTrue(partial.text().contains("New third page"));
+
+            var complete = DocumentMarkdownWriter.render(ingestion.extractWithDeepSeekOcr(source, "pdf", partial, null));
+            assertEquals(previous.sourceSha256(), complete.sourceSha256());
+            assertEquals(3, complete.completedPages());
+            assertFalse(complete.report().partial());
+            assertFalse(complete.report().truncated());
+            assertFalse(complete.canResumeCharacterLimit());
+            assertTrue(complete.limitReasons().isEmpty());
+            assertFalse(complete.text().contains("Boundary prefix accepted"));
+            assertTrue(complete.text().contains("Preserved synthetic first page"));
+            assertTrue(complete.text().contains("Recovered entire second page including omitted tail"));
+            assertTrue(complete.text().contains("New third page"));
+            verify(cloud, times(2)).recognize(any(), any(), any());
         } finally { ingestion.close(); }
     }
 

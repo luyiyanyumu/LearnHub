@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
+import * as icons from '@element-plus/icons-vue'
 import * as vue from 'vue'
 import * as profileView from './modelProfileView.js'
 import * as theme from '../composables/useTheme.js'
@@ -16,26 +17,54 @@ const setupSource = compiled.replace(/^import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)
   .replace('export default', 'return')
 const componentFactory = new Function('modules', setupSource)
 
-function mountSettings(initialProfiles = [], maintenance = { enabled: true, pending: true, message: '后台维护已排队，等待执行' }) {
+const ocrRoutes = [
+  { task: 'ocr_text', field: 'modelForOcr_text', purpose: 'ocr', provider: 'tesseract' },
+  { task: 'ocr_structure', field: 'modelForOcr_structure', purpose: 'ocr', provider: 'ppstructure' },
+  { task: 'ocr_cloud', field: 'modelForOcr_cloud', purpose: 'ocr', provider: 'deepseek_ocr' },
+]
+
+function mountSettings(initialProfiles = [], maintenance = { enabled: true, pending: true, message: '后台维护已排队，等待执行' }, builtinOcrProfiles = []) {
   const previousWindow = globalThis.window
   globalThis.window = new EventTarget()
   const calls = [], messages = []
   let profiles = structuredClone(initialProfiles)
   let target = 'disabled'
+  const ocrTargets = {}
+  let visionTarget = 'follow_formula'
+  let decorativeTarget = 'disabled'
+  const visionRoute = { task: 'document_vision', field: 'modelForDocument_vision', requiresImages: true }
+  const decorativeRoute = { task: 'decorative', field: 'modelForDecorative', requiresImages: true }
   const modelApi = {
-    async profiles() { return { profiles, presets: [{ name: '自定义', provider: 'custom' }], activeId: profiles.find(p => p.active)?.id,
-      routing: [{ task: 'embed', field: 'modelForEmbed', target, configured: target !== 'disabled', targets: profileView.profileTargetsForTask({ task: 'embed' }, profiles) }] } },
-    async createProfile(body) { calls.push({ method: 'create', body }); profiles.push({ id: 'created', ...body }); return {} },
+    async profiles() { return { profiles, presets: [
+      { name: '自定义', provider: 'custom' },
+      { name: 'Tesseract OCR', purpose: 'ocr', provider: 'tesseract', model: 'tesseract', baseUrl: '' },
+      { name: 'PP-StructureV3', purpose: 'ocr', provider: 'ppstructure', model: 'PP-StructureV3' },
+      { name: 'DeepSeek OCR', purpose: 'ocr', provider: 'deepseek_ocr', model: 'rich_layout_recognition', baseUrl: 'https://ocr.example.invalid' },
+    ], builtinOcrProfiles, activeId: profiles.find(p => p.active)?.id,
+      routing: [{ task: 'embed', field: 'modelForEmbed', target, configured: target !== 'disabled', targets: profileView.profileTargetsForTask({ task: 'embed' }, profiles) },
+        ...ocrRoutes.map(route => ({ ...route, target: ocrTargets[route.task] || 'disabled',
+          targets: [{ id: 'disabled' }, ...profiles.filter(p => p.purpose === 'ocr' && p.provider === route.provider)] })),
+        { ...visionRoute, target: visionTarget, targets: [{ id: 'follow_formula' }, ...profiles.filter(p => p.supportsImages === true)] },
+        { ...decorativeRoute, target: decorativeTarget, targets: [{ id: 'disabled' }, ...profiles.filter(p => p.supportsImages === true)] }] } },
+    async createProfile(body) { calls.push({ method: 'create', body }); profiles.push({ id: 'created', ...body }); return { id: 'created' } },
     async updateProfile(id, body) { calls.push({ method: 'update', id, body }); profiles = profiles.map(p => p.id === id ? { ...p, ...body } : p); return {} },
     async removeProfile(id) { calls.push({ method: 'remove', id }); profiles = profiles.filter(p => p.id !== id); target = 'disabled'; return {} },
     async activateProfile(id) { calls.push({ method: 'activate', id }) },
     async testProfile(id) { calls.push({ method: 'test', id }); return { ok: true, dimension: 1536, ms: 12, message: '嵌入接口可用' } },
     async discoverModels() { throw new Error('discovery must be replaced by this test') },
   }
-  const settingsApi = { async update(body) { calls.push({ method: 'routing', body }); target = body.modelForEmbed } }
+  const settingsApi = { async update(body) {
+    calls.push({ method: 'routing', body })
+    if ('modelForEmbed' in body) target = body.modelForEmbed
+    for (const route of ocrRoutes) {
+      if (route.field in body) ocrTargets[route.task] = body[route.field]
+    }
+    if ('modelForDocument_vision' in body) visionTarget = body.modelForDocument_vision
+    if ('modelForDecorative' in body) decorativeTarget = body.modelForDecorative
+  } }
   const message = kind => value => messages.push({ kind, value })
   const modules = {
-    vue, 'element-plus': { ElMessage: { success: message('success'), warning: message('warning'), error: message('error'), info: message('info') }, ElMessageBox: { confirm: async () => {} } },
+    vue, '@element-plus/icons-vue': icons, 'element-plus': { ElMessage: { success: message('success'), warning: message('warning'), error: message('error'), info: message('info') }, ElMessageBox: { confirm: async () => {} } },
     '../api': { modelApi, settingsApi, categoryApi: {}, tagApi: {}, aiApi: {}, wikiApi: {} },
     '../utils/modelProfileView': profileView, '../utils/promptFromMd': { extractPromptFromMd },
     '../composables/useTheme': theme,
@@ -56,6 +85,54 @@ function mountSettings(initialProfiles = [], maintenance = { enabled: true, pend
 
 const chat = { id: 'chat', name: '对话', purpose: 'chat', provider: 'custom', model: 'chat-model', baseUrl: 'https://chat.invalid/v1', active: true }
 const embed = { id: 'embed', name: '向量', purpose: 'embedding', provider: 'custom', model: 'vector-model', baseUrl: 'https://vector.invalid/v1', hasKey: true }
+
+test('an existing chat profile appears in vision routing only after image support is explicitly saved', async () => {
+  const h = mountSettings([chat, embed])
+  try {
+    await h.state.loadRouting()
+    const visionRoute = () => h.state.groupRoutes.find(row => row.task === 'document_vision')
+    const visionChoices = () => profileView.profileTargetsForTask(visionRoute(), h.state.profiles).map(row => row.id)
+    assert.deepEqual(visionChoices(), ['follow_formula'])
+
+    h.state.openProfileEditor(chat)
+    assert.equal(h.state.editor.supportsImages, null)
+    assert.equal(h.state.editor.jsonPrefill, null)
+    await h.state.saveProfile()
+    assert.equal('supportsImages' in h.calls[0].body, false)
+    assert.equal('jsonPrefill' in h.calls[0].body, false)
+    assert.deepEqual(visionChoices(), ['follow_formula'])
+
+    h.state.openProfileEditor(chat)
+    h.state.editor.supportsImages = true
+    h.state.editor.jsonPrefill = true
+    await h.state.saveProfile()
+    assert.equal(h.calls[1].body.supportsImages, true)
+    assert.equal(h.calls[1].body.jsonPrefill, true)
+    assert.deepEqual(visionChoices(), ['follow_formula', 'chat'])
+
+    h.state.openProfileEditor(h.state.profiles.find(p => p.id === 'chat'))
+    assert.equal(h.state.editor.supportsImages, true)
+    assert.equal(h.state.editor.jsonPrefill, true)
+    await h.state.setTaskTarget(visionRoute(), 'chat')
+    assert.deepEqual(h.calls[2], { method: 'routing', body: { modelForDocument_vision: 'chat' } })
+    assert.equal(visionRoute().target, 'chat')
+  } finally { h.cleanup() }
+})
+
+test('a cloud vision profile becomes the OCR review target only after an explicit choice', async () => {
+  const h = mountSettings([{ ...chat, local: false, supportsImages: true }, embed])
+  try {
+    await h.state.loadRouting()
+    const route = () => h.state.groupRoutes.find(row => row.task === 'decorative')
+    assert.deepEqual(profileView.profileTargetsForTask(route(), h.state.profiles).map(target => target.id), ['disabled', 'chat'])
+    assert.equal(route().target, 'disabled')
+    assert.deepEqual(h.calls, [])
+
+    await h.state.setTaskTarget(route(), 'chat')
+    assert.deepEqual(h.calls, [{ method: 'routing', body: { modelForDecorative: 'chat' } }])
+    assert.equal(route().target, 'chat')
+  } finally { h.cleanup() }
+})
 
 test('embedding creation is explicit, blank by default, refreshes configuration and never activates or tests automatically', async () => {
   const h = mountSettings([chat])
@@ -129,3 +206,79 @@ test('embedding connection test displays dimension and generation controls stay 
     assert.equal(h.state.editorActiveChat, true)
   } finally { h.cleanup() }
 })
+
+test('the unified model pane routes a custom OCR address and key independently of chat and embedding', async () => {
+  const h = mountSettings([chat, embed])
+  try {
+    await h.state.loadRouting()
+    assert.ok(h.state.PANES.some(pane => pane.id === 'model' && pane.name === '模型'))
+    assert.ok(!h.state.PANES.some(pane => pane.id === 'legacy'))
+    h.state.changeModelGroup('ocr')
+    h.state.addModelProfile()
+    assert.equal(h.state.editor.purpose, 'ocr')
+    h.state.editor.provider = 'deepseek_ocr'
+    h.state.changeEditorProvider()
+    h.state.editor.baseUrl = 'https://ocr.example.invalid/gateway'
+    h.state.editor.apiKey = 'synthetic-test-key'
+    await h.state.saveProfile()
+    assert.deepEqual(h.state.groupProfiles.map(p => p.id), ['created'])
+    assert.deepEqual(h.state.chatProfileOptions.map(p => p.id), ['chat'])
+    assert.deepEqual(h.calls[0].body, {
+      name: '新 OCR 档案', provider: 'deepseek_ocr', purpose: 'ocr', baseUrl: 'https://ocr.example.invalid/gateway',
+      model: 'rich_layout_recognition', note: '', apiKey: 'synthetic-test-key',
+    })
+    const route = h.state.groupRoutes.find(row => row.task === 'ocr_cloud')
+    await h.state.setTaskTarget(route, 'created')
+    assert.deepEqual(h.calls[1], { method: 'routing', body: { modelForOcr_cloud: 'created' } })
+    assert.equal(h.state.paramProfile, 'chat')
+  } finally { h.cleanup() }
+})
+
+test('OCR ignores obsolete deployment cards and retains user templates for each task', async () => {
+  const builtin = [
+    { id: 'builtin-ocr_structure', task: 'ocr_structure', purpose: 'ocr', name: 'PP-StructureV3',
+      provider: 'ppstructure', baseUrl: 'http://structure.example.invalid:8084', model: 'pp-structurev3', configured: true, hasKey: false },
+    { id: 'builtin-ocr_cloud', task: 'ocr_cloud', purpose: 'ocr', name: 'DeepSeek 官方 OCR',
+      provider: 'deepseek_ocr', baseUrl: 'https://api.deepseek.com', model: 'rich_layout_recognition', configured: true, hasKey: true },
+  ]
+  const h = mountSettings([chat, embed], undefined, builtin)
+  try {
+    await h.state.loadRouting()
+    assert.deepEqual(h.state.groupProfiles.map(row => row.id), ['chat'])
+    h.state.changeModelGroup('ocr')
+    assert.deepEqual(h.state.groupProfiles, [])
+    assert.deepEqual(h.state.groupPresets.map(row => row.provider), ['tesseract', 'ppstructure', 'deepseek_ocr'])
+    assert.deepEqual(h.state.groupRoutes.map(row => row.target), ['disabled', 'disabled', 'disabled'])
+    for (const row of h.state.groupRoutes) {
+      assert.deepEqual(profileView.profileTargetsForTask(row, h.state.profiles).map(target => target.id), ['disabled'])
+    }
+    assert.deepEqual(h.calls, [])
+  } finally { h.cleanup() }
+})
+
+for (const { task, field, provider } of ocrRoutes) {
+  test(`a fresh installation can create and assign a saved profile for ${task}`, async () => {
+    const h = mountSettings()
+    try {
+      await h.state.loadRouting()
+      h.state.changeModelGroup('ocr')
+      const route = () => h.state.groupRoutes.find(row => row.task === task)
+      assert.equal(route().target, 'disabled')
+      assert.deepEqual(h.state.groupProfiles, [])
+      h.state.openProfileEditor(null, h.state.groupPresets.find(preset => preset.provider === provider))
+      assert.equal(h.state.editor.apiKey, '')
+      h.state.editor.baseUrl = 'https://ocr.example.invalid/team'
+      h.state.editor.model = 'fixture-model'
+      h.state.editor.apiKey = 'user-provided-synthetic-key'
+      await h.state.saveProfile(true)
+      assert.deepEqual(h.calls.map(call => call.method), ['create', 'routing'])
+      assert.equal(h.calls[0].body.provider, provider)
+      assert.equal(h.calls[0].body.baseUrl, 'https://ocr.example.invalid/team')
+      assert.equal(h.calls[0].body.model, 'fixture-model')
+      assert.equal(h.calls[0].body.apiKey, 'user-provided-synthetic-key')
+      assert.deepEqual(h.calls[1], { method: 'routing', body: { [field]: 'created' } })
+      assert.equal(route().target, 'created')
+      assert.deepEqual([...h.state.assignedOcrProfiles].filter(id => id !== 'disabled'), ['created'])
+    } finally { h.cleanup() }
+  })
+}

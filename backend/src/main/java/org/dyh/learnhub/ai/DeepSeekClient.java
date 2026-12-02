@@ -259,7 +259,16 @@ public class DeepSeekClient {
      * DeepSeek 模型只是同名，多传未知字段会直接 400，所以必须按「接口地址」而不是模型名判断。
      */
     static boolean supportsThinkingParam(String baseUrl) {
-        return baseUrl != null && baseUrl.toLowerCase().contains("deepseek.com");
+        if (baseUrl == null) return false;
+        try {
+            return supportsThinkingParam(URI.create(baseUrl.trim()));
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    public static boolean supportsThinkingParam(URI endpoint) {
+        return "api.deepseek.com".equalsIgnoreCase(endpoint.getHost());
     }
 
     /** {@code reasoning_effort} 的合法取值（实测 DeepSeek 官方端点的枚举，非法值会直接 400） */
@@ -578,8 +587,7 @@ public class DeepSeekClient {
      */
     private static String authHint(int status) {
         return switch (status) {
-            case 401, 403 -> "【模型鉴权失败】该档案的 API Key 无效或未配置 —— 去「设置 → 模型档案与分工」填好密钥，"
-                    + "或用「设置 → 模型参数」把这条档案的「测试连接」跑通。原始错误：";
+            case 401, 403 -> "【模型鉴权失败】请在「设置 → 模型 → 大语言模型」检查该档案的 API Key，并使用「测试连接」。原始错误：";
             case 404 -> "【接口地址或模型名不对】404 多为基址缺 /v1，或模型名该账号没有。原始错误：";
             case 413 -> "【请求体过大】服务端拒收：本轮发给模型的内容超过了它的上限"
                     + "（长会话、注入的长文档、以及思考模式回传的历史思考都会把它撑大）。"

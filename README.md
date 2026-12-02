@@ -4,7 +4,7 @@ LearnHub 是一个可自托管的学习与知识工作台，将笔记、速查�
 
 ![License](https://img.shields.io/badge/license-PolyForm_NC_1.0.0-orange)
 
-当前版本：[LearnHub 0.1.8](docs/release-notes/0.1.8.md) · [Windows 启动器 1.1.0](launcher/README.md)。
+当前版本：[LearnHub 0.1.9](docs/release-notes/0.1.9.md) · [Windows 启动器 1.1.0](launcher/README.md)。
 
 [界面预览](#界面预览) · [快速安装](#快速安装) · [配置模型](#配置模型) · [源码部署](#从源码部署) · [开发环境](#开发环境) · [更多文档](#更多文档)
 
@@ -136,7 +136,7 @@ Windows 可使用 [LearnHub.exe 图形启动器](launcher/README.md) 管理源�
 
 ## 配置模型
 
-启动后进入 **设置 → 模型档案与分工**，添加模型档案并为任务选择模型。聊天、润色、Wiki 生成、翻译等任务可以分别配置；会话也可以选择自己的聊天模型。
+启动后进入 **设置 → 模型**，按 **大语言模型**、**向量模型** 或 **OCR 模型** 添加档案，并在 **模型分工** 中选择任务所用的档案。聊天、润色、Wiki 生成和翻译可以分别配置，会话也可以单独选择聊天模型。
 
 向量检索使用独立的**嵌入档案**：
 
@@ -148,6 +148,8 @@ Windows 可使用 [LearnHub.exe 图形启动器](launcher/README.md) 管理源�
 - 旧环境变量配置可通过“兼容旧嵌入配置”使用；没有嵌入标识的旧索引需要重建。
 
 后端运行在容器中时，模型地址必须能从容器访问。宿主机服务可使用 `host.docker.internal`；同一 Compose 网络中的服务使用服务名。
+
+OCR 模型可接入 Tesseract、PP-StructureV3 或 DeepSeek OCR 兼容服务。云端 OCR 需要填写当前实例自己的 API Key，本地侧车可按需部署。[安装后接入 OCR](docs/document-ocr.md#安装后接入-ocr)
 
 模型调用和联网工具的数据流向取决于配置的服务。API 密钥保存在部署配置或应用设置中，不应写入项目文档。
 

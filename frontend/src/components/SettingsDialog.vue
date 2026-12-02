@@ -1,14 +1,15 @@
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { ChatLineSquare, Collection, Connection, FolderOpened, MagicStick, Monitor, PriceTag, Setting } from '@element-plus/icons-vue'
 import { categoryApi, tagApi, settingsApi, aiApi, wikiApi, modelApi } from '../api'
 import { knowledgeMaintenanceApi } from '../api/knowledgeMaintenance.js'
 import { isDark, setSkin, setThemeMode, skin, themeMode } from '../composables/useTheme'
 import { maintenanceUpdateHint } from '../utils/knowledgeIndexView'
 import { extractPromptFromMd } from '../utils/promptFromMd'
-import { MODEL_CONFIGURATION_CHANGED_EVENT, canRemoveProfile, chatProfiles, createModelDiscoveryLoader,
+import { MODEL_CONFIGURATION_CHANGED_EVENT, MODEL_GROUPS as MODEL_PROFILE_GROUPS, canRemoveProfile, chatProfiles, createModelDiscoveryLoader,
   discoveredModelSelection, embeddingProfileSpaceChanged, isEmbeddingTask, paramProfileSelection,
-  preferredDiscoveredModels, profilePurpose, profileSaveBody, profileTargetsForTask, routingTargetLabel } from '../utils/modelProfileView'
+  preferredDiscoveredModels, profilePurpose, profileSaveBody, profileTargetsForTask, routingPurpose, routingTargetLabel } from '../utils/modelProfileView'
 
 const visible = defineModel({ type: Boolean, default: false })
 const maintenanceStatus = ref(null)
@@ -49,6 +50,8 @@ const emptyForm = () => ({
  * 现在拆成左侧分组菜单 + 右侧只显示当前分组，一屏就能看完一组。
  */
 const pane = ref('appearance')
+const paneScroll = ref(null)
+const paneHeading = ref(null)
 const APPEARANCE_SKINS = [
   { id: 'default', name: '默认', detail: '经典青绿配色' },
   { id: 'firefly', name: '流萤', detail: '流萤壁纸 · 透光面板 · 桌宠陪伴' },
@@ -59,15 +62,24 @@ const knowledgePanel = ref(null)
 const knowledgeState = ref({ dirty: false, saving: false, loaded: false, view: 'parameters', count: 0 })
 watch(pane, value => { if (value === 'knowledge') knowledgeMounted.value = true })
 const PANES = [
-  { id: 'appearance', name: '外观' },
-  { id: 'model', name: '模型档案与分工' },
-  { id: 'knowledge', name: '知识库' },
-  { id: 'legacy', name: '模型参数' },
-  { id: 'prompt', name: '对话提示词' },
-  { id: 'skill', name: '技能' },
-  { id: 'category', name: '分类' },
-  { id: 'tag', name: '标签' },
+  { id: 'appearance', name: '外观', icon: Monitor },
+  { id: 'model', name: '模型', icon: Connection },
+  { id: 'knowledge', name: '知识库', icon: Collection },
+  { id: 'prompt', name: '对话提示词', icon: ChatLineSquare },
+  { id: 'skill', name: '技能', icon: MagicStick },
+  { id: 'category', name: '分类', icon: FolderOpened },
+  { id: 'tag', name: '标签', icon: PriceTag },
 ]
+const currentPane = computed(() => PANES.find(section => section.id === pane.value))
+watch(pane, () => {
+  if (paneScroll.value) paneScroll.value.scrollTop = 0
+}, { flush: 'post' })
+
+async function openModelSettings() {
+  pane.value = 'model'
+  await nextTick()
+  paneHeading.value?.focus({ preventScroll: true })
+}
 /** 模型分工表：每个任务指向哪个**模型档案**（含"为什么是这个默认"） */
 const routing = ref({ table: [], targets: [] })
 const routingBusy = ref(false)
@@ -75,10 +87,22 @@ const routingBusy = ref(false)
 /** 模型档案列表（接口**不返回明文密钥**，只有 hasKey / keyHint） */
 const profiles = ref([])
 const presets = ref([])
+const modelGroup = ref('chat')
 const probingId = ref('')
 const savingProfile = ref(false)
-const editor = ref({ open: false, id: '', name: '', provider: 'custom', purpose: 'chat', baseUrl: '', apiKey: '', model: '', note: '', hasKey: false, keyHint: '' })
+const editor = ref({ open: false, id: '', name: '', provider: 'custom', purpose: 'chat', baseUrl: '', apiKey: '', model: '', note: '', hasKey: false, keyHint: '', supportsImages: false, jsonPrefill: false })
 const chatProfileOptions = computed(() => chatProfiles(profiles.value))
+const groupRoutes = computed(() => routing.value.table.filter(row => routingPurpose(row) === modelGroup.value))
+const assignedOcrProfiles = computed(() => new Set(routing.value.table.filter(row => routingPurpose(row) === 'ocr').map(row => row.target)))
+const cloudReviewHint = '使用云端模型时，原文裁图和待核对的识别文字会发送到所选服务。'
+const groupProfiles = computed(() => profiles.value.filter(profile => profilePurpose(profile) === modelGroup.value))
+const groupPresets = computed(() => presets.value.filter(preset => profilePurpose(preset) === modelGroup.value))
+const editorProviders = computed(() => presets.value.filter(preset =>
+  (profilePurpose(preset) === 'ocr') === (editor.value.purpose === 'ocr')))
+const editorOcrProvider = computed(() => editor.value.purpose === 'ocr'
+  ? editorProviders.value.find(preset => preset.provider === editor.value.provider) : null)
+const editorOcrRoute = computed(() => editor.value.purpose === 'ocr'
+  ? routing.value.table.find(row => routingPurpose(row) === 'ocr' && row.provider === editor.value.provider) : null)
 const editorActiveChat = computed(() => !!profiles.value.find(p => p.id === editor.value.id && p.active && profilePurpose(p) === 'chat'))
 const embeddingTarget = computed(() => routing.value.table.find(isEmbeddingTask)?.target || 'disabled')
 
@@ -156,6 +180,7 @@ async function loadRouting() {
 const PROVIDER_LABEL = {
   deepseek: 'DeepSeek', kimi: 'Kimi', ark: '火山方舟', openai: 'OpenAI',
   ollama: '本地 Ollama', lmstudio: '本地 LM Studio', vllm: '本地 vLLM', custom: '自定义',
+  tesseract: 'Tesseract OCR', ppstructure: 'PP-StructureV3', deepseek_ocr: 'DeepSeek OCR 兼容',
 }
 
 function providerLabel(p) {
@@ -181,6 +206,7 @@ function isLocalUrl(url) {
  * 但真正的原因是**这个档案压根没填密钥**。在设置页直接标出来，省掉这一轮排查。
  */
 function missingKey(p) {
+  if (profilePurpose(p) === 'ocr') return p.provider === 'deepseek_ocr' && !p.hasKey
   return !p.hasKey && !isLocalUrl(p.baseUrl)
 }
 
@@ -198,12 +224,16 @@ function openProfileEditor(p, pre) {
       open: true, id: p.id, name: p.name, provider: p.provider, purpose: profilePurpose(p), baseUrl: p.baseUrl,
       apiKey: '', // **不回填密钥**：接口本来就只给掩码，回填会让用户以为可以改
       model: p.model, note: p.note || '', hasKey: p.hasKey, keyHint: p.keyHint,
+      supportsImages: p.supportsImages ?? null,
+      jsonPrefill: p.jsonPrefill ?? null,
     }
   } else {
     editor.value = {
       open: true, id: '', name: pre ? pre.name : '新档案', provider: pre ? pre.provider : 'custom', purpose: profilePurpose(pre),
       baseUrl: pre ? pre.baseUrl : '', apiKey: '', model: pre ? pre.model : '',
       note: pre ? pre.note : '', hasKey: false, keyHint: '',
+      supportsImages: pre?.supportsImages === true,
+      jsonPrefill: pre?.jsonPrefill === true,
     }
   }
 }
@@ -212,7 +242,37 @@ function addEmbeddingProfile() {
   openProfileEditor(null, { name: '向量嵌入', provider: 'custom', purpose: 'embedding', baseUrl: '', model: '' })
 }
 
-async function saveProfile() {
+function addModelProfile() {
+  if (modelGroup.value === 'embedding') return addEmbeddingProfile()
+  if (modelGroup.value === 'ocr') {
+    const preset = presets.value.find(item => item.provider === 'ppstructure' && profilePurpose(item) === 'ocr')
+      || { provider: 'ppstructure', model: 'PP-StructureV3' }
+    return openProfileEditor(null, { ...preset, purpose: 'ocr', name: '新 OCR 档案', baseUrl: '' })
+  }
+  openProfileEditor(null, null)
+}
+
+function changeModelGroup(group) {
+  modelGroup.value = group
+  editor.value.open = false
+  resetDiscovery()
+}
+
+function changeEditorPurpose() {
+  resetDiscovery()
+  if (!editorProviders.value.some(preset => preset.provider === editor.value.provider)) {
+    const preset = editor.value.purpose === 'ocr' ? editorProviders.value[0] : null
+    editor.value.provider = preset?.provider || 'custom'
+    editor.value.model = preset?.model || ''
+  }
+}
+
+function changeEditorProvider() {
+  resetDiscovery()
+  if (editor.value.purpose === 'ocr' && editorOcrProvider.value) editor.value.model = editorOcrProvider.value.model
+}
+
+async function saveProfile(useOcrProfile = false) {
   const e = editor.value
   if (!e.name.trim() || !e.baseUrl.trim() || !e.model.trim()) {
     ElMessage.warning('名称、Base URL、模型名都要填')
@@ -222,17 +282,20 @@ async function saveProfile() {
   try {
     const previous = profiles.value.find(p => p.id === e.id)
     const embeddingChanged = embeddingProfileSpaceChanged(previous, e, embeddingTarget.value)
+    const assignment = useOcrProfile ? editorOcrRoute.value : null
     const body = profileSaveBody(e)
-    if (e.id) {
-      await modelApi.updateProfile(e.id, body)
-    } else {
-      await modelApi.createProfile(body)
-    }
+    const saved = e.id ? await modelApi.updateProfile(e.id, body) : await modelApi.createProfile(body)
+    const id = e.id || saved?.id
+    modelGroup.value = profilePurpose(e)
     editor.value.open = false
     await loadRouting()
+    if (assignment && id && assignment.target !== id) {
+      if (!await setTaskTarget(assignment, id, true)) notifyModelConfigurationChanged()
+      return
+    }
     notifyModelConfigurationChanged()
     if (embeddingChanged) { await refreshMaintenanceStatus(); if (!settingsDisposed) ElMessage.info('嵌入配置已更新；' + embeddingMaintenanceHint.value) }
-    else ElMessage.success(profilePurpose(e) === 'embedding' ? '已保存嵌入档案，可在下方“向量嵌入”分工中选择' : '已保存')
+    else ElMessage.success('模型档案已保存')
   } catch (err) {
     /* 拦截器已提示 */
   } finally {
@@ -247,7 +310,7 @@ async function probeProfile(p) {
     const r = await modelApi.testProfile(p.id)
     if (r.ok) {
       const dimension = profilePurpose(p) === 'embedding' && r.dimension ? ` · ${r.dimension} 维` : ''
-      ElMessage.success(`${p.name}：${r.message}（${r.ms}ms${dimension}）`)
+      ElMessage.success(r.validatedOnly ? `${p.name} · ${r.message}` : `${p.name} · ${r.message}（${r.ms}ms${dimension}）`)
     } else {
       ElMessage.error(`${p.name} 连不上：${r.message}${r.hint ? '　→ ' + r.hint : ''}`)
     }
@@ -273,7 +336,7 @@ async function activateProfile(p) {
 async function removeProfile(p) {
   if (!canRemoveProfile(p, profiles.value)) return
   try {
-    const consequence = profilePurpose(p) === 'embedding'
+    const consequence = profilePurpose(p) === 'ocr' ? '使用此档案的 OCR 任务会变为未配置。' : profilePurpose(p) === 'embedding'
       ? '使用此档案的向量嵌入会变为未配置，关键词检索仍可用。选择其他服务或模型后，' + embeddingMaintenanceHint.value
       : '指向它的对话任务会回退到默认对话配置。'
     await ElMessageBox.confirm(
@@ -310,12 +373,10 @@ async function migrateProfiles() {
 }
 
 /**
- * 「模型参数」页：选一个档案 + 改它这一套生成参数。
+ * 生成参数跟随选中的大语言模型档案，修改后立即保存。
  *
  * 为什么不是全局一组参数、也不是重复填地址密钥：参数的最优值**跟着模型走** ——
  * 本地小模型要更小的输出上限，思考型模型下发温度会被忽略，机械任务要关掉思考才快。
- * 所以这里只做两件事：选档案、改参数；地址/密钥/模型名统一留给「模型档案与分工」。
- * 参数改完**立即写库**（不像其它页要按保存），因为它是这个档案的属性、不是弹窗的表单草稿。
  */
 const paramProfile = ref('')
 const param = ref({ maxTokens: null, temperature: null, thinking: '', reasoningEffort: '' })
@@ -327,13 +388,13 @@ const paramProfileActive = computed(
 const paramProfileHint = computed(() => {
   const p = profiles.value.find((x) => x.id === paramProfile.value)
   if (!p) {
-    return '还没有对话档案 —— 先去「模型档案与分工」加一个；嵌入档案不使用生成参数'
+    return '添加大语言模型档案后即可设置生成参数。'
   }
   return `${providerLabel(p.provider)} · ${p.baseUrl} · ${p.model}` + (p.hasKey ? ` · 密钥 ${p.keyHint}` : ' · 未配置密钥')
 })
 /** 思考是否开着（决定强度可选、温度是否生效） */
-const paramThinkingOn = computed(() => param.thinking === 'enabled')
-const paramTempAllowed = computed(() => param.thinking !== 'enabled')
+const paramThinkingOn = computed(() => param.value.thinking === 'enabled')
+const paramTempAllowed = computed(() => param.value.thinking !== 'enabled')
 
 /** 把某个档案的参数读进编辑区 */
 function loadParamOf(id) {
@@ -409,8 +470,8 @@ function fieldOfTask(row) {
   return 'modelFor' + task.charAt(0).toUpperCase() + task.slice(1)
 }
 
-async function setTaskTarget(row, target) {
-  if (row.target === target) return
+async function setTaskTarget(row, target, profileSaved = false) {
+  if (row.target === target) return true
   routingBusy.value = true
   try {
     const payload = {}
@@ -423,10 +484,12 @@ async function setTaskTarget(row, target) {
     if (isEmbeddingTask(row)) {
       if (target === 'disabled') ElMessage.success('已关闭向量嵌入，关键词检索仍可用')
       else { await refreshMaintenanceStatus(); if (!settingsDisposed) ElMessage.info('已切换向量嵌入；' + embeddingMaintenanceHint.value) }
-    } else ElMessage.success('已切换（下一次该任务生效）')
+    } else ElMessage.success(profileSaved ? '档案已保存并选用，下次清洗生效' : '已切换（下一次该任务生效）')
+    return true
   } catch (e) {
     // 失败必须说出来：静默失败最难查（这次就是被静默吞掉才没人发现）
-    ElMessage.error('切换失败：' + (e?.message || e))
+    ElMessage.error((profileSaved ? '档案已保存，选用失败。' : '切换失败。') + (e?.message || e))
+    return false
   } finally {
     routingBusy.value = false
   }
@@ -1097,27 +1160,43 @@ function notifyMetaChanged() {
 }
 </script>
 <template>
-  <el-dialog v-model="visible" title="设置" :width="pane === 'knowledge' ? '1040px' : '880px'" :top="pane === 'knowledge' ? '5vh' : '8vh'" destroy-on-close class="settings-dialog" :class="{ 'has-knowledge': pane === 'knowledge' }">
-    <div class="settings-body" :class="{ 'settings-body--appearance': pane === 'appearance' }">
+  <el-dialog v-model="visible" width="1120px" align-center destroy-on-close class="settings-dialog">
+    <template #header="{ titleId }">
+      <span :id="titleId" class="settings-title">
+        <el-icon aria-hidden="true"><Setting /></el-icon>
+        设置
+      </span>
+    </template>
+    <div class="settings-body">
       <nav class="settings-nav" aria-label="设置分组">
         <button
-          v-for="g in PANES"
-          :key="g.id"
+          v-for="section in PANES"
+          :key="section.id"
           type="button"
           class="nav-item"
-          :class="{ on: pane === g.id }"
-          :aria-current="pane === g.id ? 'true' : undefined"
-          @focus="$event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })"
-          @click="pane = g.id"
-        >{{ g.name }}</button>
+          :class="{ on: pane === section.id }"
+          :aria-current="pane === section.id ? 'true' : undefined"
+          @click="pane = section.id"
+        >
+          <el-icon aria-hidden="true"><component :is="section.icon" /></el-icon>
+          <span>{{ section.name }}</span>
+        </button>
       </nav>
+      <div class="settings-nav-mobile">
+        <el-select v-model="pane" aria-label="设置分组">
+          <template #prefix>
+            <el-icon aria-hidden="true"><component :is="currentPane.icon" /></el-icon>
+          </template>
+          <el-option v-for="section in PANES" :key="section.id" :value="section.id" :label="section.name" />
+        </el-select>
+      </div>
 
-      <div class="settings-pane">
-        <div v-if="pane === 'appearance'" class="appearance-pane">
-          <header class="appearance-intro">
-            <h2>外观</h2>
-            <p>皮肤与深浅模式可分别设置，选择后立即生效。</p>
-          </header>
+      <div ref="paneScroll" class="settings-pane" role="region" :aria-label="currentPane.name" tabindex="0">
+        <header v-if="pane !== 'knowledge'" class="settings-page-heading">
+          <h2 ref="paneHeading" class="settings-page-title" tabindex="-1">{{ currentPane.name }}</h2>
+          <p v-if="pane === 'appearance'">皮肤与深浅模式可分别设置，选择后立即生效。</p>
+        </header>
+        <div v-if="pane === 'appearance'">
           <section class="sec">
             <h3 class="sec-title">界面皮肤</h3>
             <el-radio-group :model-value="skin" class="appearance-skins" aria-label="界面皮肤" @update:model-value="setSkin">
@@ -1159,46 +1238,191 @@ function notifyMetaChanged() {
           :routing-busy="routingBusy"
           @state="knowledgeState = $event"
           @set-target="setTaskTarget"
-          @open-models="pane = 'model'"
+          @open-models="openModelSettings"
         />
-        <div v-show="pane === 'legacy'">
+        <div v-show="pane === 'model'">
+          <el-radio-group :model-value="modelGroup" class="model-groups" aria-label="模型类别" @change="changeModelGroup">
+            <el-radio-button v-for="group in MODEL_PROFILE_GROUPS" :key="group.id" :value="group.id">{{ group.label }}</el-radio-button>
+          </el-radio-group>
           <section class="sec">
-            <h4 class="sec-title">选择模型档案</h4>
-            <p class="hint net-hint">
-              这一节只管<b>生成参数</b>——模型本身的地址、密钥、模型名在「模型档案与分工」里配，
-              不再两处都能改。选一个档案，下面改的就是<b>它</b>的参数：不同模型想要的并不一样
-              （本地小模型要更小的输出上限、思考型模型下发温度会被忽略），所以参数跟着档案走。
-            </p>
+            <h3 class="sec-title">模型配置档案</h3>
+            <p v-if="modelGroup === 'chat'" class="hint net-hint">可启用一个档案作为默认对话模型，也可为后台任务分别指定档案。</p>
+            <p v-else-if="modelGroup === 'embedding'" class="hint net-hint">向量模型用于生成检索向量。{{ embeddingMaintenanceHint }}</p>
+            <p v-else class="hint net-hint">从服务模板新建档案，填写当前实例能访问的地址及所需的 API Key。</p>
+
+            <div v-for="p in groupProfiles" :key="p.id" class="profile-row" :class="{ 'profile-active': p.active || assignedOcrProfiles.has(p.id) }">
+              <div class="profile-main">
+                <b class="profile-name">{{ p.name }}</b>
+                <span v-if="assignedOcrProfiles.has(p.id)" class="badge badge-ok">当前使用</span>
+                <span v-else-if="p.active" class="badge badge-ok">对话默认</span>
+                <span
+                  v-if="missingKey(p)"
+                  class="badge badge-warn"
+                >缺密钥</span>
+                <span class="hint profile-meta">
+                  {{ providerLabel(p.provider) }} · {{ p.model }}
+                  <template v-if="profilePurpose(p) === 'chat' && p.supportsImages === true"> · 支持图片</template>
+                  <template v-if="p.hasKey"> · 密钥 {{ p.keyHint }}</template>
+                  <template v-else-if="modelGroup !== 'ocr'"> · 未配置密钥</template>
+                </span>
+                <span v-if="modelGroup === 'ocr' && p.baseUrl" class="hint profile-meta profile-endpoint">{{ p.baseUrl }}</span>
+              </div>
+              <div class="profile-acts">
+                <el-button size="small" @click="openProfileEditor(p)">编辑</el-button>
+                <el-button size="small" :loading="probingId === p.id" @click="probeProfile(p)">{{ p.provider === 'deepseek_ocr' && profilePurpose(p) === 'ocr' ? '检查配置' : '测试连接' }}</el-button>
+                <el-button v-if="profilePurpose(p) === 'chat'" size="small" :disabled="p.active" @click="activateProfile(p)">启用</el-button>
+                <el-button size="small" :disabled="!canRemoveProfile(p, profiles)" @click="removeProfile(p)">删除</el-button>
+              </div>
+            </div>
+            <p v-if="!groupProfiles.length" class="hint">{{ modelGroup === 'ocr' ? '尚未保存 OCR 档案。' : '此类别尚无自定义档案。' }}</p>
+
+            <div class="preset-chips">
+              <el-button type="primary" plain size="small" @click="addModelProfile">{{ modelGroup === 'ocr' ? '新增 OCR 档案' : '新增档案' }}</el-button>
+              <button v-for="pre in groupPresets" :key="pre.provider + pre.name" type="button" class="preset-chip"
+                      @click="openProfileEditor(null, pre)">
+                ＋{{ pre.name }}
+              </button>
+              <button v-if="modelGroup === 'chat'" type="button" class="preset-chip preset-migrate" @click="migrateProfiles">
+                迁移旧配置
+              </button>
+            </div>
+          </section>
+
+          <!-- 档案编辑器：新增/编辑共用 -->
+          <section v-if="editor.open" class="sec">
+            <h3 class="sec-title">{{ editor.id ? '编辑档案' : '新增档案' }}</h3>
+            <div class="form-grid">
+              <label class="fl" for="model-profile-name">名称</label>
+              <el-input id="model-profile-name" v-model="editor.name" placeholder="输入档案名称" />
+              <label class="fl">用途</label>
+              <div>
+                <el-radio-group v-model="editor.purpose" aria-label="档案类别" @change="changeEditorPurpose">
+                  <el-radio-button v-for="group in MODEL_PROFILE_GROUPS" :key="group.id" :value="group.id" :disabled="editorActiveChat && group.id !== 'chat'">{{ group.label }}</el-radio-button>
+                </el-radio-group>
+                <p v-if="editorActiveChat" class="hint">切换类别前请启用另一个对话默认档案。</p>
+              </div>
+              <label class="fl">{{ editor.purpose === 'ocr' ? '服务协议' : '服务商' }}</label>
+              <el-select v-model="editor.provider" style="width: 100%" :aria-label="editor.purpose === 'ocr' ? '服务协议' : '服务商'" @change="changeEditorProvider">
+                <el-option v-for="pre in editorProviders" :key="pre.provider" :label="pre.name" :value="pre.provider" />
+              </el-select>
+              <label class="fl" for="model-profile-address">Base URL</label>
+              <el-input
+                id="model-profile-address"
+                v-model="editor.baseUrl"
+                :placeholder="editor.purpose === 'ocr' ? '输入该协议对应的服务地址' : '输入 OpenAI 兼容基址，例如 http://host.docker.internal:11434/v1'"
+                @input="resetDiscovery"
+              >
+                <template v-if="editor.purpose !== 'ocr'" #append>
+                  <el-button :loading="discovery.loading" @click="discoverModels">获取模型</el-button>
+                </template>
+              </el-input>
+              <label class="fl" for="model-profile-key">API Key</label>
+              <el-input
+                id="model-profile-key"
+                v-model="editor.apiKey"
+                :placeholder="editor.hasKey ? '已配置（' + editor.keyHint + '），留空使用原密钥' : '输入服务提供的密钥，需要时填写'"
+                type="password"
+                show-password
+                @input="resetDiscovery"
+              />
+              <template v-if="editorMissingKey && editor.purpose !== 'ocr'">
+                <span />
+                <p class="model-msg bad">
+                  这个地址像是云端服务，但还没填密钥 —— 调用会返回 401，应用里显示为「该档案的 API Key 无效或未配置」
+                  （上游原文是 “Your api key: null is invalid”）。填好密钥后点上面的「获取模型」可当场验证它是否有效。
+                </p>
+              </template>
+              <label class="fl" for="model-profile-model">{{ editor.purpose === 'ocr' ? '模型标识' : '模型名' }}</label>
+              <!-- 取到列表就用可搜索下拉（仍允许直接输入：有些服务不列自定义接入点），没取到就退回纯输入 -->
+              <el-select
+                v-if="discovery.ok && discovery.models.length"
+                id="model-profile-model"
+                v-model="editor.model"
+                filterable
+                allow-create
+                default-first-option
+                style="width: 100%"
+                placeholder="选择模型，或直接输入模型名"
+              >
+                <el-option
+                  v-for="m in discoveryModels"
+                  :key="m.id"
+                  :label="m.embedding ? m.id + '（嵌入模型）' : m.id"
+                  :value="m.id"
+                />
+              </el-select>
+              <el-input v-else id="model-profile-model" v-model="editor.model" :placeholder="editor.purpose === 'ocr' ? '填写 OCR 模型名称' : '填写模型名，或点击获取模型'" />
+              <template v-if="discovery.message">
+                <span />
+                <p class="model-msg" :class="{ bad: !discovery.ok }">
+                  {{ discovery.message }}
+                  <span v-if="modelNotListed" class="model-warn">
+                    · 当前模型名不在列表里（自定义接入点/微调模型常不出现在 /models，可忽略）
+                  </span>
+                </p>
+              </template>
+              <template v-if="discovery.hint">
+                <span />
+                <p class="model-hint">{{ discovery.hint }}</p>
+              </template>
+              <template v-if="editor.purpose === 'chat'">
+                <span id="model-profile-capability" class="fl">输入能力</span>
+                <div role="group" aria-labelledby="model-profile-capability" aria-describedby="model-profile-image-hint">
+                  <el-checkbox
+                    :model-value="editor.supportsImages === true"
+                    @change="value => editor.supportsImages = value"
+                  >支持图片输入</el-checkbox>
+                  <p id="model-profile-image-hint" class="hint">{{ editor.supportsImages === null
+                    ? '此档案尚未标记图片能力。确认所填服务支持图片后，勾选并保存。'
+                    : '勾选并保存后，此档案可分配给需要图片输入的任务。' }}</p>
+                  <template v-if="editor.supportsImages === true">
+                    <el-checkbox
+                      :model-value="editor.jsonPrefill === true"
+                      aria-describedby="model-profile-json-prefill-hint"
+                      @change="value => editor.jsonPrefill = value"
+                    >JSON 续写兼容</el-checkbox>
+                    <p id="model-profile-json-prefill-hint" class="hint">仅在模型服务支持助手消息续写时启用，供原文自动核对使用。</p>
+                  </template>
+                </div>
+              </template>
+              <label class="fl" for="model-profile-note">备注</label>
+              <el-input id="model-profile-note" v-model="editor.note" placeholder="选填" />
+            </div>
+            <div class="ai-actions">
+              <el-button v-if="editorOcrRoute" type="primary" :loading="savingProfile" :disabled="routingBusy" @click="saveProfile(true)">保存并选用</el-button>
+              <el-button :type="editorOcrRoute ? 'default' : 'primary'" :loading="savingProfile && !editorOcrRoute" :disabled="savingProfile" @click="saveProfile()">{{ editorOcrRoute ? '仅保存' : '保存' }}</el-button>
+              <el-button :disabled="savingProfile" @click="editor.open = false">取消</el-button>
+              <span v-if="editor.purpose === 'ocr' && editorOcrProvider?.note" class="hint">{{ editorOcrProvider.note }}</span>
+            </div>
+          </section>
+
+          <template v-if="modelGroup === 'chat'">
+          <section class="sec">
+            <h3 class="sec-title">生成参数</h3>
             <div class="field">
               <label class="lbl">模型档案</label>
               <div class="inline">
                 <el-select v-model="paramProfile" style="width: 280px" @change="loadParamOf">
                   <el-option v-for="p in chatProfileOptions" :key="p.id" :label="p.name + '（' + p.model + '）'" :value="p.id" />
                 </el-select>
-                <el-button size="small" :loading="paramTesting" :disabled="!paramProfile" @click="testParamProfile">测试连接</el-button>
+                <el-button :loading="paramTesting" :disabled="!paramProfile" @click="testParamProfile">测试连接</el-button>
                 <el-tag v-if="paramProfileActive" size="small" type="success" effect="plain">当前生效</el-tag>
-                <el-button v-else size="small" :disabled="!paramProfile" @click="activateParamProfile">设为生效</el-button>
+                <el-button v-else :disabled="!paramProfile" @click="activateParamProfile">设为生效</el-button>
               </div>
               <p class="hint">{{ paramProfileHint }}</p>
             </div>
-          </section>
-
-          <section v-if="paramProfile" class="sec">
-            <h4 class="sec-title">生成参数</h4>
-            <p class="hint net-hint">
-              留空 = <b>跟随全局默认</b>；改完立即保存到该档案，不需要点下面的「保存」。
-            </p>
+          <template v-if="paramProfile">
+            <p class="hint net-hint">生成参数随档案保存。留空时使用默认值。</p>
             <div class="field">
               <label class="lbl">思考模式</label>
               <div class="inline">
-                <el-radio-group :model-value="param.thinking" size="small" @change="(v) => saveParam('thinking', v)">
+                <el-radio-group :model-value="param.thinking" @change="(v) => saveParam('thinking', v)">
                   <el-radio-button value="">跟随默认</el-radio-button>
                   <el-radio-button value="enabled">开启</el-radio-button>
                   <el-radio-button value="disabled">关闭</el-radio-button>
                 </el-radio-group>
                 <el-select
                   :model-value="param.reasoningEffort"
-                  size="small"
                   class="effort-select"
                   :disabled="!paramThinkingOn"
                   placeholder="思考强度"
@@ -1255,172 +1479,30 @@ function notifyMetaChanged() {
                 </p>
               </div>
             </div>
+          </template>
           </section>
-        </div>
-
-        <div v-show="pane === 'model'">
+          </template>
           <section class="sec">
-            <h4 class="sec-title">模型配置档案</h4>
-            <p class="hint net-hint">
-              每个档案是一套「服务商 + 地址 + 密钥 + 模型」组合，<b>可以加很多个</b>：
-              对话档案用于回答与后台生成任务，嵌入档案用于把资料转换成检索向量。
-              点对话档案的「启用」可设为对话默认；各任务具体用哪个，在下面的「模型分工」里逐项选。
-            </p>
-
-            <div v-for="p in profiles" :key="p.id" class="profile-row" :class="{ 'profile-active': p.active }">
-              <div class="profile-main">
-                <b class="profile-name">{{ p.name }}</b>
-                <el-tag size="small" effect="plain" :type="profilePurpose(p) === 'embedding' ? 'success' : 'info'">{{ profilePurpose(p) === 'embedding' ? '向量嵌入' : '对话' }}</el-tag>
-                <span v-if="p.active" class="badge badge-ok">当前生效</span>
-                <span
-                  v-if="missingKey(p)"
-                  class="badge badge-warn"
-                  title="这个地址是云端服务但没配密钥，调用会返回 401（上游原文：Your api key: null is invalid）"
-                >缺密钥</span>
-                <span class="hint profile-meta">
-                  {{ providerLabel(p.provider) }} · {{ p.model }}
-                  <template v-if="p.hasKey"> · 密钥 {{ p.keyHint }}</template>
-                  <template v-else> · 未配置密钥</template>
-                </span>
-              </div>
-              <div class="profile-acts">
-                <el-button size="small" @click="openProfileEditor(p)">编辑</el-button>
-                <el-button size="small" :loading="probingId === p.id" @click="probeProfile(p)">测试连接</el-button>
-                <el-button v-if="profilePurpose(p) === 'chat'" size="small" :disabled="p.active" @click="activateProfile(p)">启用</el-button>
-                <el-button size="small" :disabled="!canRemoveProfile(p, profiles)" @click="removeProfile(p)">删除</el-button>
-              </div>
-            </div>
-            <p v-if="!profiles.length" class="hint">
-              还没有档案 —— 从下面的预设加一个（也可以用 <b>迁移旧配置</b> 把原来填过的地址/密钥搬过来）
-            </p>
-
-            <div class="preset-chips">
-              <button type="button" class="preset-chip" @click="addEmbeddingProfile">＋嵌入档案</button>
-              <button v-for="pre in presets" :key="pre.provider + pre.name" type="button" class="preset-chip"
-                      @click="openProfileEditor(null, pre)">
-                ＋{{ pre.name }}
-              </button>
-              <button type="button" class="preset-chip preset-migrate" @click="migrateProfiles">
-                迁移旧配置
-              </button>
-            </div>
-          </section>
-
-          <!-- 档案编辑器：新增/编辑共用 -->
-          <section v-if="editor.open" class="sec">
-            <h4 class="sec-title">{{ editor.id ? '编辑档案' : '新增档案' }}</h4>
-            <div class="form-grid">
-              <label class="fl">名称</label>
-              <el-input v-model="editor.name" placeholder="如：DeepSeek 云端 / 本地 Ollama" />
-              <label class="fl">用途</label>
-              <div>
-                <el-radio-group v-model="editor.purpose" size="small" @change="resetDiscovery">
-                  <el-radio-button value="chat">对话与生成</el-radio-button>
-                  <el-radio-button value="embedding" :disabled="editorActiveChat">向量嵌入</el-radio-button>
-                </el-radio-group>
-                <p v-if="editorActiveChat" class="hint">当前对话默认档案不能改为嵌入用途，请先启用另一个对话档案。</p>
-                <p v-else-if="editor.purpose === 'embedding'" class="hint">使用服务的嵌入接口，不参与对话。{{ embeddingMaintenanceHint }}</p>
-              </div>
-              <label class="fl">服务商</label>
-              <el-select v-model="editor.provider" style="width: 100%">
-                <el-option v-for="pre in presets" :key="pre.provider" :label="pre.name" :value="pre.provider" />
-              </el-select>
-              <label class="fl">Base URL</label>
-              <el-input
-                v-model="editor.baseUrl"
-                placeholder="OpenAI 兼容基址，本地 Ollama 是 http://localhost:11434/v1，容器里访问本机用 host.docker.internal"
-                @input="resetDiscovery"
-              >
-                <template #append>
-                  <el-button :loading="discovery.loading" @click="discoverModels">获取模型</el-button>
-                </template>
-              </el-input>
-              <label class="fl">API Key</label>
-              <el-input
-                v-model="editor.apiKey"
-                :placeholder="editor.hasKey ? '已配置（' + editor.keyHint + '），留空用原密钥' : '本地服务随便填一个非空值即可；中转站填它给你的密钥'"
-                @input="resetDiscovery"
-              />
-              <template v-if="editorMissingKey">
-                <span />
-                <p class="model-msg bad">
-                  这个地址像是云端服务，但还没填密钥 —— 调用会返回 401，应用里显示为「该档案的 API Key 无效或未配置」
-                  （上游原文是 “Your api key: null is invalid”）。填好密钥后点上面的「获取模型」可当场验证它是否有效。
-                </p>
-              </template>
-              <label class="fl">模型名</label>
-              <!-- 取到列表就用可搜索下拉（仍允许直接输入：有些服务不列自定义接入点），没取到就退回纯输入 -->
-              <el-select
-                v-if="discovery.ok && discovery.models.length"
-                v-model="editor.model"
-                filterable
-                allow-create
-                default-first-option
-                style="width: 100%"
-                placeholder="选择模型，或直接输入模型名"
-              >
-                <el-option
-                  v-for="m in discoveryModels"
-                  :key="m.id"
-                  :label="m.embedding ? m.id + '（嵌入模型）' : m.id"
-                  :value="m.id"
-                />
-              </el-select>
-              <el-input v-else v-model="editor.model" :placeholder="editor.purpose === 'embedding' ? '填写服务支持的嵌入模型名，或点上面的「获取模型」' : '填写对话模型名，或点上面的「获取模型」'" />
-              <template v-if="discovery.message">
-                <span />
-                <p class="model-msg" :class="{ bad: !discovery.ok }">
-                  {{ discovery.message }}
-                  <span v-if="modelNotListed" class="model-warn">
-                    · 当前模型名不在列表里（自定义接入点/微调模型常不出现在 /models，可忽略）
-                  </span>
-                </p>
-              </template>
-              <template v-if="discovery.hint">
-                <span />
-                <p class="model-hint">{{ discovery.hint }}</p>
-              </template>
-              <label class="fl">备注</label>
-              <el-input v-model="editor.note" placeholder="这档准备用来干什么（可空）" />
-            </div>
-            <div class="ai-actions">
-              <el-button size="small" type="primary" :loading="savingProfile" @click="saveProfile">保存</el-button>
-              <el-button size="small" @click="editor.open = false">取消</el-button>
-              <span class="hint">
-                「获取模型」按当前填的地址与密钥列出服务端有哪些模型，并顺手修正「缺 /v1」「容器里写了 localhost」这类地址错误；
-                列表按用途优先展示，未列出的模型也可手填；保存后点「测试连接」会按用途发一次请求，可能产生服务费用。
-              </span>
-            </div>
-          </section>
-
-          <section class="sec">
-            <h4 class="sec-title">模型分工（每个后台任务用哪个档案）</h4>
-            <p class="hint net-hint">
-              每个**后台任务**可以单独指定一个档案。<b>默认值是按实测定的</b>：判断类任务（实体页编译、影响分析、
-              语义自检、图谱关联、三元组抽取、答案核对）用当前生效档案——小模型实测守不住跨页规则、标签也不稳定；
-              批量摘要类任务（主题 wiki、检索词扩展）优先本地档案——免费且够用。
-              <b>检索重排是例外</b>：它要读懂"问题与候选的关系"，97 条用例实测本地 8B 几乎无增益
-              （MRR 0.759/0.743，≈不重排），换云端档案是 0.902——所以默认指向当前生效档案。
-              <b>向量嵌入</b>只选嵌入档案，也可设为未配置以使用关键词检索。{{ embeddingMaintenanceHint }}
-              <b>对话的模型不在这里选</b>：在智能体界面按会话选 —— 每个会话可固定一个档案，或选「默认」用当前生效档案。
-            </p>
-            <div v-for="row in routing.table" :key="row.task" class="route-row">
+            <h3 class="sec-title">模型分工</h3>
+            <div v-for="row in groupRoutes" :key="row.task" class="route-row">
               <div class="route-main">
                 <b class="route-label">{{ row.label }}</b>
                 <span class="hint">{{ row.why }}</span>
+                <span v-if="row.task === 'decorative'" class="hint">{{ cloudReviewHint }}</span>
                 <span v-if="isEmbeddingTask(row)" class="hint">{{ row.configured ? ('当前嵌入模型：' + (row.effectiveModel || row.model)) : '未配置嵌入模型，关键词检索仍可用' }}{{ row.reason ? ' · ' + row.reason : '' }}</span>
+                <span v-else-if="row.reason" class="hint">{{ row.reason }}</span>
               </div>
               <el-select
-                :model-value="profileTargetsForTask(row, profiles).some(t => t.id === row.target) ? row.target : ''"
-                size="small"
+                :model-value="profileTargetsForTask(row, profiles).some(t => t.id === row.target) ? row.target : (routingPurpose(row) === 'ocr' ? 'disabled' : '')"
                 :placeholder="row.targetLabel || '选择档案'"
+                :aria-label="row.task === 'decorative' ? `${row.label}。${cloudReviewHint}` : row.label"
                 :disabled="routingBusy || !profileTargetsForTask(row, profiles).length"
                 @change="(v) => setTaskTarget(row, v)"
               >
                 <el-option
                   v-for="t in profileTargetsForTask(row, profiles)"
                   :key="t.id"
-                  :label="routingTargetLabel(t)"
+                  :label="routingTargetLabel(t, row)"
                   :value="t.id"
                 />
               </el-select>
@@ -1431,11 +1513,11 @@ function notifyMetaChanged() {
 
         <div v-show="pane === 'prompt'">
           <section class="sec">
-            <h4 class="sec-title">
-              对话提示词
+            <h3 class="sec-title">
+              系统提示词
               <el-tag v-if="overridden.chatPrompt" size="small" type="warning" effect="plain">已自定义</el-tag>
               <el-link v-if="overridden.chatPrompt" type="primary" :underline="false" class="reset-link" @click="resetField('chatPrompt')">恢复默认</el-link>
-            </h4>
+            </h3>
             <el-input
               v-model="form.chatPrompt"
               type="textarea"
@@ -1443,13 +1525,12 @@ function notifyMetaChanged() {
               placeholder="留空 = 使用内置默认。这是悬浮智能体的系统提示词：讲解方式、用户背景、工具使用纪律都写在这里"
             />
             <div class="import-bar">
-              <el-button size="small" @click="pickPromptFile('chatPrompt')">📄 导入 .md</el-button>
+              <el-button @click="pickPromptFile('chatPrompt')">📄 导入 .md</el-button>
               <template v-if="promptImport.chatPrompt">
                 <span class="import-file" :title="promptImport.chatPrompt.name">{{ promptImport.chatPrompt.name }}</span>
                 <span class="hint">{{ promptImport.chatPrompt.label }} · {{ promptImport.chatPrompt.chars }} 字</span>
                 <el-select
                   :model-value="promptImport.chatPrompt.mode"
-                  size="small"
                   class="import-mode"
                   @change="(m) => rePromptMode('chatPrompt', m)"
                 >
@@ -1466,15 +1547,15 @@ function notifyMetaChanged() {
 
         <div v-show="pane === 'skill'">
           <section class="sec">
-            <h4 class="sec-title">
-              技能
+            <h3 class="sec-title">
+              已安装技能
               <span class="sec-actions">
-                <el-button size="small" @click="pickSkillFile('')">上传技能</el-button>
+                <el-button @click="pickSkillFile('')">上传技能</el-button>
                 <el-link type="primary" :underline="false" class="skill-reload" :disabled="skillsLoading" @click="loadSkills">
                   重新读取
                 </el-link>
               </span>
-            </h4>
+            </h3>
             <div v-if="skillsLoading" class="hint">读取中…</div>
             <div v-else-if="!skills.length" class="skill-empty">
               <p class="hint">没找到技能文件，可点「上传技能」新建（目录：<code>skills/&lt;技能名&gt;/SKILL.md</code>）</p>
@@ -1499,7 +1580,6 @@ function notifyMetaChanged() {
                   <span class="hint">{{ skillText(skillImport).length }} 字</span>
                   <el-select
                     :model-value="skillImport.mode"
-                    size="small"
                     class="import-mode"
                     @change="reSkillMode"
                   >
@@ -1513,13 +1593,11 @@ function notifyMetaChanged() {
                 <el-input
                   v-if="!skillImport.id"
                   v-model="skillImport.newId"
-                  size="small"
                   class="skill-newid"
                   placeholder="技能名（小写字母开头）"
                 />
                 <span v-else class="hint">将替换 <b>{{ skillImport.id }}</b></span>
                 <el-button
-                  size="small"
                   type="primary"
                   :loading="skillSaving"
                   :disabled="!skillImport.raw"
@@ -1537,7 +1615,7 @@ function notifyMetaChanged() {
       <!-- 分类管理 -->
         <div class="mgmt-head">
           <span class="hint">分类用于组织笔记 / 速查卡 / 资料，支持多级</span>
-          <el-button type="primary" plain size="small" @click="addCategory(0)">＋ 新建顶级分类</el-button>
+          <el-button type="primary" plain @click="addCategory(0)">＋ 新建顶级分类</el-button>
         </div>
         <el-table
           :data="categories"
@@ -1563,7 +1641,7 @@ function notifyMetaChanged() {
       <!-- 标签管理 -->
         <div class="mgmt-head">
           <span class="hint">标签可跨分类给笔记打标，一篇笔记可挂多个标签</span>
-          <el-button type="primary" plain size="small" @click="addTag">＋ 新建标签</el-button>
+          <el-button type="primary" plain @click="addTag">＋ 新建标签</el-button>
         </div>
         <el-table :data="tags" v-loading="tagLoading" size="small" empty-text="还没有标签">
           <el-table-column prop="name" label="标签名称" min-width="160">
@@ -1612,7 +1690,7 @@ function notifyMetaChanged() {
         <el-button @click="visible = false">关闭</el-button>
         <el-button v-if="knowledgeState.view === 'parameters' || knowledgeState.dirty" type="primary" :loading="knowledgeState.saving" :disabled="knowledgeState.rebuilding || !knowledgeState.loaded || !knowledgeState.dirty" @click="knowledgePanel?.save()">保存知识库设置</el-button>
       </template>
-      <el-button v-else-if="pane === 'appearance'" @click="visible = false">关闭</el-button>
+      <el-button v-else-if="pane === 'appearance' || pane === 'model'" @click="visible = false">关闭</el-button>
       <template v-else>
         <el-button @click="resetAll" :disabled="saving">全部恢复默认</el-button>
         <el-button @click="visible = false">关闭</el-button>
@@ -1623,13 +1701,78 @@ function notifyMetaChanged() {
 </template>
 
 <style scoped>
-:global(.settings-dialog.el-dialog) { max-width: calc(100vw - 24px); }
-:global(.settings-dialog .el-dialog__footer) { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-:global(.settings-dialog .el-dialog__footer .el-button + .el-button) { margin-left: 0; }
-:global(.settings-dialog.has-knowledge .el-dialog__footer) { border-top: 1px solid var(--app-border-weak); padding-top: 16px; align-items: center; }
-.knowledge-footer-hint { margin-right: auto; font-size: var(--font-caption); color: var(--app-text-3); }
+:global(.settings-dialog.el-dialog) {
+  --settings-gutter: clamp(24px, 3vw, 44px);
+  --settings-page-size: var(--font-title);
+  --settings-page-line: var(--lh-title);
+  --settings-section-size: var(--font-heading);
+  --settings-section-line: var(--lh-heading);
+  --settings-body-size: var(--font-body);
+  --settings-body-line: var(--lh-body);
+  --settings-caption-size: var(--font-caption);
+  --settings-caption-line: var(--lh-caption);
+  --settings-control-height: var(--control-h);
+  --settings-inline-control-height: var(--control-h-inline);
+  --el-component-size: var(--settings-control-height);
+  --el-font-size-base: var(--settings-body-size);
+  height: min(820px, calc(100dvh - 48px));
+  max-width: calc(100vw - 48px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+}
+:global(.settings-dialog > .el-dialog__header) {
+  margin: 0;
+  padding: 18px 56px 18px 24px;
+  border-bottom: 1px solid var(--app-border-weak);
+}
+:global(.settings-dialog > .el-dialog__body) {
+  padding: 0;
+  overflow: hidden;
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
+}
+:global(.settings-dialog > .el-dialog__footer) {
+  padding: 14px var(--settings-gutter);
+  border-top: 1px solid var(--app-border-weak);
+}
+.settings-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--app-text-1);
+  font-size: var(--settings-section-size);
+  font-weight: 650;
+  line-height: var(--settings-section-line);
+}
+.settings-title .el-icon { color: var(--app-brand-deep); }
+.knowledge-footer-hint { margin-right: auto; font-size: var(--settings-caption-size); color: var(--app-text-3); }
 .knowledge-reset { margin-right: auto; color: var(--app-text-3); }
 .knowledge-footer-hint + .knowledge-reset { margin-right: 0; }
+:global(.settings-dialog .el-button:not(.el-button--small)) {
+  font-size: var(--settings-body-size);
+}
+:global(.settings-dialog .el-button.el-button--small) {
+  --el-button-size: var(--settings-inline-control-height);
+  min-height: var(--settings-inline-control-height);
+  font-size: var(--settings-caption-size);
+}
+:global(.settings-dialog .el-input__wrapper),
+:global(.settings-dialog .el-select__wrapper),
+:global(.settings-dialog .el-radio-button__inner) {
+  box-sizing: border-box;
+  min-height: var(--settings-control-height);
+  font-size: var(--settings-body-size);
+}
+:global(.settings-dialog .el-radio-button__inner) {
+  padding-block: 0;
+  display: inline-flex;
+  align-items: center;
+}
+:global(.settings-dialog .el-textarea__inner) {
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
+}
 .settings {
   display: flex;
   flex-direction: column;
@@ -1639,7 +1782,8 @@ function notifyMetaChanged() {
 
 .sec-title {
   margin: 0 0 8px;
-  font-size: 13.5px;
+  font-size: var(--settings-section-size);
+  line-height: var(--settings-section-line);
   font-weight: 600;
   color: var(--app-text-1);
   display: flex;
@@ -1648,7 +1792,7 @@ function notifyMetaChanged() {
 }
 
 .reset-link {
-  font-size: 12px;
+  font-size: var(--settings-caption-size);
   margin-left: auto;
 }
 
@@ -1667,7 +1811,7 @@ function notifyMetaChanged() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--settings-caption-size);
   color: var(--app-text-1);
   font-weight: 600;
 }
@@ -1692,87 +1836,104 @@ function notifyMetaChanged() {
 /* ---- 设置面板排版：左侧分组菜单 + 右侧单组内容 ---- */
 .settings-body {
   display: grid;
-  grid-template-columns: 148px minmax(0, 1fr);
-  gap: 16px;
-  /* 固定高度 + 内容区自己滚动：设置项再多也不会把弹窗撑到整屏 */
-  height: 62vh;
+  grid-template-columns: 208px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  height: 100%;
   min-width: 0;
   min-height: 0;
 }
 .settings-nav {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  border-right: 1px solid var(--app-border-weak);
-  padding-right: 10px;
+  gap: 4px;
+  padding: 18px 14px;
+  border-inline-end: 1px solid var(--app-border-weak);
+  background: color-mix(in srgb, var(--app-bg) 78%, var(--app-card));
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
+.settings-nav-mobile { display: none; }
 .nav-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  flex: none;
   border: 0;
   background: transparent;
   text-align: left;
-  font-size: 13px;
+  font: inherit;
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
   color: var(--app-text-2);
-  padding: 7px 10px;
-  border-radius: 7px;
+  min-height: 42px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: all var(--dur-fast) ease;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }
+.nav-item .el-icon, .settings-nav-mobile .el-icon { flex: none; font-size: var(--space-md); }
 .nav-item:hover {
-  background: var(--app-bg);
+  background: var(--app-card);
   color: var(--app-text-1);
 }
 .nav-item.on {
   background: var(--app-brand-soft);
+  box-shadow: inset 3px 0 var(--app-brand);
   color: var(--app-brand-deep);
   font-weight: 600;
 }
 .settings-pane {
   overflow-y: auto;
-  padding-right: 4px;
+  padding: 26px var(--settings-gutter) 32px;
   min-width: 0;
   min-height: 0;
   overscroll-behavior: contain;
 }
-:global(.settings-dialog.has-knowledge .settings-body) { height: 68vh; }
-.nav-item:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
+.settings-pane > :not(.import-hidden) { max-width: 820px; margin-inline: auto; }
+.nav-item:focus-visible, .settings-pane:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
 @media (max-width: 760px) {
-  .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 12px; height: 60vh; }
-  .settings-nav { flex-direction: row; padding: 0 0 8px; border-right: 0; border-bottom: 1px solid var(--app-border-weak); overflow-x: auto; }
-  .nav-item { white-space: nowrap; flex: 0 0 auto; }
-  .settings-pane { padding-right: 0; min-width: 0; }
-  :global(.settings-dialog.has-knowledge .settings-body) { height: 64vh; }
+  :global(.settings-dialog.el-dialog) {
+    --settings-gutter: 14px;
+    height: calc(100dvh - 16px);
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+  }
+  :global(.settings-dialog > .el-dialog__header) { padding: 13px 52px 13px var(--settings-gutter); }
+  :global(.settings-dialog > .el-dialog__footer) { padding-block: 10px; }
+  .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { display: none; }
+  .settings-nav-mobile {
+    display: block;
+    padding: 10px var(--settings-gutter);
+    border-bottom: 1px solid var(--app-border-weak);
+    background: var(--app-bg);
+  }
+  .settings-nav-mobile .el-select { width: 100%; }
+  .settings-pane { padding-block: 18px 24px; }
   .knowledge-footer-hint { flex-basis: 100%; text-align: left; }
-}
-.settings-body.settings-body--appearance {
-  height: auto;
-  max-height: 62vh;
 }
 /* 分组内的 section 不再各占一大块：收紧间距与留白 */
 .settings-pane .sec + .sec {
-  margin-top: 18px;
-  padding-top: 16px;
+  margin-top: var(--space-md);
+  padding-top: var(--space-md);
   border-top: 1px dashed var(--app-border-weak);
 }
-/* 外观预览的颜色固定代表各皮肤，不随当前选中的皮肤变色。 */
-.appearance-pane {
-  padding: var(--space-xs);
-}
-.appearance-intro {
+.settings-page-heading {
   margin-bottom: var(--space-lg);
 }
-.appearance-intro h2 {
-  margin: 0 0 var(--space-xs);
-  color: var(--app-text-1);
-  font-size: var(--font-heading);
-  line-height: var(--lh-heading);
-}
-.appearance-intro p {
+.settings-page-title {
   margin: 0;
-  color: var(--app-text-2);
-  font-size: var(--font-body);
-  line-height: var(--lh-body);
+  color: var(--app-text-1);
+  font-size: var(--settings-page-size);
+  line-height: var(--settings-page-line);
 }
+.settings-page-heading p {
+  margin: var(--space-xs) 0 0;
+  color: var(--app-text-2);
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
+}
+/* 外观预览的颜色固定代表各皮肤。 */
 .appearance-skins {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1812,12 +1973,12 @@ function notifyMetaChanged() {
   display: grid;
   grid-area: 2 / 2;
   color: var(--app-text-2);
-  font-size: var(--font-caption);
-  line-height: var(--lh-caption);
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
 }
 .skin-caption strong {
   color: var(--app-text-1);
-  font-size: var(--font-body);
+  font-size: var(--settings-body-size);
 }
 .skin-preview {
   --sample-panel: #fff;
@@ -1909,6 +2070,9 @@ function notifyMetaChanged() {
   .skin-preview-window { height: 56px; }
 }
 /* 模型档案列表 */
+.model-groups {
+  margin-bottom: 16px;
+}
 .profile-row {
   display: flex;
   align-items: center;
@@ -1934,11 +2098,16 @@ function notifyMetaChanged() {
   flex-wrap: wrap;
 }
 .profile-name {
-  font-size: 13px;
+  font-size: var(--settings-body-size);
   color: var(--app-text-1);
 }
 .profile-meta {
-  font-size: 11.5px;
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
+}
+.profile-endpoint {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
 }
 .profile-acts {
   display: flex;
@@ -1958,8 +2127,9 @@ function notifyMetaChanged() {
   border: 1px dashed var(--app-border);
   background: transparent;
   color: var(--app-text-2);
-  font-size: 12px;
-  padding: 5px 10px;
+  font-size: var(--settings-caption-size);
+  min-height: var(--settings-inline-control-height);
+  padding: var(--space-xs) var(--space-sm);
   border-radius: 8px;
   cursor: pointer;
   transition: all var(--dur-fast) ease;
@@ -1975,12 +2145,13 @@ function notifyMetaChanged() {
 /* 档案编辑表单 */
 .form-grid {
   display: grid;
-  grid-template-columns: 84px 1fr;
+  grid-template-columns: 84px minmax(0, 1fr);
   align-items: center;
-  gap: 10px 12px;
+  gap: var(--space-sm) var(--space-md);
 }
 .form-grid .fl {
-  font-size: 12.5px;
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
   color: var(--app-text-2);
   text-align: right;
 }
@@ -1990,8 +2161,8 @@ function notifyMetaChanged() {
   display: inline-block;
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 11.5px;
-  line-height: 1.7;
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
   white-space: nowrap;
 }
 .badge-ok {
@@ -2010,8 +2181,8 @@ html.dark .badge-warn {
 .model-msg {
   grid-column: 2 / -1;
   margin: -4px 0 0;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
   color: var(--app-text-2);
 }
 .model-msg.bad {
@@ -2029,8 +2200,8 @@ html.dark .model-warn {
 .model-hint {
   grid-column: 2 / -1;
   margin: -4px 0 0;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
   color: var(--app-text-3);
 }
 /* 模型分工表 */
@@ -2057,19 +2228,20 @@ html.dark .model-warn {
   min-width: 0;
 }
 .route-label {
-  font-size: 13px;
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
   color: var(--app-text-1);
 }
 .net-hint {
   margin: 8px 0 0;
-  line-height: var(--lh-body);
+  line-height: var(--settings-caption-line);
 }
 .net-hint b {
   color: var(--app-text-1);
 }
 
 .skill-reload {
-  font-size: 12px;
+  font-size: var(--settings-caption-size);
 }
 
 .skill-empty {
@@ -2104,7 +2276,7 @@ html.dark .model-warn {
 }
 
 .skill-name {
-  font-size: 13px;
+  font-size: var(--settings-body-size);
   font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   color: var(--app-text-1);
@@ -2122,7 +2294,7 @@ html.dark .model-warn {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 11.5px;
+  font-size: var(--settings-caption-size);
   color: var(--app-text-3);
 }
 
@@ -2150,7 +2322,7 @@ html.dark .model-warn {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--settings-caption-size);
   font-weight: 600;
   color: var(--app-text-1);
 }
@@ -2165,7 +2337,7 @@ html.dark .model-warn {
   border-radius: 4px;
   background: var(--app-code-bg);
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 11.5px;
+  font-size: var(--settings-caption-size);
   color: var(--app-text-1);
 }
 
@@ -2185,7 +2357,7 @@ html.dark .model-warn {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--space-xs);
   min-width: 0;
 }
 
@@ -2203,7 +2375,8 @@ html.dark .model-warn {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: var(--settings-body-size);
+  line-height: var(--settings-body-line);
   color: var(--app-text-2);
 }
 
@@ -2220,7 +2393,7 @@ html.dark .model-warn {
 }
 
 .unit {
-  font-size: 12px;
+  font-size: var(--settings-caption-size);
   color: var(--app-text-3);
   white-space: nowrap;
 }
@@ -2246,8 +2419,8 @@ html.dark .model-warn {
 }
 
 .warn-line :deep(.el-alert__title) {
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
 }
 
 .warn-text {
@@ -2256,7 +2429,7 @@ html.dark .model-warn {
 
 .warn-fix {
   margin-left: 8px;
-  font-size: 12.5px;
+  font-size: var(--settings-caption-size);
   vertical-align: baseline;
 }
 
@@ -2274,7 +2447,8 @@ html.dark .model-warn {
 
 .hint {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--settings-caption-size);
+  line-height: var(--settings-caption-line);
   color: var(--app-text-3);
 }
 
@@ -2298,6 +2472,16 @@ html.dark .model-warn {
 .sec-title, .sec-actions { flex-wrap: wrap; min-width: 0; }
 
 @media (max-width: 600px) {
+  .model-groups {
+    width: 100%;
+    flex-wrap: nowrap;
+  }
+  .model-groups :deep(.el-radio-button) { flex: 1 1 0; }
+  .model-groups :deep(.el-radio-button__inner) { width: 100%; padding-inline: 6px; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); }
+  .form-grid .fl { margin-top: var(--space-xs); text-align: left; }
+  .form-grid > span:empty { display: none; }
+  .model-msg, .model-hint { grid-column: 1; margin: 0; }
   .route-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .profile-acts .el-button + .el-button { margin-left: 0; }
   .profile-main { flex-basis: 100%; }
@@ -2305,8 +2489,4 @@ html.dark .model-warn {
   .knowledge-footer-hint { flex-basis: 100%; }
 }
 
-@media (max-height: 600px) {
-  .settings-body { height: 52vh; }
-  :global(.settings-dialog.has-knowledge .settings-body) { height: 56vh; }
-}
 </style>

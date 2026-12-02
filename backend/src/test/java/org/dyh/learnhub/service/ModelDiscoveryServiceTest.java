@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -35,6 +36,17 @@ class ModelDiscoveryServiceTest {
         if (server != null) {
             server.stop(0);
         }
+    }
+
+    @Test
+    void savedOcrCredentialsCannotBeUsedForGenericModelDiscovery() {
+        ModelProfileMapper mapper = mock(ModelProfileMapper.class);
+        ModelProfile profile = new ModelProfile();
+        profile.setPurpose("ocr");
+        profile.setApiKey("fixture-ocr-secret");
+        when(mapper.selectById("ocr-profile")).thenReturn(profile);
+        assertThrows(IllegalArgumentException.class,
+                () -> new ModelDiscoveryService(mapper, json).discover("ocr-profile", "http://127.0.0.1:1", ""));
     }
 
     // ------------------------------------------------------------------ 纯函数

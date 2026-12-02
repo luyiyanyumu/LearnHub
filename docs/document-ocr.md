@@ -1,22 +1,43 @@
 # 本地文档扫描与 OCR
 
-LearnHub 提供两种本地能力：`document-structure` 使用 PP-StructureV3 进行逐页版面、文字、表格及公式识别；`document-ocr` 使用 Tesseract 提供基础中英文文字 OCR。**配置 `document-structure` 后，PDF 与栅格图片默认使用高精度逐页扫描，包括已有文字层的 PDF。** Word、Excel、PPT、Markdown、纯文本及源码仍使用对应格式的原生解析器；Word 等格式中的嵌入图片需要识别时，媒体阶段优先调用已配置的本地高精度模型提取可见文字。
+LearnHub 可接入两种本地 OCR 服务。`document-structure` 使用 PP-StructureV3 识别页面版面、文字、表格和公式。`document-ocr` 使用 Tesseract 提供基础中英文文字 OCR。**在「高精度版面 OCR」选用档案后，PDF 与栅格图片默认使用高精度逐页扫描，包括已有文字层的 PDF。** Word、Excel、PPT、Markdown、纯文本及源码仍使用对应格式的原生解析器。Word 等格式中的嵌入图片需要识别时，媒体阶段优先调用已配置的高精度模型提取可见文字。
 
 基础部署不自动启动这两个可选侧车；未配置结构化扫描时，仍可使用原有文字层解析及已配置的基础 OCR。配置扫描服务但服务暂不可用时，报告保留失败或待处理状态，不把文字层结果冒充扫描成功。后端把 PDF 页渲染成 PNG，侧车只接收单张 PNG，不解析 PDF、Office、文件路径或 URL；抽取证据保留实际来源。
 
-基础 Tesseract 在 CPU 上运行；高精度扫描支持 `cpu` 与 `gpu:0` 两种设备，GPU 路径已通过合成页面验收。两者都不需要 API key。镜像构建时下载依赖与模型，构建完成后识别不依赖外网。Tesseract 侧车的系统 OCR 和语言包在镜像中安装，Pillow 固定为 `13.0.0`。资料抽取的统一 Markdown、Office 图片、公式图片模型、定位 JSON 与 ZIP 导出见 [资料统一 Markdown](document-markdown.md)。可选媒体识别另使用「公式原图识别」模型档案，若配置为外部服务则会向该服务发送待识别图片，不能将其称为离线能力。
+基础 Tesseract 在 CPU 上运行。高精度扫描支持 `cpu` 与 `gpu:0` 两种设备，GPU 路径已通过合成页面验收。两者都不需要 API key。镜像构建时下载依赖与模型，构建完成后识别不依赖外网。Tesseract 侧车的系统 OCR 和语言包在镜像中安装，Pillow 固定为 `13.0.0`。资料抽取的统一 Markdown、Office 图片、公式图片模型、定位 JSON 与 ZIP 导出见 [资料统一 Markdown](document-markdown.md)。可选媒体识别使用「资料多模态识别」档案，选用云端服务时会向该服务发送待识别图片。
+
+## 安装后接入 OCR
+
+从 GitHub 源码、发布镜像或命令行安装后，三个 OCR 分工默认显示 **未配置**。公开仓库提供接入代码、服务模板和可选部署方案。OCR 档案及其服务地址和密钥保存在各自的 LearnHub 实例中。模型权重由所选 OCR 服务准备。
+
+1. 打开 **设置 → 模型 → OCR 模型**。在 **模型配置档案** 中选择服务模板，也可以点 **新增 OCR 档案** 手动选择协议。
+2. 填写后端能访问的服务地址和该服务要求的 API Key，然后点 **保存并选用**。也可以先保存档案，再到 **模型分工** 为对应任务选择。云端 OCR 从自己的档案读取密钥。升级后若旧分工显示 **未配置**，可在这里添加原服务的档案并选用。
+3. 已保存的本地档案可点 **测试连接** 查看服务健康状态。云端档案的 **检查配置** 会校验地址和密钥格式，首次实际识别时再验证连通性和鉴权。
+4. 在 **资料库** 打开需要处理的资料，进入 **数据清洗**，选择对应的本地或云端识别方式。云端 OCR 会把待识别文件或页面发送给档案配置的服务，计费以该服务为准。
+
+| 模型分工 | 服务协议 | 地址示例 | API Key |
+| --- | --- | --- | --- |
+| 本地文字 OCR | `Tesseract OCR`，以 PNG 请求 `/ocr` 并返回文字块 | 同一 Compose 网络使用 `http://document-ocr:8083` | 项目侧车留空。代理若要求 Bearer 鉴权，填写自己的 Key |
+| 高精度版面 OCR | `PP-StructureV3`，以 PNG 请求 `/ocr` 并返回带版面信息的内容块 | 同一 Compose 网络使用 `http://document-structure:8084` | 项目侧车留空。代理若要求 Bearer 鉴权，填写自己的 Key |
+| 云端 OCR | `DeepSeek OCR`，以 multipart 请求 `/v1/tools/ocr`，使用 `rich_layout_recognition` | 官方地址 `https://api.deepseek.com`，也可填写兼容服务的 HTTPS 地址 | 必填，使用该服务签发的个人或团队 Key |
+
+基础应用可独立运行。需要自行运行 OCR 时，可以选装下文的本地侧车。基础文字 OCR 在构建侧车镜像时安装 Tesseract 和语言包。可选的高精度版面镜像在构建时下载固定版本的 PP-StructureV3 权重，并校验 SHA-256。权重留在服务镜像或本机模型缓存中，源码仓库提供构建和校验脚本。
+
+Docker 部署中，地址以 LearnHub 后端容器的网络为准。同一 Compose 网络可用服务名。访问宿主机上运行且对 Docker 网络开放的服务时，可用 `host.docker.internal` 和对应端口。API Key 单独填入档案的密钥字段。
 
 ## 基础文字 OCR 的启用与关闭
 
-已有源码部署在仓库根目录执行以下命令；每条命令都应保留当前部署正在使用的其他 `-f` 覆盖文件。首次部署先按主部署说明启动基础栈。新阅读器界面也需要构建并应用前端：
+在 Windows PowerShell 或 Linux 终端中切换到仓库根目录。首次部署先按主部署说明启动基础应用。已有部署请在每条命令中保留正在使用的其他 `-f` 覆盖文件。
 
 ```sh
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.document-ocr.yml build document-ocr backend frontend
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.document-ocr.yml build document-ocr
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.document-ocr.yml up -d --no-deps --wait --wait-timeout 90 document-ocr
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.document-ocr.yml up -d --no-deps backend frontend
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.document-ocr.yml up -d --no-deps backend
 ```
 
-覆盖文件向后端注入 `LEARNHUB_DOCUMENT_OCR_URL=http://document-ocr:8083`。上述命令先确认侧车健康，再只更新 OCR、后端和前端，不重建数据库、不操作业务数据卷。发布镜像部署也可配合 `docker-compose.release.yml`，但需要通过既有发布更新流程使用包含 OCR 接入代码和阅读器报告界面的应用版本；只对 `document-ocr` 执行源码构建，不对没有 `build` 定义的发布应用服务执行 `build`。
+`docker compose` 管理这组 Docker 服务。两个 `-f` 依次指定基础 Compose 文件和加入文字 OCR 的覆盖文件。第一条 `build document-ocr` 只构建这个 OCR 服务的镜像，构建时会安装 Tesseract 与语言包。第二条 `up` 使用 `-d` 在后台启动该服务，`--no-deps` 只操作指定的服务，`--wait --wait-timeout 90` 最多等待 90 秒确认侧车健康。侧车启动失败时，先检查服务状态再执行第三条。第三条让 `backend` 加入 OCR 专用网络，使用当前部署的应用镜像。发布镜像部署可继续保留既有的 `docker-compose.release.yml` 覆盖文件。
+
+服务就绪后，在 LearnHub 中新增 **Tesseract OCR** 档案，地址填写 `http://document-ocr:8083`，再为 **本地文字 OCR** 选用该档案。
 
 服务只暴露容器内的 8083 端口，没有宿主端口。后端与侧车通过独立的 `internal` Docker 网络通信，侧车不连接默认应用网络，也没有用户资料卷、密钥、配置目录或 Docker socket 挂载。运行用户为 `10001:10001`，根文件系统只读，`/tmp` 使用有容量限制的 tmpfs，移除 Linux capabilities 并禁止提权。
 
@@ -28,7 +49,7 @@ docker build --build-arg DOCKER_REGISTRY=docker.1ms.run -f tools/document-ocr/Do
 
 若 Python 包下载受限，还可显式设置构建参数 `PIP_INDEX_URL` 为维护者信任的包镜像；依赖版本仍由 `requirements.txt` 固定，不在运行时安装。
 
-停用时，用原来的 Compose 文件组合重建后端容器，去掉这个覆盖文件所注入的 OCR URL；再单独停止 `document-ocr`。不需要删除业务数据卷。
+停用时，在 **模型分工** 中把 **本地文字 OCR** 设为 **未配置**。需要释放资源时，可单独停止 `document-ocr` 容器，已保存的档案可在下次启用时重新选用。
 
 ## 应用导入、阅读与检索
 
@@ -75,7 +96,9 @@ docker build --build-arg DOCKER_REGISTRY=docker.1ms.run -f tools/document-ocr/Do
 
 ## 默认高精度逐页扫描
 
-使用 `deploy/docker-compose.document-structure.yml` 作为额外的 Compose 覆盖文件，可启用独立的 PP-StructureV3 侧车。覆盖文件向后端配置 `LEARNHUB_DOCUMENT_STRUCTURE_URL`；配置后即成为 PDF 与图片的默认抽取方式，不需要每份文件额外选择。镜像构建时安装固定版本推理依赖并下载、校验模型权重；GPU 镜像沿用相同源码和模型，替换为 CUDA 推理运行时。运行时只通过内部网络接收逐页 PNG，无外网依赖，也不挂载资料目录。
+PP-StructureV3 侧车可按基础文字 OCR 的启用步骤部署。将命令中的覆盖文件换为 `deploy/docker-compose.document-structure.yml`，将待构建和启动的 `document-ocr` 服务换为 `document-structure`。启动时可用 `--wait-timeout 180` 给模型初始化预留最多 180 秒，最后仍让 `backend` 加入对应的 OCR 专用网络。服务就绪后，在 LearnHub 新增 **PP-StructureV3** 档案，地址填写 `http://document-structure:8084`，再为 **高精度版面 OCR** 选用该档案。PDF 与图片随后默认使用这个档案逐页扫描。
+
+侧车镜像在构建时安装固定版本的推理依赖并下载、校验模型权重。GPU 镜像沿用相同模型，使用 CUDA 推理运行时。服务运行时通过内部网络接收逐页 PNG，资料原件由 LearnHub 管理。
 
 | 识别阶段 | 模型 |
 | --- | --- |

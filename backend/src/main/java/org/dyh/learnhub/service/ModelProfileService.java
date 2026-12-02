@@ -41,6 +41,10 @@ public class ModelProfileService {
 
     public static final String PURPOSE_CHAT = "chat";
     public static final String PURPOSE_EMBEDDING = "embedding";
+    public static final String PURPOSE_OCR = "ocr";
+    public static final String OCR_TESSERACT = "tesseract";
+    public static final String OCR_PPSTRUCTURE = "ppstructure";
+    public static final String OCR_DEEPSEEK = "deepseek_ocr";
 
     private static final Logger log = LoggerFactory.getLogger(ModelProfileService.class);
 
@@ -52,6 +56,7 @@ public class ModelProfileService {
     /** 探测用（只在这里发一次最小请求）；用 ObjectProvider 延迟取，避免与调用方成环 */
     private final org.springframework.beans.factory.ObjectProvider<org.dyh.learnhub.ai.DeepSeekClient> callerProvider;
     private final org.springframework.beans.factory.ObjectProvider<org.dyh.learnhub.ai.EmbeddingClient> embeddingProvider;
+    private org.springframework.beans.factory.ObjectProvider<OcrModelRouting> ocrProvider;
     /** 老配置里可能没有 key（key 写在 application.yml / .env）——迁移时要带上，否则界面显示"未配置" */
     private final org.dyh.learnhub.config.AiProperties aiProps;
 
@@ -64,6 +69,11 @@ public class ModelProfileService {
         this.aiProps = aiProps;
         this.callerProvider = callerProvider;
         this.embeddingProvider = embeddingProvider;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setOcrRoutingProvider(org.springframework.beans.factory.ObjectProvider<OcrModelRouting> ocrProvider) {
+        this.ocrProvider = ocrProvider;
     }
 
     /** 设置表里的 key，没有就退回 application.yml / .env 里那份（与 DeepSeekClient.apiKey 同一条回退链） */
@@ -111,14 +121,25 @@ public class ModelProfileService {
         out.add(preset("vllm", "本地 vLLM", "http://localhost:8000/v1", "",
                 "vLLM 起服务后的 OpenAI 兼容端口"));
         out.add(preset("custom", "自定义提供方", "", "", "任何 OpenAI 兼容的服务都行"));
+        out.add(preset(OCR_TESSERACT, PURPOSE_OCR, "Tesseract OCR", "", "tesseract",
+                "读取扫描页面的普通文字"));
+        out.add(preset(OCR_PPSTRUCTURE, PURPOSE_OCR, "PP-StructureV3", "", "pp-structurev3",
+                "识别页面结构、表格和公式"));
+        out.add(preset(OCR_DEEPSEEK, PURPOSE_OCR, "DeepSeek OCR", "https://api.deepseek.com", "rich_layout_recognition",
+                "使用富版面识别接口解析 PDF、图片和文档"));
         return out;
     }
 
     private static Map<String, Object> preset(String provider, String name, String baseUrl,
                                               String model, String note) {
+        return preset(provider, PURPOSE_CHAT, name, baseUrl, model, note);
+    }
+
+    private static Map<String, Object> preset(String provider, String purpose, String name, String baseUrl,
+                                              String model, String note) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("provider", provider);
-        m.put("purpose", PURPOSE_CHAT);
+        m.put("purpose", purpose);
         m.put("name", name);
         m.put("baseUrl", baseUrl);
         m.put("model", model);
@@ -141,6 +162,22 @@ public class ModelProfileService {
         return profile != null && (profile.getPurpose() == null || PURPOSE_CHAT.equals(profile.getPurpose()));
     }
 
+    public static boolean supportsImages(ModelProfile profile) {
+        return isChat(profile) && Boolean.TRUE.equals(profile.getSupportsImages());
+    }
+
+    public static boolean jsonPrefill(ModelProfile profile) {
+        return supportsImages(profile) && Boolean.TRUE.equals(profile.getJsonPrefill());
+    }
+
+    public static boolean isOcr(ModelProfile profile) {
+        return profile != null && PURPOSE_OCR.equals(profile.getPurpose());
+    }
+
+    private static boolean isOcrProvider(String provider) {
+        return OCR_TESSERACT.equals(provider) || OCR_PPSTRUCTURE.equals(provider) || OCR_DEEPSEEK.equals(provider);
+    }
+
     public List<ModelProfile> chatProfiles() {
         return all().stream().filter(ModelProfileService::isChat).toList();
     }
@@ -151,6 +188,16 @@ public class ModelProfileService {
         if (!isEmbedding(profile)) {
             throw new IllegalArgumentException("所选嵌入档案不存在或用途不是向量嵌入");
         }
+        return profile;
+    }
+
+    /** OCR tasks only use profiles for their own transport. Never resolve a chat credential here. */
+    public ModelProfile ocrProfile(String id, String provider) {
+        ModelProfile profile = StringUtils.hasText(id) ? mapper.selectById(id.trim()) : null;
+        if (!isOcrProvider(provider) || !isOcr(profile) || !provider.equals(profile.getProvider())) {
+            throw new IllegalArgumentException("所选 OCR 档案不存在或引擎与任务不匹配");
+        }
+        OcrModelRouting.validateProfile(profile);
         return profile;
     }
 
@@ -176,9 +223,11 @@ public class ModelProfileService {
         m.put("id", p.getId());
         m.put("name", p.getName());
         m.put("provider", p.getProvider());
-        m.put("purpose", isEmbedding(p) ? PURPOSE_EMBEDDING : PURPOSE_CHAT);
+        m.put("purpose", p.getPurpose() == null ? PURPOSE_CHAT : p.getPurpose());
         m.put("baseUrl", p.getBaseUrl());
         m.put("model", p.getModel());
+        m.put("supportsImages", isChat(p) ? p.getSupportsImages() : null);
+        m.put("jsonPrefill", supportsImages(p) ? p.getJsonPrefill() : null);
         m.put("note", p.getNote());
         m.put("sortOrder", p.getSortOrder());
         m.put("active", isChat(p) && p.getId().equals(activeId));
@@ -218,7 +267,7 @@ public class ModelProfileService {
             throw new IllegalArgumentException("档案不存在：" + id);
         }
         if (!isChat(p)) {
-            throw new IllegalArgumentException("嵌入模型不能设为对话默认档案");
+            throw new IllegalArgumentException("只有对话模型能设为对话默认档案，嵌入或 OCR 档案不能设为对话默认档案");
         }
         settings.update(SETTING_ACTIVE, id);
         return view(p, id);
@@ -237,6 +286,8 @@ public class ModelProfileService {
         p.setPurpose(str(body.get("purpose"), PURPOSE_CHAT));
         p.setBaseUrl(str(body.get("baseUrl"), ""));
         p.setModel(str(body.get("model"), ""));
+        p.setSupportsImages(imageCapability(p, body.get("supportsImages")));
+        p.setJsonPrefill(jsonPrefillCompatibility(p, body.get("jsonPrefill")));
         p.setNote(str(body.get("note"), null));
         p.setApiKey(str(body.get("apiKey"), null));
         // 生成参数（可省略；省略 = 跟随全局默认）
@@ -262,6 +313,7 @@ public class ModelProfileService {
         if (p == null) {
             throw new IllegalArgumentException("档案不存在：" + id);
         }
+        boolean wasOcr = isOcr(p);
         if (body.containsKey("name")) {
             p.setName(str(body.get("name"), p.getName()));
         }
@@ -270,8 +322,8 @@ public class ModelProfileService {
         }
         if (body.containsKey("purpose")) {
             String purpose = str(body.get("purpose"), PURPOSE_CHAT);
-            if (PURPOSE_EMBEDDING.equals(purpose) && id.equals(activeId())) {
-                throw new IllegalArgumentException("请先激活另一个对话档案，再将当前默认档案改为向量嵌入");
+            if (!PURPOSE_CHAT.equals(purpose) && id.equals(activeId())) {
+                throw new IllegalArgumentException("请先激活另一个对话档案，再更改当前默认档案的用途");
             }
             p.setPurpose(purpose);
         }
@@ -280,6 +332,16 @@ public class ModelProfileService {
         }
         if (body.containsKey("model")) {
             p.setModel(str(body.get("model"), p.getModel()));
+        }
+        if (body.containsKey("supportsImages")) {
+            p.setSupportsImages(imageCapability(p, body.get("supportsImages")));
+        } else if (!isChat(p)) {
+            p.setSupportsImages(null);
+        }
+        if (body.containsKey("jsonPrefill")) {
+            p.setJsonPrefill(jsonPrefillCompatibility(p, body.get("jsonPrefill")));
+        } else if (!supportsImages(p)) {
+            p.setJsonPrefill(null);
         }
         if (body.containsKey("note")) {
             p.setNote(str(body.get("note"), null));
@@ -298,6 +360,7 @@ public class ModelProfileService {
             p.setReasoningEffort(str(body.get("reasoningEffort"), null));
         }
         Object key = body.get("apiKey");
+        if (wasOcr != isOcr(p) && (key == null || "__KEEP__".equals(key))) p.setApiKey(null);
         if (key != null) {
             String s = String.valueOf(key);
             if ("__KEEP__".equals(s)) {
@@ -322,6 +385,8 @@ public class ModelProfileService {
                 .set(ModelProfile::getPurpose, p.getPurpose())
                 .set(ModelProfile::getBaseUrl, p.getBaseUrl())
                 .set(ModelProfile::getModel, p.getModel())
+                .set(ModelProfile::getSupportsImages, p.getSupportsImages())
+                .set(ModelProfile::getJsonPrefill, p.getJsonPrefill())
                 .set(ModelProfile::getNote, p.getNote())
                 .set(ModelProfile::getApiKey, p.getApiKey())
                 .set(ModelProfile::getMaxTokens, p.getMaxTokens())
@@ -330,6 +395,24 @@ public class ModelProfileService {
                 .set(ModelProfile::getReasoningEffort, p.getReasoningEffort())
                 .set(ModelProfile::getUpdatedAt, p.getUpdatedAt()));
         return view(p, activeId());
+    }
+
+    private static Boolean imageCapability(ModelProfile profile, Object value) {
+        if (value == null) return null;
+        if (!(value instanceof Boolean supportsImages)) {
+            throw new IllegalArgumentException("支持图片输入须为布尔值");
+        }
+        if (isChat(profile)) return supportsImages;
+        if (supportsImages) throw new IllegalArgumentException("仅对话模型档案可以声明支持图片输入");
+        return null;
+    }
+
+    private static Boolean jsonPrefillCompatibility(ModelProfile profile, Object value) {
+        if (value == null) return null;
+        if (!(value instanceof Boolean enabled)) throw new IllegalArgumentException("JSON 续写兼容须为布尔值");
+        if (supportsImages(profile)) return enabled;
+        if (enabled) throw new IllegalArgumentException("JSON 续写兼容要求对话档案支持图片输入");
+        return null;
     }
 
     /**
@@ -367,9 +450,7 @@ public class ModelProfileService {
         ModelProfile p = null;
         if (StringUtils.hasText(profileId)) {
             p = mapper.selectById(profileId.trim());
-            if (p != null && !isChat(p)) {
-                throw new IllegalArgumentException("向量嵌入档案不能用于对话或生成任务");
-            }
+            if (p != null && !isChat(p)) throw new IllegalArgumentException("向量嵌入或 OCR 档案不能用于对话或生成任务");
         }
         if (p == null) {
             String active = activeId();
@@ -430,6 +511,11 @@ public class ModelProfileService {
                 throw new IllegalStateException("嵌入客户端尚未就绪");
             }
             return embedding.probe(embedding.snapshotForProfile(id));
+        }
+        if (isOcr(p)) {
+            OcrModelRouting ocr = ocrProvider == null ? null : ocrProvider.getIfAvailable();
+            if (ocr == null) throw new IllegalStateException("OCR 客户端尚未就绪");
+            return ocr.probe(p);
         }
         Map<String, Object> o = new LinkedHashMap<>();
         o.put("name", p.getName());
@@ -581,8 +667,11 @@ public class ModelProfileService {
         if (p.getPurpose() == null) {
             p.setPurpose(PURPOSE_CHAT);
         }
-        if (!PURPOSE_CHAT.equals(p.getPurpose()) && !PURPOSE_EMBEDDING.equals(p.getPurpose())) {
-            throw new IllegalArgumentException("模型用途只能是 chat 或 embedding");
+        if (!isChat(p) && !isEmbedding(p) && !isOcr(p)) {
+            throw new IllegalArgumentException("模型用途只能是 chat、embedding 或 ocr");
+        }
+        if (isOcr(p) != isOcrProvider(p.getProvider())) {
+            throw new IllegalArgumentException("OCR 档案请选择 Tesseract、PP-StructureV3 或 DeepSeek OCR 引擎");
         }
         if (!StringUtils.hasText(p.getName())) {
             throw new IllegalArgumentException("档案名不能为空");
@@ -595,6 +684,13 @@ public class ModelProfileService {
         }
         if (isEmbedding(p)) {
             org.dyh.learnhub.ai.EmbeddingClient.Snapshot.of(p.getModel(), p.getBaseUrl(), p.getProvider(), p.getApiKey());
+        }
+        if (isOcr(p)) {
+            if (p.getBaseUrl().length() > 255) throw new IllegalArgumentException("OCR 服务地址过长");
+            String key = p.getApiKey();
+            if (key != null && (key.length() > 255 || "__KEEP__".equals(key)))
+                throw new IllegalArgumentException("OCR API Key 格式无效");
+            OcrModelRouting.validateProfile(p);
         }
     }
 

@@ -1,12 +1,6 @@
-# Optional CPU-only offline OCR. Default Compose stacks do not use this service.
-# docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.document-ocr.yml up -d --build document-ocr backend
+# Optional CPU-only offline OCR. Select its address in a saved OCR profile.
 services:
   backend:
-    environment:
-      LEARNHUB_DOCUMENT_OCR_URL: http://document-ocr:8083
-    depends_on:
-      document-ocr:
-        condition: service_healthy
     networks: [document-ocr-private]
 
   document-ocr:

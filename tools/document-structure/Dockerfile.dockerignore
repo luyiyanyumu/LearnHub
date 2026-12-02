@@ -1,7 +1,6 @@
-# Do not send local documents, keys, databases or the app tree to the builder.
+# Include only the service files copied by the Dockerfile.
 **
-!tools
-!tools/document-structure
-!tools/document-structure/**
-**/__pycache__
-**/*.pyc
+!tools/document-structure/requirements.txt
+!tools/document-structure/models.py
+!tools/document-structure/engine.py
+!tools/document-structure/server.py

@@ -31,7 +31,7 @@ import java.util.zip.ZipFile;
 final class DocumentMediaAssets {
     static final long MAX_PIXELS = 5_000_000;
     static final int MAX_BYTES = 8 * 1024 * 1024;
-    private static final long MAX_ALL_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_OFFICE_BYTES = 64L * 1024 * 1024;
     final Path root;
     final Path assets;
     record Asset(String src, byte[] png) { }
@@ -64,14 +64,6 @@ final class DocumentMediaAssets {
             }
         }
         if (!validExisting) {
-            long total = 0; int count = 0;
-            try (var entries = Files.newDirectoryStream(assets)) {
-                for (Path entry : entries) {
-                    if (++count > 4096 || Files.isSymbolicLink(entry)) throw new IOException("派生图片目录超过安全上限");
-                    if (!entry.equals(target) && Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) total += Files.size(entry);
-                }
-            }
-            if (total + png.length > MAX_ALL_BYTES) throw new IOException("派生图片总量超过 64 MiB");
             Path temporary = Files.createTempFile(assets, "image-", ".tmp");
             try {
                 Files.write(temporary, png);
@@ -97,9 +89,13 @@ final class DocumentMediaAssets {
     }
 
     Asset raster(Path source, int frame, double[] rect) throws Exception {
+        return save(rasterPng(source, frame, rect));
+    }
+
+    static byte[] rasterPng(Path source, int frame, double[] rect) throws IOException {
         if (Files.size(source) > 64L * 1024 * 1024) throw new IOException("原图超过读取上限");
         try (var input = ImageIO.createImageInputStream(source.toFile())) {
-            return save(decode(input, frame, rect));
+            return decode(input, frame, rect);
         }
     }
 
@@ -188,7 +184,7 @@ final class DocumentMediaAssets {
     }
 
     private static void validateOffice(Path source) throws IOException {
-        if (!Files.isRegularFile(source) || Files.size(source) > MAX_ALL_BYTES) throw new IOException("Office 文件缺失或超过 64 MiB");
+        if (!Files.isRegularFile(source) || Files.size(source) > MAX_OFFICE_BYTES) throw new IOException("Office 文件缺失或超过 64 MiB");
         byte[] signature;
         try (var input = Files.newInputStream(source)) { signature = input.readNBytes(2); }
         if (signature.length == 2 && signature[0] == 'P' && signature[1] == 'K') {
@@ -197,13 +193,17 @@ final class DocumentMediaAssets {
                 long expanded = 0; var entries = zip.entries();
                 while (entries.hasMoreElements()) {
                     long size = entries.nextElement().getSize();
-                    if (size < 0 || size > MAX_ALL_BYTES || (expanded += size) > MAX_ALL_BYTES) throw new IOException("Office 解压内容超过 64 MiB");
+                    if (size < 0 || size > MAX_OFFICE_BYTES || (expanded += size) > MAX_OFFICE_BYTES) throw new IOException("Office 解压内容超过 64 MiB");
                 }
             }
         }
     }
 
     Asset pdf(PDDocument document, int page, double[] rect) throws Exception {
+        return save(pdfPng(document, page, rect));
+    }
+
+    static byte[] pdfPng(PDDocument document, int page, double[] rect) throws IOException {
         var source = document.getPage(page - 1); var box = source.getCropBox();
         boolean sideways = Math.floorMod(source.getRotation(), 180) != 0;
         double width = sideways ? box.getHeight() : box.getWidth(), height = sideways ? box.getWidth() : box.getHeight();
@@ -220,17 +220,47 @@ final class DocumentMediaAssets {
         BufferedImage bitmap = new BufferedImage(pixelsWide, pixelsHigh, BufferedImage.TYPE_INT_RGB);
         var graphics = bitmap.createGraphics();
         try {
+            // PDFBox clears the translated graphics with the background color before drawing the page.
+            graphics.setBackground(Color.WHITE);
             graphics.setColor(Color.WHITE); graphics.fillRect(0, 0, pixelsWide, pixelsHigh); graphics.translate(-left, -top);
             new PDFRenderer(document).renderPageToGraphics(page - 1, graphics, (float) scale, (float) scale);
         } finally { graphics.dispose(); }
-        try { return save(encode(bitmap)); } finally { bitmap.flush(); }
+        try { return encode(bitmap); } finally { bitmap.flush(); }
     }
 
-    private static byte[] decode(javax.imageio.stream.ImageInputStream input, int frame) throws Exception {
+    static boolean formulaTouchesCropBoundary(byte[] png) {
+        try (var input = new ByteArrayInputStream(png)) {
+            var image = ImageIO.read(input);
+            if (image == null) return true;
+            try {
+                return inkOnEdge(image, true, 0) || inkOnEdge(image, true, image.getHeight() - 1)
+                        || inkOnEdge(image, false, 0) || inkOnEdge(image, false, image.getWidth() - 1);
+            } finally { image.flush(); }
+        } catch (IOException invalid) {
+            return true;
+        }
+    }
+
+    private static boolean inkOnEdge(BufferedImage image, boolean horizontal, int edge) {
+        int length = horizontal ? image.getWidth() : image.getHeight();
+        int consecutive = 0, ink = 0;
+        for (int position = 0; position < length; position++) {
+            int rgb = horizontal ? image.getRGB(position, edge) : image.getRGB(edge, position);
+            int luminance = ((rgb >>> 16) & 255) * 299 + ((rgb >>> 8) & 255) * 587 + (rgb & 255) * 114;
+            if ((rgb >>> 24) < 128 || luminance >= 170_000) {
+                consecutive = 0;
+                continue;
+            }
+            if (++consecutive >= 3 || ++ink >= 7) return true;
+        }
+        return false;
+    }
+
+    private static byte[] decode(javax.imageio.stream.ImageInputStream input, int frame) throws IOException {
         return decode(input, frame, null);
     }
 
-    private static byte[] decode(javax.imageio.stream.ImageInputStream input, int frame, double[] rect) throws Exception {
+    private static byte[] decode(javax.imageio.stream.ImageInputStream input, int frame, double[] rect) throws IOException {
         if (input == null) throw new IOException("图片无法读取");
         var readers = ImageIO.getImageReaders(input); if (!readers.hasNext()) throw new IOException("不支持矢量图片或该图像格式");
         ImageReader reader = readers.next();

@@ -1,6 +1,7 @@
 package org.dyh.learnhub.service;
 
 import com.sun.net.httpserver.HttpServer;
+import org.dyh.learnhub.ai.ModelRouting;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class DocumentOcrClientTest {
     private HttpServer server;
@@ -44,7 +46,7 @@ class DocumentOcrClientTest {
     @AfterEach void stop() { server.stop(0); }
 
     @Test void postsOnlyPngToConfiguredServiceAndValidatesResult() {
-        var client = new DocumentOcrClient(base);
+        var client = configuredClient();
         var result = client.recognize(new byte[]{1, 2, 3}, Duration.ofSeconds(2));
         assertArrayEquals(new byte[]{1, 2, 3}, received);
         assertEquals("image/png", contentType);
@@ -56,7 +58,7 @@ class DocumentOcrClientTest {
     }
 
     @Test void rejectsOutOfBoundsCoordinatesAndInvalidConfidence() {
-        var client = new DocumentOcrClient(base);
+        var client = configuredClient();
         response = response.replace("119,78", "121,78");
         assertThrows(IllegalStateException.class, () -> client.recognize(new byte[]{1}, Duration.ofSeconds(2)));
         response = response.replace("121,78", "119,78").replace("0.91", "1.1");
@@ -66,7 +68,7 @@ class DocumentOcrClientTest {
     @Test void rejectsOversizeBodyAndDoesNotEchoContents() {
         response = "sensitive-synthetic-content".repeat(100000);
         var failure = assertThrows(IllegalStateException.class,
-                () -> new DocumentOcrClient(base).recognize(new byte[]{1}, Duration.ofSeconds(3)));
+                () -> configuredClient().recognize(new byte[]{1}, Duration.ofSeconds(3)));
         assertFalse(failure.getMessage().contains("sensitive-synthetic-content"));
     }
 
@@ -75,16 +77,22 @@ class DocumentOcrClientTest {
         server.createContext("/redirected", exchange -> { redirected.incrementAndGet(); exchange.sendResponseHeaders(200, -1); exchange.close(); });
         status = 302;
         assertThrows(IllegalStateException.class,
-                () -> new DocumentOcrClient(base).recognize(new byte[]{1}, Duration.ofSeconds(2)));
+                () -> configuredClient().recognize(new byte[]{1}, Duration.ofSeconds(2)));
         assertEquals(0, redirected.get());
     }
 
     @Test void disabledAndMalformedConfigurationRemainExplicit() {
-        var disabled = new DocumentOcrClient("");
+        var disabled = new DocumentOcrClient(mock(OcrModelRouting.class));
         assertFalse(disabled.configured());
         assertFalse((Boolean) disabled.capabilities().get("available"));
         assertThrows(IllegalStateException.class, () -> disabled.recognize(new byte[]{1}, Duration.ofSeconds(1)));
-        assertThrows(IllegalArgumentException.class, () -> new DocumentOcrClient("http://user:secret@127.0.0.1"));
-        assertThrows(IllegalArgumentException.class, () -> new DocumentOcrClient("http://127.0.0.1/?token=synthetic"));
+        assertThrows(IllegalArgumentException.class, () -> OcrModelRouting.base("http://user:secret@127.0.0.1"));
+        assertThrows(IllegalArgumentException.class, () -> OcrModelRouting.base("http://127.0.0.1/?token=synthetic"));
+    }
+
+    private DocumentOcrClient configuredClient() {
+        var routing = mock(OcrModelRouting.class);
+        when(routing.resolve(ModelRouting.TASK_OCR_TEXT)).thenReturn(new OcrModelRouting.Endpoint(OcrModelRouting.base(base), "", "Synthetic OCR"));
+        return new DocumentOcrClient(routing);
     }
 }

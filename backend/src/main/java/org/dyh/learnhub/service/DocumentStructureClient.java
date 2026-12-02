@@ -1,12 +1,11 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelRouting;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayOutputStream;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -15,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -22,42 +22,90 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 
-/** Bounded client for the operator-configured PP-StructureV3 sidecar. */
+/** Bounded client for the assigned PP-StructureV3 service profile. */
 @Service
 public class DocumentStructureClient {
     private static final String ENGINE = "pp-structurev3";
     static final String PROFILE = "high-quality-v2";
-    private static final String MISSING = "未配置结构化 OCR 服务 LEARNHUB_DOCUMENT_STRUCTURE_URL";
+    private static final String MISSING = "请在「设置 → 模型 → OCR 模型」为高精度版面 OCR 选择已保存的档案";
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final int MAX_BLOCKS = 5000;
     private static final Duration PAGE_TIMEOUT = Duration.ofSeconds(250);
-    private final URI base;
+    private final OcrModelRouting routing;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
             .version(HttpClient.Version.HTTP_1_1).followRedirects(HttpClient.Redirect.NEVER).build();
     private final ObjectMapper json = new ObjectMapper();
-
-    public DocumentStructureClient(
-            @Value("${learnhub.document-structure.url:${LEARNHUB_DOCUMENT_STRUCTURE_URL:}}") String url) {
-        base = configuredBase(url);
+    public DocumentStructureClient(OcrModelRouting routing) {
+        this.routing = routing;
     }
 
+    private OcrModelRouting.Endpoint target() {
+        return routing.resolve(ModelRouting.TASK_OCR_STRUCTURE);
+    }
+
+    public record TableMerge(int row, int col, int rowspan, int colspan) { }
+
     public record Block(String type, String text, double[] rect, Double confidence, int level,
-                        List<List<String>> rows, String latex) { }
+                        List<List<String>> rows, String latex, String language, String questionText,
+                        int headerRows, List<TableMerge> merges, String caption) {
+        public Block {
+            if ("formula".equals(type)) {
+                var snippet = DocumentCodeFromFormula.detect(text, latex);
+                if (snippet != null) {
+                    type = "code";
+                    text = snippet.code();
+                    language = snippet.language();
+                    latex = "";
+                }
+            }
+        }
+
+        public Block(String type, String text, double[] rect, Double confidence, int level,
+                     List<List<String>> rows, String latex) {
+            this(type, text, rect, confidence, level, rows, latex, "");
+        }
+        public Block(String type, String text, double[] rect, Double confidence, int level,
+                     List<List<String>> rows, String latex, String language) {
+            this(type, text, rect, confidence, level, rows, latex, language, null);
+        }
+        public Block(String type, String text, double[] rect, Double confidence, int level,
+                     List<List<String>> rows, String latex, String language, String questionText) {
+            this(type, text, rect, confidence, level, rows, latex, language, questionText, 0, List.of());
+        }
+        public Block(String type, String text, double[] rect, Double confidence, int level,
+                     List<List<String>> rows, String latex, String language, String questionText,
+                     int headerRows, List<TableMerge> merges) {
+            this(type, text, rect, confidence, level, rows, latex, language, questionText, headerRows, merges, null);
+        }
+    }
     public record Result(int width, int height, List<Block> blocks, List<String> warnings) { }
 
-    public boolean configured() { return base != null; }
+    public boolean configured() {
+        try { return target() != null; }
+        catch (IllegalStateException invalid) { return false; }
+    }
 
     public Map<String, Object> capabilities() {
+        try { return capabilities(target()); }
+        catch (IllegalStateException invalid) {
+            var result = capabilities(null);
+            result.put("message", invalid.getMessage());
+            return result;
+        }
+    }
+
+    Map<String, Object> capabilities(OcrModelRouting.Endpoint target) {
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("configured", configured());
+        result.put("configured", target != null);
         result.put("available", false);
         result.put("engine", ENGINE);
         result.put("profile", "");
         result.put("version", "");
         result.put("message", MISSING);
-        if (!configured()) return result;
+        if (target == null) return result;
+        if (!target.label().isEmpty()) result.put("profileLabel", target.label());
         try {
-            JsonNode body = request("health", null, Duration.ofSeconds(2));
+            JsonNode body = request(target, "health", null, Duration.ofSeconds(2));
             if (!ENGINE.equals(text(body.get("engine"), 40, false))) throw invalid();
             String profile = body.path("profile").asText("");
             boolean compatible = PROFILE.equals(profile);
@@ -73,12 +121,13 @@ public class DocumentStructureClient {
     }
 
     public Result recognize(byte[] png, Duration remaining) {
-        if (!configured()) throw new IllegalStateException(MISSING);
+        var target = target();
+        if (target == null) throw new IllegalStateException(MISSING);
         if (png == null || png.length == 0 || png.length > 12 * 1024 * 1024)
             throw new IllegalArgumentException("结构化 OCR 图片为空或超过传输上限");
         if (remaining == null || remaining.isNegative() || remaining.isZero())
             throw new IllegalStateException("结构化 OCR 时间预算已耗尽");
-        JsonNode body = request("ocr", png, remaining.compareTo(PAGE_TIMEOUT) > 0 ? PAGE_TIMEOUT : remaining);
+        JsonNode body = request(target, "ocr", png, remaining.compareTo(PAGE_TIMEOUT) > 0 ? PAGE_TIMEOUT : remaining);
         if (!ENGINE.equals(text(body.get("engine"), 40, false))) throw invalid();
         text(body.get("version"), 100, false);
         if (!PROFILE.equals(body.path("profile").asText("")))
@@ -89,7 +138,7 @@ public class DocumentStructureClient {
         JsonNode entries = body.get("blocks");
         if (entries == null || !entries.isArray() || entries.size() > MAX_BLOCKS) throw invalid();
         List<Block> blocks = new ArrayList<>();
-        for (JsonNode entry : entries) blocks.add(block(entry, width, height));
+        for (JsonNode entry : entries) blocks.add(parseBlock(entry, width, height, true));
         List<String> warnings = new ArrayList<>();
         JsonNode notices = body.get("warnings");
         if (notices != null) {
@@ -103,10 +152,25 @@ public class DocumentStructureClient {
         return new Result(width, height, List.copyOf(blocks), List.copyOf(warnings));
     }
 
-    private static Block block(JsonNode entry, int width, int height) {
+    static Block parseBlock(JsonNode entry, int width, int height, boolean requireTextConfidence) {
+        if (!entry.isObject()) throw invalid();
         String type = text(entry.get("type"), 40, false);
-        if (!Set.of("para", "heading", "table", "formula", "figure").contains(type)) throw invalid();
+        if (!Set.of("para", "heading", "table", "formula", "figure", "code", "markdown").contains(type)) throw invalid();
+        boolean markdown = "markdown".equals(type);
         String content = text(entry.get("text"), 100000, true);
+        if (markdown && (requireTextConfidence || content.isBlank() || unexpectedControls(content)
+                || entry.size() != 3 || !entry.has("text") || !entry.has("rect"))) throw invalid();
+        boolean code = "code".equals(type);
+        String language = "";
+        if (code) {
+            if (content.isBlank() || unexpectedControls(content)
+                    || entry.has("level") || entry.has("rows") || entry.has("latex")) throw invalid();
+            JsonNode tag = entry.get("language");
+            if (tag != null) {
+                if (!tag.isTextual() || !tag.textValue().matches("[A-Za-z0-9_+\\-]{0,32}")) throw invalid();
+                language = tag.textValue().toLowerCase(Locale.ROOT);
+            }
+        } else if (entry.has("language")) throw invalid();
         JsonNode box = entry.get("rect");
         if (box == null || !box.isArray() || box.size() != 4) throw invalid();
         double[] rect = new double[4];
@@ -125,11 +189,35 @@ public class DocumentStructureClient {
                     || score.doubleValue() > 1) throw invalid();
             confidence = score.doubleValue();
         }
-        if (confidence == null && Set.of("para", "heading").contains(type)) throw invalid();
+        if (requireTextConfidence && confidence == null && Set.of("para", "heading", "code").contains(type)) throw invalid();
         int level = "heading".equals(type) ? positiveInt(entry.get("level"), 6) : 0;
-        List<List<String>> rows = "table".equals(type) ? rows(entry.get("rows")) : List.of();
+        boolean table = "table".equals(type);
+        List<List<String>> rows = table ? rows(entry.get("rows")) : List.of();
+        if ((!table || requireTextConfidence) && (entry.has("headerRows") || entry.has("merges") || entry.has("caption")))
+            throw invalid();
+        int headerRows = entry.has("headerRows") ? integer(entry.get("headerRows"), 0, rows.size()) : 0;
+        List<TableMerge> merges = entry.has("merges") ? merges(entry.get("merges"), rows, headerRows) : List.of();
+        String caption = entry.has("caption") ? visibleText(entry.get("caption")) : null;
         String latex = "formula".equals(type) ? text(entry.get("latex"), 4096, true) : "";
-        return new Block(type, content, rect, confidence, level, rows, latex);
+        String questionText = null;
+        if (entry.has("questionText")) {
+            if (requireTextConfidence || !"figure".equals(type)) throw invalid();
+            questionText = questionText(entry.get("questionText"));
+        }
+        return new Block(type, content, rect, confidence, level, rows, latex, language, questionText,
+                headerRows, merges, caption);
+    }
+
+    static String questionText(JsonNode node) { return visibleText(node); }
+
+    private static String visibleText(JsonNode node) {
+        String value = text(node, 4000, false);
+        if (unexpectedControls(value)) throw invalid();
+        return value.replace("\r\n", "\n").replace('\r', '\n');
+    }
+
+    private static boolean unexpectedControls(String text) {
+        return text.codePoints().anyMatch(cp -> Character.isISOControl(cp) && cp != '\n' && cp != '\r' && cp != '\t');
     }
 
     private static List<List<String>> rows(JsonNode rows) {
@@ -146,8 +234,34 @@ public class DocumentStructureClient {
         return List.copyOf(result);
     }
 
-    private JsonNode request(String endpoint, byte[] png, Duration timeout) {
-        var builder = HttpRequest.newBuilder(base.resolve(endpoint)).timeout(timeout).header("Accept", "application/json");
+    private static List<TableMerge> merges(JsonNode entries, List<List<String>> rows, int headerRows) {
+        int rowCount = rows.size();
+        int columnCount = rows.getFirst().size();
+        if (!entries.isArray() || entries.size() > rowCount * columnCount / 2) throw invalid();
+        boolean[][] occupied = new boolean[rowCount][columnCount];
+        List<TableMerge> result = new ArrayList<>();
+        for (JsonNode entry : entries) {
+            if (!entry.isObject() || entry.size() != 4) throw invalid();
+            int row = integer(entry.get("row"), 0, rowCount - 1);
+            int col = integer(entry.get("col"), 0, columnCount - 1);
+            int rowspan = positiveInt(entry.get("rowspan"), rowCount - row);
+            int colspan = positiveInt(entry.get("colspan"), columnCount - col);
+            if (rowspan * colspan < 2 || (row < headerRows && row + rowspan > headerRows)) throw invalid();
+            for (int r = row; r < row + rowspan; r++) {
+                for (int c = col; c < col + colspan; c++) {
+                    boolean origin = r == row && c == col;
+                    if (occupied[r][c] || (!origin && !rows.get(r).get(c).isEmpty())) throw invalid();
+                    occupied[r][c] = true;
+                }
+            }
+            result.add(new TableMerge(row, col, rowspan, colspan));
+        }
+        return List.copyOf(result);
+    }
+
+    private JsonNode request(OcrModelRouting.Endpoint target, String endpoint, byte[] png, Duration timeout) {
+        var builder = HttpRequest.newBuilder(target.base().resolve(endpoint)).timeout(timeout).header("Accept", "application/json");
+        target.authenticate(builder);
         if (png == null) builder.GET();
         else builder.header("Content-Type", "image/png").POST(HttpRequest.BodyPublishers.ofByteArray(png));
         var pending = http.sendAsync(builder.build(), response -> new LimitedBody());
@@ -170,22 +284,13 @@ public class DocumentStructureClient {
         }
     }
 
-    private static URI configuredBase(String url) {
-        if (url == null || url.isBlank()) return null;
-        try {
-            URI uri = URI.create(url.trim());
-            if (uri.getScheme() == null || !Set.of("http", "https").contains(uri.getScheme())
-                    || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
-                    || uri.getRawFragment() != null) throw new IllegalArgumentException();
-            return URI.create(uri.toString().replaceAll("/+$", "") + "/");
-        } catch (IllegalArgumentException invalid) {
-            throw new IllegalArgumentException("结构化 OCR 服务必须配置可信 HTTP(S) 基础地址且不含凭据、查询和片段");
-        }
+    private static int positiveInt(JsonNode value, int maximum) {
+        return integer(value, 1, maximum);
     }
 
-    private static int positiveInt(JsonNode value, int maximum) {
+    private static int integer(JsonNode value, int minimum, int maximum) {
         if (value == null || !value.isIntegralNumber() || !value.canConvertToInt()
-                || value.intValue() < 1 || value.intValue() > maximum) throw invalid();
+                || value.intValue() < minimum || value.intValue() > maximum) throw invalid();
         return value.intValue();
     }
 

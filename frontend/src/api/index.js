@@ -22,6 +22,7 @@ request.interceptors.response.use(
     return Promise.reject(new Error((body && body.msg) || '请求失败'))
   },
   (err) => {
+    if (axios.isCancel(err)) return Promise.reject(err)
     const data = err.response?.data
     const msg = data?.msg || (err.response?.status === 413 && err.config?.url === '/files/upload'
       ? '资料超过上传大小限制。请按页拆分或压缩后重试。'
@@ -426,22 +427,50 @@ export const fileApi = {
   markdown: (id, version = 'latest') => request.get(`/files/${id}/markdown`, { params: { version }, silentError: true }),
   downloadMarkdown: (id, bundle = false, { version = 'latest', sourceRevision, artifactRevision } = {}) => request.get(`/files/${id}/markdown/${bundle ? 'bundle' : 'download'}`, { params: { version, sourceRevision, artifactRevision }, responseType: 'blob', timeout: 0 }),
   publishScan: (id, { sourceRevision, artifactRevision }) => request.post(`/files/${id}/publish-scan`, { sourceRevision, artifactRevision }, { silentError: true }),
+  retainPublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/retain-published-formula`, data, { silentError: true }),
+  resolvePublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/resolve-published-formula`, data, { silentError: true }),
+  recognizePublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/recognize-published-formula`, data, { timeout: AI_TIMEOUT, silentError: true }),
   processMedia: (id, force = false) => request.post(`/files/${id}/process-media`, { force }, { silentError: true, timeout: 30000 }),
   mediaJob: (id) => request.get(`/files/media-jobs/${encodeURIComponent(id)}`, { silentError: true }),
   processStructure: (id, { resume = false } = {}) => request.post(`/files/${encodeURIComponent(id)}/process-structure`, { resume }, { silentError: true }),
   structureJob: (id) => request.get(`/files/structure-jobs/${encodeURIComponent(id)}`, { silentError: true }),
-  startExtraction: (id, { resume = false } = {}) => request.post(`/files/${encodeURIComponent(id)}/extraction-jobs`, { resume }, { silentError: true }),
+  startExtraction: (id, { resume = false, force, method } = {}) => request.post(`/files/${encodeURIComponent(id)}/extraction-jobs`, { resume, force, method }, { silentError: true }),
   extractionJob: (id) => request.get(`/files/extraction-jobs/${encodeURIComponent(id)}`, { silentError: true }),
+  activeCleaningJobs: () => request.get('/files/active-cleaning-jobs', { silentError: true }),
+  pauseExtractionJob: (id, kind) => request.post(`/files/${kind === 'structure' ? 'structure' : 'extraction'}-jobs/${encodeURIComponent(id)}/pause`, null, { silentError: true }),
+  resumeExtractionJob: (id, kind) => request.post(`/files/${kind === 'structure' ? 'structure' : 'extraction'}-jobs/${encodeURIComponent(id)}/resume`, null, { silentError: true }),
   confirmStructureFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/confirm-structure-formula`, data, { silentError: true }),
+  reviewExtractionBlock: (id, data) => request.post(`/files/${encodeURIComponent(id)}/review-extraction-block`, data, { silentError: true }),
+  previewExtractionReview: (data, signal) => request.post('/files/document-extraction/review-preview', data, { signal, silentError: true }),
+  recognizeExtractionBlock: (id, data) => request.post(`/files/${encodeURIComponent(id)}/recognize-extraction-block`, data, { timeout: AI_TIMEOUT, silentError: true }),
+  startBlockRecognitionJob: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-jobs`, data, { silentError: true }),
+  startCloudFormulaReviewJob: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-jobs/cloud-formula-review`, data, { silentError: true }),
+  blockRecognitionJob: (id, params) => request.get(`/files/${encodeURIComponent(id)}/block-recognition-job`, { params, silentError: true }),
+  stopBlockRecognitionJob: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-job/stop`, data, { silentError: true }),
+  blockRecognitionResults: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-results`, data, { silentError: true }),
   migrateMarkdown: () => request.post('/files/markdown-migrations', { force: false, processMedia: true }, { silentError: true, timeout: 30000 }),
   markdownMigration: (id) => request.get(`/files/markdown-migrations/${encodeURIComponent(id)}`, { silentError: true }),
   extractionCaps: () => request.get('/files/document-extraction/capabilities', { silentError: true }),
   extractionPageImageUrl: (id, page = 1, sourceRevision = '') => `/api/files/${id}/extraction-page-image?page=${encodeURIComponent(page)}${sourceRevision ? `&sourceRevision=${encodeURIComponent(sourceRevision)}` : ''}`,
+  extractionBlockCrop: (id, params, signal) => request.get(`/files/${encodeURIComponent(id)}/extraction-block-crop`, { params, signal, silentError: true }),
+  saveExtractionBlockCrop: (id, data) => request.put(`/files/${encodeURIComponent(id)}/extraction-block-crop`, data, { silentError: true }),
+  extractionBlockImageUrl: (id, { page, blockId, sourceRevision, version, artifactRevision, exact }) => {
+    const params = new URLSearchParams({ page: String(page), blockId, sourceRevision, version })
+    if (artifactRevision) params.set('artifactRevision', artifactRevision)
+    if (exact) params.set('exact', 'true')
+    return `/api/files/${encodeURIComponent(id)}/extraction-block-image?${params}`
+  },
+  async formulaCrop(url, signal) {
+    const { data, headers } = await request.get(url.slice('/api'.length), { signal, responseType: 'blob', silentError: true })
+    if (data?.type !== 'image/png') throw new Error('无法生成公式原文裁图')
+    const revision = headers['x-learnhub-crop-revision']
+    return { blob: data, status: headers['x-learnhub-formula-crop'], ...(revision ? { revision } : {}) }
+  },
   sourceLocations: (id, text) => request.post(`/files/${id}/source-locations`, { text }, { silentError: true }),
   /** 原文件阅读预览：Word 保留文档结构，Markdown 返回上传的原始源码。 */
   originalPreview: (id) => request.get(`/files/${id}/original-preview`, { timeout: 120000 }),
   /**
-   * **排版还原**后的正文（阅读器「抽取正文」页用）。
+   * **排版还原**后的正文（阅读器「结构化 MD」页用）。
    *
    * 与 text 的分工：text 是检索层实际用的那份纯文本（PDF 两栏会逐行交错，只能检索不能读），
    * 这个按键面坐标把两栏、段落、章节标题重建出来（title/authors/heading/para/bullet/meta）。

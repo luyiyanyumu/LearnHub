@@ -36,8 +36,11 @@ class DocumentOcrRuntimeTest {
     @Test void mixedPdfIsRecognizedIndexedAndLocatedOnTheMatchingScannedPage() throws Exception {
         String priorDirectory = System.getProperty("user.dir");
         System.setProperty("user.dir", work.toString());
+        var routing = mock(OcrModelRouting.class);
+        when(routing.resolve(ModelRouting.TASK_OCR_TEXT)).thenReturn(new OcrModelRouting.Endpoint(
+                OcrModelRouting.base(System.getenv("LEARNHUB_DOCUMENT_OCR_SMOKE_URL")), "", "Synthetic OCR"));
         var ingestion = new DocumentIngestionService(new PdfLayoutExtractor(),
-                new DocumentOcrClient(System.getenv("LEARNHUB_DOCUMENT_OCR_SMOKE_URL")));
+                new DocumentOcrClient(routing));
         try {
             Path source = work.resolve("uploads/synthetic-mixed.pdf"); Files.createDirectories(source.getParent());
             try (PDDocument document = new PDDocument()) {

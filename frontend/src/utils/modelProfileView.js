@@ -1,8 +1,15 @@
 export const MODEL_CONFIGURATION_CHANGED_EVENT = 'lh-model-configuration-changed'
+export const MODEL_GROUPS = [
+  { id: 'chat', label: '大语言模型' },
+  { id: 'embedding', label: '向量模型' },
+  { id: 'ocr', label: 'OCR 模型' },
+]
+const OCR_PROVIDERS_BY_TASK = { ocr_text: 'tesseract', ocr_structure: 'ppstructure', ocr_cloud: 'deepseek_ocr' }
 
 /** Profiles created before purpose was introduced remain chat profiles. */
 export function profilePurpose(profile) {
-  return (typeof profile === 'string' ? profile : profile?.purpose) === 'embedding' ? 'embedding' : 'chat'
+  const purpose = typeof profile === 'string' ? profile : profile?.purpose
+  return purpose === 'embedding' || purpose === 'ocr' ? purpose : 'chat'
 }
 
 export function chatProfiles(profiles) {
@@ -23,27 +30,46 @@ export function isEmbeddingTask(row) {
   return row?.task === 'embed' || row?.field === 'modelForEmbed'
 }
 
+export function routingPurpose(row) {
+  if (row?.purpose === 'ocr' || Object.hasOwn(OCR_PROVIDERS_BY_TASK, row?.task)) return 'ocr'
+  return isEmbeddingTask(row) ? 'embedding' : 'chat'
+}
+
 export function profileTargetsForTask(row, profiles) {
-  const embedding = isEmbeddingTask(row)
+  const purpose = routingPurpose(row)
+  const embedding = purpose === 'embedding'
+  const ocr = purpose === 'ocr'
+  const decorative = row?.task === 'decorative'
+  const requiresImages = decorative || row?.requiresImages === true
+  const ocrProvider = row?.provider || OCR_PROVIDERS_BY_TASK[row?.task]
+  // The backend checks which profiles can receive original document crops.
+  if (requiresImages && !Array.isArray(row.targets)) return []
   const source = Array.isArray(row?.targets) ? row.targets : [
     ...(embedding ? [
       { id: 'disabled', label: '未配置（仅关键词检索）', model: '', purpose: 'embedding' },
       { id: 'legacy', label: '兼容旧嵌入配置', model: '', purpose: 'embedding' },
     ] : []),
-    ...(Array.isArray(profiles) ? profiles : []).filter(profile => profilePurpose(profile) === (embedding ? 'embedding' : 'chat')),
+    ...(Array.isArray(profiles) ? profiles : []).filter(profile => profilePurpose(profile) === purpose),
   ]
-  return source.filter(target => embedding
-    ? ['disabled', 'legacy'].includes(target.id) || profilePurpose(target) === 'embedding'
-    : !['disabled', 'legacy'].includes(target.id) && profilePurpose(target) === 'chat')
-    .map(target => ({ ...target, label: target.label || target.name || target.id, model: target.model || '' }))
+  const choices = source.filter(target => {
+    if (decorative) return target.id === 'disabled'
+      || (!['builtin', 'legacy'].includes(target.id) && profilePurpose(target) === 'chat')
+    if (requiresImages) return profilePurpose(target) === 'chat'
+    if (embedding) return ['disabled', 'legacy'].includes(target.id) || profilePurpose(target) === 'embedding'
+    if (!ocr) return !['disabled', 'legacy'].includes(target.id) && profilePurpose(target) === 'chat'
+    return !['disabled', 'builtin', 'legacy'].includes(target.id) && profilePurpose(target) === 'ocr' && target.provider === ocrProvider
+  })
+  if (ocr) choices.unshift({ id: 'disabled', label: '未配置', model: '', purpose: 'ocr' })
+  return choices.map(target => ({ ...target, label: target.label || target.name || target.id, model: target.model || '' }))
 }
 
-export function routingTargetLabel(target) {
-  return target.model ? `${target.label}（${target.model}）` : target.label
+export function routingTargetLabel(target, row) {
+  const name = target.model ? `${target.label}（${target.model}）` : target.label
+  return row?.task === 'decorative' && target.id !== 'disabled' && target.local === false ? `云端 · ${name}` : name
 }
 
 export function canRemoveProfile(profile, profiles) {
-  return profilePurpose(profile) === 'embedding' || chatProfiles(profiles).length > 1
+  return profilePurpose(profile) !== 'chat' || chatProfiles(profiles).length > 1
 }
 
 /** Discovery identifies embedding names heuristically; unmarked names remain usable. */
@@ -62,10 +88,15 @@ export function discoveredModelSelection(models, purpose, currentModel = '') {
 }
 
 export function profileSaveBody(editor) {
+  const purpose = profilePurpose(editor)
   return {
-    name: editor.name.trim(), provider: editor.provider, purpose: profilePurpose(editor), baseUrl: editor.baseUrl.trim(),
+    name: editor.name.trim(), provider: editor.provider, purpose, baseUrl: editor.baseUrl.trim(),
     model: editor.model.trim(), note: String(editor.note || '').trim(),
     apiKey: editor.id ? (editor.apiKey.trim() || '__KEEP__') : editor.apiKey.trim(),
+    ...(purpose === 'chat' && (!editor.id || typeof editor.supportsImages === 'boolean')
+      ? { supportsImages: editor.supportsImages === true } : {}),
+    ...(purpose === 'chat' && editor.supportsImages === true && (!editor.id || typeof editor.jsonPrefill === 'boolean')
+      ? { jsonPrefill: editor.jsonPrefill === true } : {}),
   }
 }
 

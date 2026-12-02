@@ -26,6 +26,24 @@ test('structured OCR formulas stay in candidate mode even when the original crop
   assert.equal(confirmed.needsReview, false)
 })
 
+test('persisted formula agreement is reviewed, while rendering failures and a new local recognition still need review', () => {
+  const block = { type: 'formula', latex: 'x_1', latexStatus: 'recognized', latexMessage: '合成原识别记录；已通过重新识别一致性核对' }
+  const reviewed = extractedFormulaState(block, block.latex, { hasImage: true })
+  assert.equal(reviewed.automatic, true)
+  assert.equal(reviewed.manual, false)
+  assert.equal(reviewed.mainPreview, true)
+  assert.equal(reviewed.originalOpen, false)
+  assert.equal(reviewed.needsReview, false)
+  const invalid = extractedFormulaState({ ...block, latex: '\\frac{x}{' }, '\\frac{x}{', { hasImage: true })
+  assert.equal(invalid.mainPreview, false)
+  assert.equal(invalid.originalOpen, true)
+  assert.equal(invalid.needsReview, true)
+  const draft = extractedFormulaState(block, 'x_2', { baseline: 'x_2', recognition: { status: 'recognized' }, hasImage: true })
+  assert.equal(draft.automatic, false)
+  assert.equal(draft.visual, true)
+  assert.equal(draft.needsReview, true)
+})
+
 test('restored fractions, indexed roots, sub/superscripts and matrices produce MathML', () => {
   for (const latex of [String.raw`\frac{a+b}{\sqrt{x}}`, String.raw`\sqrt[3]{x_1^2}`, String.raw`\sum_{i=1}^{n} x_i`, String.raw`\begin{pmatrix}a&b\\c&d\end{pmatrix}`]) {
     const rendered = renderExtractedMath(latex)

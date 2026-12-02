@@ -4,6 +4,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.dyh.learnhub.service.FileStorageService.CleaningMethod;
+import org.dyh.learnhub.service.FileStorageService.CloudFormulaReviewScan;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -17,16 +19,20 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class DocumentProcessingJobsTest {
+    private static final String SOURCE = "a".repeat(64);
+    private static final String ARTIFACT = "b".repeat(64);
     @TempDir Path work;
     String priorDirectory;
     FileStorageService files;
     VectorIndexService vectors;
+    DocumentBlockRecognitionJobs formulaJobs;
     DocumentProcessingJobs jobs;
     @BeforeEach void setup() {
         priorDirectory=System.getProperty("user.dir"); System.setProperty("user.dir",work.toString());
         files=mock(FileStorageService.class); vectors=mock(VectorIndexService.class);
+        formulaJobs=mock(DocumentBlockRecognitionJobs.class);
         when(vectors.reindexChanged()).thenReturn(Map.of("configured",false,"reason","未配置嵌入，关键词与结构分块可用"));
-        jobs=new DocumentProcessingJobs(files,vectors);
+        jobs=new DocumentProcessingJobs(files,vectors,formulaJobs);
     }
     @AfterEach void cleanup() { jobs.close(); System.setProperty("user.dir",priorDirectory); }
     private Map<String,Object> completed(String id,String kind) throws Exception {
@@ -34,10 +40,91 @@ class DocumentProcessingJobsTest {
         Map<String,Object> state;
         do {
             state=jobs.status(id,kind);
-            if (!List.of("queued","running").contains(state.get("status"))) return state;
+            if (!List.of("queued","running","pausing").contains(state.get("status"))) return state;
             Thread.sleep(10);
         } while(System.nanoTime()<deadline);
         throw new AssertionError("synthetic job did not finish");
+    }
+
+    private static DocumentBlockRecognitionJobs.Status queuedFormulaReview(String version) {
+        return new DocumentBlockRecognitionJobs.Status("synthetic-review", "queued", 0, 1, 0, 0, 0, 0, 0,
+                "cloud_formula_review", null, version, SOURCE, ARTIFACT, null, null);
+    }
+
+    @Test void deepSeekReportsHalfPageRepairWithoutReplayingAnUnfinishedCloudJob() throws Exception {
+        var coverage = Map.of("totalPages", 2, "processedPages", 2, "partial", true);
+        var candidate = Map.of("pipelineVersion", DocumentIngestionService.DEEPSEEK_OCR_PIPELINE_VERSION,
+                "status", "ok", "completedPages", 1, "report", coverage);
+        var repairing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(files.extractInBackground(eq(8L), eq(true), anyBoolean(), any(), eq(false), eq(CleaningMethod.DEEPSEEK_OCR)))
+                .thenAnswer(call -> {
+                    java.util.function.Consumer<DocumentIngestionService.Progress> progress = call.getArgument(3);
+                    progress.accept(new DocumentIngestionService.Progress("repairing", 1, 2, 2));
+                    repairing.countDown();
+                    assertTrue(release.await(3, TimeUnit.SECONDS));
+                    return Map.of("textStatus", "empty", "pendingUpgrade", true, "scanProgress", candidate);
+                });
+
+        String id = jobs.startCleaning(8L, false, false, CleaningMethod.DEEPSEEK_OCR).get("id").toString();
+        try {
+            assertTrue(repairing.await(3, TimeUnit.SECONDS));
+            assertEquals("DeepSeek OCR 正在分区补扫", jobs.status(id, "extraction").get("stage"));
+        } finally { release.countDown(); }
+        var state = completed(id, "extraction");
+        assertEquals("deepseek_ocr", state.get("method"));
+        assertEquals("partial", state.get("status"));
+        assertEquals(true, state.get("pendingUpgrade"));
+        verify(files).extractInBackground(eq(8L), eq(true), eq(false), any(), eq(false), eq(CleaningMethod.DEEPSEEK_OCR));
+        verify(files, never()).extractInBackground(eq(8L), eq(true), eq(true), any(), eq(false), eq(CleaningMethod.DEEPSEEK_OCR));
+        verify(vectors, never()).reindexChanged();
+        verifyNoInteractions(formulaJobs);
+    }
+
+    @Test void completeCloudScanSchedulesTheExactSavedCandidateEvenWhileAwaitingPublication() throws Exception {
+        var queued = queuedFormulaReview("candidate");
+        when(formulaJobs.startAutomaticCloudFormulaReview(8L, "candidate", SOURCE, ARTIFACT)).thenReturn(queued);
+        var scan = Map.of("pipelineVersion", DocumentIngestionService.DEEPSEEK_OCR_PIPELINE_VERSION,
+                "status", "ok", "completedPages", 2, "report", Map.of("totalPages", 2, "processedPages", 2, "partial", false));
+        when(files.extractInBackground(eq(8L), eq(true), eq(false), any(), eq(false), eq(CleaningMethod.DEEPSEEK_OCR)))
+                .thenReturn(Map.of("textStatus", "failed", "pendingUpgrade", true,
+                        "scanProgress", scan, "pendingFormulas",1L,
+                        "cloudFormulaReviewScan", new CloudFormulaReviewScan("candidate", SOURCE, ARTIFACT)));
+
+        var task = jobs.startCleaning(8L, false, false, CleaningMethod.DEEPSEEK_OCR);
+        var id = task.get("id").toString();
+        var state = completed(id, "extraction");
+        assertEquals("partial", state.get("status"));
+        assertEquals(queued, state.get("formulaReview"));
+        assertEquals(queued, jobs.status(id, "extraction").get("formulaReview"));
+        assertEquals(queued, jobs.pause(id, "extraction").get("formulaReview"));
+        assertEquals(queued, jobs.resume(id, "extraction").get("formulaReview"));
+        jobs.close();
+        jobs = new DocumentProcessingJobs(files, vectors, formulaJobs);
+        var saved = (Map<?, ?>) jobs.status(id, "extraction").get("formulaReview");
+        assertEquals("candidate", saved.get("version"));
+        assertEquals(SOURCE, saved.get("sourceRevision"));
+        assertEquals(ARTIFACT, saved.get("artifactRevision"));
+        verify(formulaJobs, times(1)).startAutomaticCloudFormulaReview(8L, "candidate", SOURCE, ARTIFACT);
+        verifyNoInteractions(vectors);
+    }
+
+    @Test void unavailableFormulaFollowUpLeavesTheSavedScanSuccessfulAndUnchangedResumeStartsNothing() throws Exception {
+        when(files.extractInBackground(eq(18L), eq(true), eq(false), any())).thenReturn(
+                Map.of("textStatus", "ok", "extraction", scanSummary(2,2,2,false),
+                        "cloudFormulaReviewScan", new CloudFormulaReviewScan("published", SOURCE, ARTIFACT)));
+        when(formulaJobs.startAutomaticCloudFormulaReview(18L, "published", SOURCE, ARTIFACT))
+                .thenThrow(new IllegalStateException("synthetic enqueue unavailable"));
+        var first = completed(jobs.startStructure(18L, false).get("id").toString(), "structure");
+        assertEquals("completed", first.get("status"));
+        assertFalse(first.containsKey("formulaReview"));
+
+        when(files.extractInBackground(eq(18L), eq(true), eq(true), any())).thenReturn(
+                Map.of("textStatus", "ok", "extraction", scanSummary(2,2,2,false), "noProgress", true));
+        var reused = completed(jobs.startStructure(18L, true).get("id").toString(), "structure");
+        assertEquals("partial", reused.get("status"));
+        assertFalse(reused.containsKey("formulaReview"));
+        verify(formulaJobs, times(1)).startAutomaticCloudFormulaReview(18L, "published", SOURCE, ARTIFACT);
     }
 
     @Test void duplicateMigrationRejoinsAndAFileFailureDoesNotDiscardOtherResults() throws Exception {
@@ -55,7 +142,7 @@ class DocumentProcessingJobsTest {
         assertEquals("partial",state.get("status")); assertEquals(2,state.get("done")); assertEquals(1,state.get("failed"));
         verify(vectors,times(1)).reindexChanged();
         var index=(Map<?,?>)state.get("index"); assertEquals(false,index.get("configured"));
-        jobs.close(); jobs=new DocumentProcessingJobs(files,vectors);
+        jobs.close(); jobs=new DocumentProcessingJobs(files,vectors,formulaJobs);
         assertEquals("partial",jobs.status(id,"migration").get("status"),"progress survives a process restart");
     }
 
@@ -218,7 +305,7 @@ class DocumentProcessingJobsTest {
             assertEquals("running",running.get("status"));
             assertEquals(0,running.get("done"));
             assertEquals(1,running.get("total"));
-            assertEquals("正在抽取第 10 页",running.get("stage"));
+            assertEquals("正在识别第 10 页",running.get("stage"));
             assertEquals(Map.of("stage","extracting","completedPages",9,"totalPages",431,"currentPage",10),running.get("pageProgress"));
             assertEquals(id,jobs.startExtraction(22L,true).get("id"));
             assertThrows(IllegalArgumentException.class,() -> jobs.startExtraction(22L,false));
@@ -235,7 +322,7 @@ class DocumentProcessingJobsTest {
         verify(files).extractInBackground(eq(22L),eq(false),eq(true),any());
         verify(vectors).reindexChanged();
         jobs.close();
-        jobs=new DocumentProcessingJobs(files,vectors);
+        jobs=new DocumentProcessingJobs(files,vectors,formulaJobs);
         assertEquals(finished.get("pageProgress"),jobs.status(id,"extraction").get("pageProgress"));
     }
 
@@ -290,7 +377,7 @@ class DocumentProcessingJobsTest {
     @Test void migrationResumesPersistedScanCandidateAndDoesNotIssueAnExternalMediaRound() throws Exception {
         when(files.markdownCandidates(true,true)).thenReturn(List.of(33L));
         when(files.prefersScan(33L)).thenReturn(true);
-        when(files.hasPendingScan(33L)).thenReturn(true);
+        when(files.hasPendingLocalScan(33L)).thenReturn(true);
         when(files.extractInBackground(eq(33L),eq(true),eq(true),any(),eq(true))).thenReturn(Map.of("textStatus","ok",
                 "extraction",scanSummary(25,25,25,false)));
         var state=completed(jobs.startMigration(true,true).get("id").toString(),"migration");
@@ -304,12 +391,36 @@ class DocumentProcessingJobsTest {
         when(files.markdownCandidates(true,true)).thenReturn(List.of(34L));
         when(files.prefersScan(34L)).thenReturn(true);
         when(files.extractInBackground(eq(34L),eq(true),eq(false),any(),eq(true))).thenReturn(Map.of("textStatus","ok","pendingFormulas",2L,
-                "extraction",scanSummary(1,1,1,false)));
+                "extraction",scanSummary(1,1,1,false),
+                "cloudFormulaReviewScan",new CloudFormulaReviewScan("published", SOURCE, ARTIFACT)));
         var state=completed(jobs.startMigration(true,true).get("id").toString(),"migration");
         assertEquals("partial",state.get("status"));
         assertEquals(1,state.get("partial"));
         assertEquals(2L,((Map<?,?>)((List<?>)state.get("items")).getFirst()).get("pendingFormulas"));
+        assertFalse(((Map<?,?>)((List<?>)state.get("items")).getFirst()).containsKey("formulaReview"));
         verify(files,times(1)).extractInBackground(eq(34L),eq(true),eq(false),any(),eq(true));
+        verifyNoInteractions(formulaJobs);
+    }
+
+    @Test void visionCleaningContinuesWithTheSameEngineAndLeavesCandidatesOutOfTheIndex() throws Exception {
+        var first=Map.of("pipelineVersion",DocumentIngestionService.VISION_PIPELINE_VERSION,"status","ok",
+                "completedPages",1,"report",Map.of("totalPages",2,"processedPages",1,"partial",true));
+        var finished=Map.of("pipelineVersion",DocumentIngestionService.VISION_PIPELINE_VERSION,"status","ok",
+                "completedPages",2,"report",Map.of("totalPages",2,"processedPages",2,"partial",false));
+        when(files.extractInBackground(eq(50L),eq(true),eq(false),any(),eq(true),eq(CleaningMethod.VISION)))
+                .thenReturn(Map.of("textStatus","failed","pendingUpgrade",true,"scanProgress",first));
+        when(files.extractInBackground(eq(50L),eq(true),eq(true),any(),eq(true),eq(CleaningMethod.VISION)))
+                .thenReturn(Map.of("textStatus","failed","pendingUpgrade",true,"scanProgress",finished));
+
+        var task=jobs.startCleaning(50L,false,true,CleaningMethod.VISION);
+        var state=completed(task.get("id").toString(),"extraction");
+        assertEquals("vision",state.get("method"));
+        assertEquals("partial",state.get("status"));
+        assertEquals(true,state.get("pendingUpgrade"));
+        assertEquals(0,state.get("failed"));
+        verify(files).extractInBackground(eq(50L),eq(true),eq(false),any(),eq(true),eq(CleaningMethod.VISION));
+        verify(files).extractInBackground(eq(50L),eq(true),eq(true),any(),eq(true),eq(CleaningMethod.VISION));
+        verifyNoInteractions(vectors);
     }
 
     @Test void forcedOfficeMigrationRequestsLocalScanWithoutForcingExternalMedia() throws Exception {
@@ -423,5 +534,69 @@ class DocumentProcessingJobsTest {
         assertEquals(pages,interrupted.get("pageProgress"));
         verifyNoInteractions(files,vectors);
         assertThrows(IllegalArgumentException.class,()->jobs.status("../invalid","media"));
+    }
+
+    @Test void aQueuedPauseRemovesTheTaskAndPreservesTheOriginalSettingsAcrossRestart() throws Exception {
+        var occupied=new CountDownLatch(1);
+        var release=new CountDownLatch(1);
+        when(files.extractInBackground(eq(51L),eq(false),eq(false),any())).thenAnswer(call -> {
+            occupied.countDown();
+            assertTrue(release.await(3,TimeUnit.SECONDS));
+            return Map.of("textStatus","unsupported");
+        });
+        when(files.extractInBackground(eq(52L),eq(false),eq(false),any(),eq(true),eq(CleaningMethod.OCR)))
+                .thenReturn(Map.of("textStatus","unsupported"));
+        String blocker=jobs.startExtraction(51L,false).get("id").toString();
+        String id;
+        try {
+            assertTrue(occupied.await(3,TimeUnit.SECONDS));
+            id=jobs.startCleaning(52L,false,true,CleaningMethod.OCR).get("id").toString();
+            var paused=jobs.pause(id,"extraction");
+            assertEquals("paused",paused.get("status"));
+            assertEquals(true,paused.get("canResume"));
+            assertEquals(false,paused.get("resumeAfterPause"));
+            assertEquals(id,jobs.startCleaning(52L,false,true,CleaningMethod.OCR).get("id"));
+        } finally { release.countDown(); }
+        assertEquals("completed",completed(blocker,"extraction").get("status"));
+        verify(files,never()).extractInBackground(eq(52L),anyBoolean(),anyBoolean(),any(),anyBoolean(),any());
+        jobs.close();
+        jobs=new DocumentProcessingJobs(files,vectors,formulaJobs);
+
+        assertEquals(List.of(id),jobs.activeCleaningJobs().stream().map(job -> job.get("id")).toList());
+        assertThrows(IllegalArgumentException.class,() -> jobs.startCleaning(52L,false,false,CleaningMethod.DEEPSEEK_OCR));
+        assertEquals(id,jobs.resume(id,"extraction").get("id"));
+        assertEquals("completed",completed(id,"extraction").get("status"));
+        verify(files,times(1)).extractInBackground(eq(52L),eq(false),eq(false),any(),eq(true),eq(CleaningMethod.OCR));
+        assertTrue(jobs.activeCleaningJobs().isEmpty());
+    }
+
+    @Test void deepSeekRunsWhileLocalOcrIsBlockedAndBothWorkersReserveTheirFile() throws Exception {
+        var localStarted=new CountDownLatch(1);
+        var cloudStarted=new CountDownLatch(1);
+        var release=new CountDownLatch(1);
+        when(files.extractInBackground(eq(53L),eq(false),eq(false),any(),eq(false),eq(CleaningMethod.OCR))).thenAnswer(call -> {
+            localStarted.countDown();
+            assertTrue(release.await(3,TimeUnit.SECONDS));
+            return Map.of("textStatus","unsupported");
+        });
+        when(files.extractInBackground(eq(54L),eq(true),eq(false),any(),eq(false),eq(CleaningMethod.DEEPSEEK_OCR))).thenAnswer(call -> {
+            cloudStarted.countDown();
+            assertTrue(release.await(3,TimeUnit.SECONDS));
+            return Map.of("textStatus","unsupported");
+        });
+        String local=jobs.startCleaning(53L,false,false,CleaningMethod.OCR).get("id").toString();
+        String cloud;
+        try {
+            assertTrue(localStarted.await(3,TimeUnit.SECONDS));
+            cloud=jobs.startCleaning(54L,false,false,CleaningMethod.DEEPSEEK_OCR).get("id").toString();
+            assertTrue(cloudStarted.await(2,TimeUnit.SECONDS));
+            assertEquals("running",jobs.status(local,"extraction").get("status"));
+            assertEquals("running",jobs.status(cloud,"extraction").get("status"));
+            assertThrows(IllegalArgumentException.class,() -> jobs.startCleaning(53L,false,false,CleaningMethod.DEEPSEEK_OCR));
+            assertThrows(IllegalArgumentException.class,() -> jobs.startCleaning(54L,false,false,CleaningMethod.OCR));
+            assertEquals(cloud,jobs.startCleaning(54L,false,false,CleaningMethod.DEEPSEEK_OCR).get("id"));
+        } finally { release.countDown(); }
+        assertEquals("completed",completed(local,"extraction").get("status"));
+        assertEquals("completed",completed(cloud,"extraction").get("status"));
     }
 }

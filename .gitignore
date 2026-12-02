@@ -1,9 +1,37 @@
 # ===== 密钥与环境 =====
-# 任何 .env 都只留在本地，绝不提交（密钥写在 backend/.env）
+# 实例密钥写入应用设置或私有环境文件。示例文件使用占位值。
 **/.env
 **/.env.*
+**/*.env
+**/*.env.*
 !**/.env.example
+!**/*.env.example
 *.pem
+*.key
+*.p12
+*.pfx
+
+# ===== 本机模型权重与缓存 =====
+*.gguf
+*.ggml
+*.safetensors
+*.onnx
+*.pdmodel
+*.pdiparams
+*.pdparams
+*.pdopt
+*.pt
+*.pth
+*.ckpt
+*.tflite
+*.traineddata
+**/.paddleocr/
+**/.paddlex/
+**/.cache/huggingface/
+/tools/document-ocr/models/
+/tools/document-ocr/weights/
+/tools/document-structure/models/
+/tools/document-structure/weights/
 
 # ===== Java / Maven =====
 backend/target/

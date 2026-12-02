@@ -8,6 +8,7 @@ import org.dyh.learnhub.entity.KbChunk;
 import org.dyh.learnhub.entity.KbIndexState;
 import org.dyh.learnhub.mapper.KbChunkMapper;
 import org.dyh.learnhub.mapper.KbIndexStateMapper;
+import org.dyh.learnhub.service.vector.MilvusVectorStore;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -55,8 +56,8 @@ public class VectorIndexService {
     private final SettingsService settingsService;
     /** 全量扫描后端（默认）：向量存在 kb_chunk.vec，检索在内存里算余弦 */
     private final org.dyh.learnhub.service.vector.MysqlVectorStore mysqlStore;
-    /** ANN 后端：按 kb.vector_backend 切换，连不上时**自动降级**回上面的全扫 */
-    private final org.dyh.learnhub.service.vector.MilvusVectorStore milvusStore;
+    /** Milvus 支持精确全扫和近似最近邻，服务不可用时回退 MySQL。 */
+    private final MilvusVectorStore milvusStore;
     private final PlatformTransactionManager transactionManager;
     private KnowledgeBaseSettings knowledgeSettings;
     private KnowledgeChunkingService chunkingService;
@@ -70,12 +71,13 @@ public class VectorIndexService {
     private KnowledgeBaseSettings.Config config() {
         return knowledgeSettings == null ? new KnowledgeBaseSettings(settingsService).snapshot() : knowledgeSettings.snapshot();
     }
-    /** 重启或同步失败后先读 MySQL；完整同步成功才信任指定空间和服务的 ANN。 */
-    private record AnnReadiness(String space, String uri) { }
-    private volatile AnnReadiness annReadiness;
+    private record MilvusTarget(String uri, MilvusVectorStore.IndexType indexType) { }
+    private record MilvusReadiness(String space, MilvusTarget destination) { }
+    /** 仅在当前空间、服务与索引类型完整同步后信任 Milvus。 */
+    private volatile MilvusReadiness milvusReadiness;
 
     /**
-     * 向量后端开关：空/`mysql` = 全量扫描（默认）；`milvus` = ANN。
+     * 向量后端开关：空/`mysql` = 全量扫描（默认）；`milvus` = Milvus。
      * <p>为什么必须做成开关：① Milvus 不可用时要有回退路径，否则一次部署失误就是"语义检索整体失效"；
      * ② 两个后端要在同一批评测用例上对比（同一问题、同一模型，只有后端不同），
      * 没有开关就只能靠改代码来回切，测出来的东西说不清是不是别的原因。
@@ -86,27 +88,44 @@ public class VectorIndexService {
      * 当前生效的向量后端。Milvus 配置了但探活失败时**静默降级**为 MySQL 全扫：
      * 语义检索是"锦上添花"的一路，不能因为它挂了就让整个对话失败。
      */
-    private org.dyh.learnhub.service.vector.VectorStore store() {
-        return store(embedder.snapshot());
+    private MilvusTarget milvusTarget(KnowledgeBaseSettings.Config cfg) {
+        return new MilvusTarget(milvusStore.effectiveUri(), MilvusVectorStore.IndexType.fromSetting(cfg.milvusIndexType()));
     }
 
-    private boolean annReadyFor(EmbeddingClient.Snapshot target) {
-        AnnReadiness ready = annReadiness;
+    private boolean milvusSynced(EmbeddingClient.Snapshot target, MilvusTarget destination) {
+        MilvusReadiness ready = milvusReadiness;
         return target != null && target.configured() && ready != null
                 && ready.space().equals(target.spaceFingerprint())
-                && java.util.Objects.equals(ready.uri(), milvusStore.effectiveUri());
+                && ready.destination().equals(destination);
     }
 
-    private org.dyh.learnhub.service.vector.VectorStore store(EmbeddingClient.Snapshot target) {
-        if (!"milvus".equalsIgnoreCase(String.valueOf(settingsService.effective(KEY_VECTOR_BACKEND)).trim())) {
-            return mysqlStore;
+    private boolean milvusCollectionAvailable(EmbeddingClient.Snapshot target, MilvusTarget destination, boolean refresh) {
+        try {
+            return refresh ? milvusStore.collectionAvailable(target.spaceFingerprint(), destination.indexType())
+                    : milvusStore.hasVectors(target.spaceFingerprint(), destination.indexType());
+        } catch (RuntimeException e) {
+            log.warn("Milvus 集合检查失败，转用 MySQL：{}", e.toString());
+            return false;
         }
-        return annReadyFor(target) && milvusStore.healthy() ? milvusStore : mysqlStore;
     }
 
-    /** 当前配置的后端名（不问健康，用于状态展示与写入路径） */
+    private static boolean usesMilvus(KnowledgeBaseSettings.Config cfg) {
+        return "milvus".equals(cfg.vectorBackend());
+    }
+
+    private MilvusTarget queryMilvusTarget() {
+        String backend = settingsService.effective(KEY_VECTOR_BACKEND);
+        if (backend == null || !"milvus".equalsIgnoreCase(backend.trim())) return null;
+        return new MilvusTarget(milvusStore.effectiveUri(),
+                MilvusVectorStore.IndexType.fromSetting(settingsService.effective(KnowledgeBaseSettings.MILVUS_INDEX_TYPE_KEY)));
+    }
+
+    /** 当前可用于查询的后端。 */
     public String configuredBackend() {
-        return store().name();
+        var target = embedder.snapshot();
+        var destination = queryMilvusTarget();
+        return milvusSynced(target, destination) && milvusStore.healthy() && milvusCollectionAvailable(target, destination, false)
+                ? "milvus" : "mysql";
     }
 
     // ------------------------------------------------------------------
@@ -120,24 +139,33 @@ public class VectorIndexService {
      * 一致性问题必须能被看见，否则就是下一个"我说不清为什么少了几条"。
      */
     public Map<String, Object> vectorBackendStatus() {
-        Map<String, Object> o = new LinkedHashMap<>();
-        o.put("configured", String.valueOf(settingsService.effective(KEY_VECTOR_BACKEND)).isBlank()
-                ? "mysql" : settingsService.effective(KEY_VECTOR_BACKEND));
-        o.put("active", configuredBackend());
-        o.put("mysql", mysqlStore.stats());
+        var cfg = config();
+        var destination = milvusTarget(cfg);
         EmbeddingClient.Snapshot target = embedder.snapshot();
+        boolean embeddingConfigured = target != null && target.configured();
+        boolean healthy = milvusStore.healthy();
+        long vecCount = healthy && embeddingConfigured
+                ? milvusStore.vectorCount(target.spaceFingerprint(), destination.indexType()) : -1;
+        boolean synced = milvusSynced(target, destination) && (!healthy || vecCount >= 0);
+        boolean active = usesMilvus(cfg) && synced && healthy;
+        Map<String, Object> o = new LinkedHashMap<>();
+        o.put("configured", cfg.vectorBackend());
+        o.put("active", active ? "milvus" : "mysql");
+        o.put("activeSearchMode", active ? cfg.milvusIndexType() : "flat");
+        o.put("milvusIndexType", cfg.milvusIndexType());
+        o.put("milvusReady", active);
+        o.put("mysql", mysqlStore.stats());
         List<KbChunk> stored = mapper.loadAll();
-        long mysqlChunks = stored.stream().filter(c -> target.configured()
+        long mysqlChunks = stored.stream().filter(c -> embeddingConfigured
                 && target.spaceFingerprint().equals(c.getEmbeddingSpace())).count();
         o.put("mysqlChunks", mysqlChunks);
         o.put("storedChunks", stored.size());
-        o.put("embeddingConfigured", target.configured());
-        o.put("annReady", annReadyFor(target));
+        o.put("embeddingConfigured", embeddingConfigured);
+        o.put("annReady", synced);
         Map<String, Object> mv = new LinkedHashMap<>();
-        mv.put("uri", milvusStore.effectiveUri());
-        boolean healthy = milvusStore.healthy();
+        mv.put("uri", destination.uri());
+        mv.put("indexType", destination.indexType().settingValue());
         mv.put("healthy", healthy);
-        long vecCount = healthy && target.configured() ? milvusStore.vectorCount(target.spaceFingerprint()) : -1;
         mv.put("vectors", vecCount);
         if (!milvusStore.lastError().isBlank()) {
             mv.put("lastError", milvusStore.lastError());
@@ -147,11 +175,11 @@ public class VectorIndexService {
         // （第一版写成 `vecCount < 0 || 相等`，于是"集合还不存在"被显示成"一致"—— 正好是相反的意思。）
         Boolean consistent = !healthy ? null : (vecCount >= 0 && vecCount == mysqlChunks);
         o.put("consistent", consistent);
-        o.put("hint", !target.configured() ? "未配置嵌入模型，关键词检索仍可用"
+        o.put("hint", !embeddingConfigured ? "未配置嵌入模型，关键词检索仍可用"
                 : stored.size() > mysqlChunks ? "存在旧嵌入空间的向量，请先重建索引再同步"
-                : "milvus".equalsIgnoreCase(String.valueOf(settingsService.effective(KEY_VECTOR_BACKEND)).trim())
-                  && !annReadyFor(target) ? "当前使用 MySQL 扫描；完整同步到 Milvus 或全量重建成功后启用 ANN"
-                : !healthy ? "Milvus 不可达：检索会自动降级为 MySQL 全扫"
+                : usesMilvus(cfg) && !healthy ? "Milvus 不可达，当前使用 MySQL 全量扫描"
+                : usesMilvus(cfg) && !synced ? "当前使用 MySQL 全量扫描，完整同步到 Milvus 后启用所选检索方式"
+                : !usesMilvus(cfg) ? "当前使用 MySQL 全量扫描"
                 : Boolean.TRUE.equals(consistent) ? "两个后端向量数一致"
                 : "Milvus 与 MySQL 向量数不一致（Milvus=" + vecCount + "，MySQL=" + mysqlChunks
                   + "）：POST /api/kb/vector/sync 补齐（向量已在 MySQL，无需重新嵌入）");
@@ -168,7 +196,8 @@ public class VectorIndexService {
         long t0 = System.currentTimeMillis();
         EmbeddingClient.Snapshot target = requireTarget();
         String space = target.spaceFingerprint();
-        String annUri = milvusStore.effectiveUri();
+        var destination = milvusTarget(config());
+        var indexType = destination.indexType();
         List<KbChunk> all = mapper.loadAll();
         Map<String, List<org.dyh.learnhub.service.vector.VectorStore.VecItem>> bySource = new LinkedHashMap<>();
         int dim = 0;
@@ -187,30 +216,32 @@ public class VectorIndexService {
         }
         if (!all.isEmpty() && bySource.isEmpty())
             throw new IllegalStateException("没有当前嵌入空间的向量，请先重建索引");
-        annReadiness = null;
         assertCurrent(target);
-        milvusStore.clear(space);
+        assertMilvusTarget(destination);
+        milvusReadiness = null;
+        milvusStore.clear(space, indexType);
         if (dim > 0) {
-            milvusStore.ensure(space, dim);
+            milvusStore.ensure(space, dim, indexType);
         }
         int chunks = 0;
         for (Map.Entry<String, List<org.dyh.learnhub.service.vector.VectorStore.VecItem>> e : bySource.entrySet()) {
             int cut = e.getKey().indexOf('#');
             String type = e.getKey().substring(0, cut);
             Long id = Long.parseLong(e.getKey().substring(cut + 1));
-            milvusStore.replaceSource(space, type, id, e.getValue());
+            milvusStore.replaceSource(space, type, id, e.getValue(), indexType);
             chunks += e.getValue().size();
         }
         Map<String, Object> o = new LinkedHashMap<>();
+        o.put("milvus", milvusStore.stats(indexType));
         assertCurrent(target);
-        assertAnnUri(annUri);
-        annReadiness = new AnnReadiness(space, annUri);
+        assertMilvusTarget(destination);
+        milvusReadiness = new MilvusReadiness(space, destination);
         o.put("model", target.model());
         o.put("embeddingSpace", space);
         o.put("sources", bySource.size());
         o.put("chunks", chunks);
         o.put("ms", System.currentTimeMillis() - t0);
-        o.put("milvus", milvusStore.stats());
+        o.put("milvusIndexType", indexType.settingValue());
         return o;
     }
 
@@ -324,7 +355,7 @@ public class VectorIndexService {
             validatePrepared(prepared);
             assertCurrent(target, contextual, cfg);
             job.stage = "替换索引";
-            annReadiness = null;
+            milvusReadiness = null;
             try {
                 new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
                     assertCurrent(target, contextual, cfg);
@@ -336,7 +367,7 @@ public class VectorIndexService {
             } finally {
                 invalidateCache();
             }
-            publishPrepared(prepared, target, true, null);
+            publishPrepared(prepared, List.of(), target, true, null);
             job.stage = sources.isEmpty() ? "没有可索引的内容" : "完成";
             job.status = "done";
         } catch (Exception e) {
@@ -444,47 +475,42 @@ public class VectorIndexService {
         upsertState(source, prepared.rows().size(), target, contextual, cfg);
     }
 
-    private void assertAnnUri(String expected) {
-        if (!java.util.Objects.equals(expected, milvusStore.effectiveUri()))
-            throw new IllegalStateException("Milvus 服务地址已改变，请重新完整同步索引");
+    private void assertMilvusTarget(MilvusTarget expected) {
+        if (!expected.equals(milvusTarget(config())))
+            throw new IllegalStateException("Milvus 服务地址或检索方式已改变，请重新同步已有向量");
     }
 
-    private void publishPrepared(List<PreparedSource> prepared, EmbeddingClient.Snapshot target,
-                                 boolean clear, AnnReadiness previouslyReady) {
+    private void publishPrepared(List<PreparedSource> prepared, List<KbIndexState> removed,
+                                 EmbeddingClient.Snapshot target, boolean clear, MilvusReadiness previouslyReady) {
+        var cfg = config();
+        if (!usesMilvus(cfg)) return;
+        var destination = milvusTarget(cfg);
+        var indexType = destination.indexType();
+        String space = target.spaceFingerprint();
         try {
-            String annUri = milvusStore.effectiveUri();
-            org.dyh.learnhub.service.vector.VectorStore backend = storeForWrite();
-            if (clear) backend.clear(target.spaceFingerprint());
+            assertMilvusTarget(destination);
+            if (clear) milvusStore.clear(space, indexType);
+            // 删除被移除来源的 Milvus 向量，新旧嵌入空间相互隔离。
+            for (KbIndexState state : removed) {
+                if (state.getEmbeddingSpace() != null)
+                    milvusStore.deleteSource(state.getEmbeddingSpace(), state.getSourceType(), state.getSourceId(), indexType);
+            }
             for (PreparedSource source : prepared) {
                 List<org.dyh.learnhub.service.vector.VectorStore.VecItem> items = source.rows().stream()
                         .map(row -> new org.dyh.learnhub.service.vector.VectorStore.VecItem(
                                 row.getId(), row.getSeq(), EmbeddingClient.toVector(row.getVec()))).toList();
-                backend.replaceSource(target.spaceFingerprint(), source.source().type(), source.source().id(), items);
+                milvusStore.replaceSource(space, source.source().type(), source.source().id(), items, indexType);
             }
-            if (backend == milvusStore) {
-                assertAnnUri(annUri);
-                // 局部成功只能保持此前同空间、同服务的完整状态，不能修复更早的失败。
-                if (clear || (previouslyReady != null
-                        && previouslyReady.space().equals(target.spaceFingerprint())
-                        && java.util.Objects.equals(previouslyReady.uri(), annUri)))
-                    annReadiness = new AnnReadiness(target.spaceFingerprint(), annUri);
-            }
+            assertCurrent(target);
+            assertMilvusTarget(destination);
+            // 局部成功只能保持同一个目标的完整状态。
+            var published = new MilvusReadiness(space, destination);
+            if (clear || published.equals(previouslyReady)) milvusReadiness = published;
         } catch (Exception e) {
-            annReadiness = null;
+            milvusReadiness = null;
             milvusStore.markUnhealthy("向量同步失败，可通过 /api/kb/vector/sync 补齐");
             log.warn("向量后端同步失败，检索使用 MySQL：{}", e.toString());
         }
-    }
-
-    /**
-     * 写入用的后端：按**配置**选择，不因为健康检查失败就改写 MySQL 表之外的东西。
-     * <p>注意 MySQL 的向量行**永远**都会写（见上），所以这里选 Milvus 失败也不丢数据。
-     */
-    private org.dyh.learnhub.service.vector.VectorStore storeForWrite() {
-        if (!"milvus".equalsIgnoreCase(String.valueOf(settingsService.effective(KEY_VECTOR_BACKEND)).trim())) {
-            return mysqlStore;
-        }
-        return milvusStore;
     }
 
     /** 记录/更新该来源已索引内容的指纹（增量索引靠它判断"变了没有"） */
@@ -587,8 +613,8 @@ public class VectorIndexService {
         }
         assertCurrent(target, contextual, cfg);
         if (!prepared.isEmpty() || !removed.isEmpty()) {
-            AnnReadiness previouslyReady = annReadiness;
-            annReadiness = null;
+            MilvusReadiness previouslyReady = milvusReadiness;
+            milvusReadiness = null;
             try {
                 new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
                     assertCurrent(target, contextual, cfg);
@@ -602,15 +628,7 @@ public class VectorIndexService {
             } finally {
                 invalidateCache();
             }
-            // 删去当前空间的孤儿；其它历史空间也会在 MySQL 回查时被严格排除。
-            try {
-                for (KbIndexState state : removed) if (state.getEmbeddingSpace() != null)
-                    storeForWrite().deleteSource(state.getEmbeddingSpace(), state.getSourceType(), state.getSourceId());
-                publishPrepared(prepared, target, false, previouslyReady);
-            } catch (Exception e) {
-                annReadiness = null;
-                milvusStore.markUnhealthy("向量同步失败，可通过 /api/kb/vector/sync 补齐");
-            }
+            publishPrepared(prepared, removed, target, false, previouslyReady);
         }
         result.put("sources", sources.size());
         result.put("reindexed", prepared.size());
@@ -816,16 +834,11 @@ public class VectorIndexService {
             log.warn("读取向量索引失败，本轮无语义召回：{}", e.toString());
             return List.of();
         }
-        // 没有任何向量就别调嵌入了（"还没建索引"与"Milvus 刚清空"都会走到这里）。
-        // 注意：探活失败时会走 MySQL，所以这个判断要问**当前生效的那个后端**。
-        org.dyh.learnhub.service.vector.VectorStore active = store(target);
-        try {
-            if (!active.hasVectors(target.spaceFingerprint())) active = mysqlStore;
-            if (!active.hasVectors(target.spaceFingerprint())) return List.of();
-        } catch (Exception e) {
-            log.warn("向量后端（{}）状态检查失败，转用 MySQL：{}", active.name(), e.toString());
-            active = mysqlStore;
-        }
+        // 捕获本轮索引方式，避免在嵌入调用期间换用尚未同步的集合。
+        var destination = queryMilvusTarget();
+        String space = target.spaceFingerprint();
+        boolean useMilvus = milvusSynced(target, destination) && milvusStore.healthy()
+                && milvusCollectionAvailable(target, destination, false);
         float[] qv;
         try {
             qv = cfg.embeddingInputChars() == 6000 ? embedder.embed(target, query)
@@ -839,26 +852,29 @@ public class VectorIndexService {
         if (qv == null) {
             return List.of();
         }
-        // 候选由后端给（MySQL 全扫 / Milvus ANN），阈值与相对带在这里统一施加 ——
-        // 放在这里而不是各后端里，是为了保证"换后端不改变命中口径"（否则同一个问题换后端结果不同，
-        // 是最难定位的那类 bug）。ANN 需要比 topK 更大的池子，因为相对带还会筛掉一批。
+        // 两种 Milvus 索引都先返回候选池，再使用统一的阈值、相对分差和来源去重。
         List<org.dyh.learnhub.service.vector.VectorStore.VecHit> candidates;
+        int pool = Math.max(topK * cfg.vectorPoolMultiplier(), cfg.vectorPoolMin());
+        if (useMilvus) {
+            useMilvus = destination.equals(queryMilvusTarget()) && milvusSynced(target, destination);
+        }
         try {
-            candidates = active.search(target.spaceFingerprint(), qv, Math.max(topK * cfg.vectorPoolMultiplier(), cfg.vectorPoolMin()));
-            if (active == milvusStore && candidates.isEmpty())
-                candidates = mysqlStore.search(target.spaceFingerprint(), qv, Integer.MAX_VALUE);
-            // Stale ANN neighbors must not consume the bounded pool ahead of valid sources.
-            if (active == milvusStore && freshKeys != null && candidates.stream().anyMatch(c ->
-                    !freshKeys.contains(c.sourceType() + ":" + c.sourceId() + ":" + c.seq())))
-                candidates = mysqlStore.search(target.spaceFingerprint(), qv, Integer.MAX_VALUE);
+            if (useMilvus) {
+                candidates = milvusStore.search(space, qv, pool, destination.indexType());
+                // 过期候选不能占用有限的候选池，排挤仍然有效的来源。
+                if (candidates.isEmpty() || (freshKeys != null && candidates.stream().anyMatch(c ->
+                        !freshKeys.contains(c.sourceType() + ":" + c.sourceId() + ":" + c.seq()))))
+                    candidates = mysqlStore.search(space, qv, Integer.MAX_VALUE);
+            } else {
+                candidates = mysqlStore.search(space, qv, pool);
+            }
         } catch (Exception e) {
-            log.warn("向量后端（{}）检索失败，本轮退化为 MySQL 全扫：{}", configuredBackend(), e.toString());
-            // 立刻标记不可用：否则 Milvus 真的挂了之后，每轮对话都要先等一次连接超时才降级
-            if (active == milvusStore) {
+            log.warn("向量检索（{}）失败：{}", useMilvus ? "milvus" : "mysql", e.toString());
+            if (useMilvus) {
                 milvusStore.markUnhealthy(e.getMessage());
             }
             try {
-                candidates = mysqlStore.search(target.spaceFingerprint(), qv, Integer.MAX_VALUE);
+                candidates = mysqlStore.search(space, qv, Integer.MAX_VALUE);
             } catch (Exception e2) {
                 log.warn("回退检索也失败（本轮无语义召回）：{}", e2.toString());
                 return List.of();
@@ -1009,14 +1025,23 @@ public class VectorIndexService {
         result.put("compatibleChunks", compatible);
         result.put("legacyChunks", legacy);
         result.put("embeddingChanged", changed);
-        result.put("annReady", annReadyFor(target));
+        var destination = usesMilvus(cfg) ? milvusTarget(cfg) : null;
+        boolean healthy = destination != null && milvusStore.healthy();
+        boolean synced = milvusSynced(target, destination)
+                && (!healthy || milvusCollectionAvailable(target, destination, true));
+        boolean milvusReady = synced && healthy;
+        result.put("annReady", synced);
+        result.put("milvusReady", milvusReady);
+        if (destination != null) result.put("milvusHealthy", healthy);
         result.put("reason", !configured ? (target == null ? "未配置嵌入模型，关键词检索仍可用" : target.reason())
                 : changed ? "嵌入空间已改变或存在旧索引，请手动重建；自动增量已暂停" : target.reason());
         result.put("stale", stale);
         result.put("sourceLatestChange", mapper.sourceLatestChange());
         result.put("indexedAt", mapper.indexedAt());
-        String backend = settingsService.effective(KEY_VECTOR_BACKEND);
-        result.put("vectorBackend", backend == null || backend.isBlank() ? "mysql" : backend);
+        result.put("vectorBackend", cfg.vectorBackend());
+        result.put("milvusIndexType", cfg.milvusIndexType());
+        result.put("activeVectorBackend", milvusReady ? "milvus" : "mysql");
+        result.put("activeVectorSearchMode", milvusReady ? cfg.milvusIndexType() : "flat");
         return result;
     }
 

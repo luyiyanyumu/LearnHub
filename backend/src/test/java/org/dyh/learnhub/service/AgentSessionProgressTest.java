@@ -1,6 +1,7 @@
 package org.dyh.learnhub.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
@@ -42,6 +43,39 @@ class AgentSessionProgressTest {
         assertEquals(List.of("读取原文", "已确认写入"), messages.get(1).get("events"));
         assertEquals(120L, messages.get(1).get("elapsedMs"));
         assertEquals("completed", rows(messages.get(1)).getFirst().get("status"));
+        assertFalse(messages.get(1).containsKey("grounding"));
+    }
+
+    @Test void groundingSummaryRestoresOntoItsAnswerWithOnlyDisplayFields() throws Exception {
+        var snapshot = json.readValue(snapshot("completed"), ObjectNode.class);
+        var grounding = snapshot.putObject("grounding");
+        grounding.put("checked", true).put("grounded", false).put("evidenceChars", 9000)
+                .put("note", "已核对 3/3 批原文").put("rawVerifierOutput", "synthetic-hidden");
+        grounding.putArray("unsupported").add("待核对的合成断言");
+        when(events.selectList(any())).thenReturn(List.of(event("user", "合成问题"), event("assistant", "合成回答"),
+                event("progress", json.writeValueAsString(snapshot)), event("user", "合成下一个问题"),
+                event("assistant", "合成第二个回答")));
+
+        var messages = sessions.messagesForDisplay("synthetic-session");
+
+        assertEquals(Map.of("checked", true, "grounded", false, "unsupported", List.of("待核对的合成断言"),
+                "note", "已核对 3/3 批原文", "evidenceChars", 9000L), messages.get(1).get("grounding"));
+        assertFalse(messages.get(3).containsKey("grounding"));
+    }
+
+    @Test void malformedGroundingSummaryDoesNotHideTheSavedProgress() throws Exception {
+        var snapshot = json.readValue(snapshot("completed"), ObjectNode.class);
+        var grounding = snapshot.putObject("grounding");
+        grounding.put("checked", true).put("grounded", true).put("evidenceChars", 9000)
+                .put("note", "合成核对说明");
+        grounding.putArray("unsupported").add(42);
+        when(events.selectList(any())).thenReturn(List.of(event("user", "合成问题"), event("assistant", "合成回答"),
+                event("progress", json.writeValueAsString(snapshot))));
+
+        var answer = sessions.messagesForDisplay("synthetic-session").get(1);
+
+        assertEquals("completed", rows(answer).getFirst().get("status"));
+        assertFalse(answer.containsKey("grounding"));
     }
 
     @Test @SuppressWarnings("unchecked") void replyOptionsRecoverOnTheirOwnAnswerAndKeepApplicationBoundNote() throws Exception {

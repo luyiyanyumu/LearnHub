@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.dyh.learnhub.service.vector.MilvusVectorStore.IndexType.ANN;
+import static org.dyh.learnhub.service.vector.MilvusVectorStore.IndexType.FLAT;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -42,6 +44,8 @@ class VectorIndexSpaceTest {
         when(mysql.name()).thenReturn("mysql"); when(milvus.name()).thenReturn("milvus");
         when(milvus.effectiveUri()).thenReturn("http://milvus.test");
         when(milvus.lastError()).thenReturn("");
+        when(milvus.hasVectors(anyString(), any())).thenReturn(true);
+        when(milvus.collectionAvailable(anyString(), any())).thenReturn(true);
         when(chunks.allNotes()).thenReturn(List.of(source(1)));
         when(chunks.allRefs()).thenReturn(List.of()); when(chunks.allFiles()).thenReturn(List.of());
         when(chunks.loadAll()).thenReturn(List.of()); when(states.selectList(null)).thenReturn(List.of());
@@ -148,7 +152,7 @@ class VectorIndexSpaceTest {
         when(chunks.insert(any(KbChunk.class))).thenThrow(new IllegalStateException("database write failed"));
         assertEquals("failed", rebuild().status);
         verify(transactions).rollback(any()); verify(transactions, never()).commit(any());
-        verify(milvus, never()).replaceSource(anyString(), anyString(), anyLong(), anyList());
+        verify(milvus, never()).replaceSource(anyString(), anyString(), anyLong(), anyList(), any());
     }
 
     @Test void statusMarksLegacyVectorsStaleWithoutProbingModel() {
@@ -165,12 +169,12 @@ class VectorIndexSpaceTest {
 
     @Test void searchCapturesOneSpaceAndFallsBackFromEmptyAnnUsingThatSpace() {
         syncAnn();
-        when(milvus.healthy()).thenReturn(true); when(milvus.hasVectors(a.spaceFingerprint())).thenReturn(true);
+        when(milvus.healthy()).thenReturn(true); when(milvus.hasVectors(a.spaceFingerprint(), ANN)).thenReturn(true);
         when(mysql.hasVectors(a.spaceFingerprint())).thenReturn(true);
         when(embedder.embed(a, "问题")).thenAnswer(inv -> {
             when(embedder.snapshot()).thenReturn(b); return new float[]{1, 0};
         });
-        when(milvus.search(eq(a.spaceFingerprint()), any(float[].class), anyInt())).thenReturn(List.of());
+        when(milvus.search(eq(a.spaceFingerprint()), any(float[].class), anyInt(), eq(ANN))).thenReturn(List.of());
         when(mysql.search(eq(a.spaceFingerprint()), any(float[].class), anyInt())).thenReturn(List.of(
                 new VectorStore.VecHit(1, "note", 1L, 0, "标题", "", "正文", .9)));
         assertEquals(1, service.search("问题", 6).size());
@@ -191,10 +195,10 @@ class VectorIndexSpaceTest {
 
     @Test void staleAnnCandidatesTriggerAnUnboundedFreshMysqlFallback() {
         syncAnn();
-        when(milvus.hasVectors(a.spaceFingerprint())).thenReturn(true);
+        when(milvus.hasVectors(a.spaceFingerprint(), ANN)).thenReturn(true);
         when(mysql.hasVectors(a.spaceFingerprint())).thenReturn(true);
         when(embedder.embed(a, "问题")).thenReturn(new float[]{1, 0});
-        when(milvus.search(eq(a.spaceFingerprint()), any(float[].class), anyInt())).thenReturn(List.of(
+        when(milvus.search(eq(a.spaceFingerprint()), any(float[].class), anyInt(), eq(ANN))).thenReturn(List.of(
                 new VectorStore.VecHit(1, "note", 1L, 0, "过期主题", "", "过期正文", .99)));
         when(mysql.search(eq(a.spaceFingerprint()), any(float[].class), eq(Integer.MAX_VALUE))).thenReturn(List.of(
                 new VectorStore.VecHit(2, "file", 2L, 0, "当前主题", "", "有效证据", .70)));
@@ -236,7 +240,7 @@ class VectorIndexSpaceTest {
     @Test void failedAnnSourceThenAnotherPartialSuccessCannotRecoverReadiness() {
         syncAnn();
         doThrow(new IllegalStateException("mock ANN insert failure")).when(milvus)
-                .replaceSource(eq(a.spaceFingerprint()), eq("note"), eq(1L), anyList());
+                .replaceSource(eq(a.spaceFingerprint()), eq("note"), eq(1L), anyList(), eq(ANN));
         assertEquals(1, service.reindexChanged().get("reindexed"));
         assertEquals(false, service.vectorBackendStatus().get("annReady"));
         when(chunks.allNotes()).thenReturn(List.of(source(1), source(2)));
@@ -244,11 +248,11 @@ class VectorIndexSpaceTest {
         assertEquals(1, service.reindexChanged().get("reindexed"));
         assertEquals(false, service.vectorBackendStatus().get("annReady"));
         assertEquals("mysql", service.vectorBackendStatus().get("active"));
-        doNothing().when(milvus).replaceSource(anyString(), anyString(), anyLong(), anyList());
+        doNothing().when(milvus).replaceSource(anyString(), anyString(), anyLong(), anyList(), eq(ANN));
         when(chunks.loadAll()).thenReturn(List.of(storedRow(1), storedRow(2)));
         service.syncToMilvus();
         assertEquals(true, service.vectorBackendStatus().get("annReady"));
-        verify(milvus, times(2)).clear(a.spaceFingerprint());
+        verify(milvus, times(2)).clear(a.spaceFingerprint(), ANN);
     }
 
     @Test void successfulPartialUpdatePreservesAlreadyCompleteAnn() {
@@ -267,10 +271,71 @@ class VectorIndexSpaceTest {
 
     @Test void failedFullAnnRebuildKeepsMysqlActiveAfterDatabaseCommit() throws Exception {
         syncAnn();
-        doThrow(new IllegalStateException("mock ANN clear failure")).when(milvus).clear(a.spaceFingerprint());
+        doThrow(new IllegalStateException("mock ANN clear failure")).when(milvus).clear(a.spaceFingerprint(), ANN);
         assertEquals("done", rebuild().status);
         assertEquals(false, service.vectorBackendStatus().get("annReady"));
         assertEquals("mysql", service.vectorBackendStatus().get("active"));
         verify(transactions).commit(any());
+    }
+
+    @Test void switchingToFlatUsesMysqlUntilExistingEmbeddingsAreFullyCopied() {
+        syncAnn();
+        when(settings.effective(KnowledgeBaseSettings.MILVUS_INDEX_TYPE_KEY)).thenReturn("flat");
+        var pending = service.status();
+        assertEquals("milvus", pending.get("vectorBackend"));
+        assertEquals("flat", pending.get("milvusIndexType"));
+        assertEquals("mysql", pending.get("activeVectorBackend"));
+        assertEquals(false, pending.get("milvusReady"));
+
+        assertEquals(1, service.reindexChanged().get("reindexed"));
+        assertEquals(false, service.vectorBackendStatus().get("annReady"));
+        reset(embedder);
+        when(embedder.snapshot()).thenReturn(a);
+        assertEquals("flat", service.syncToMilvus().get("milvusIndexType"));
+        verify(milvus).ensure(a.spaceFingerprint(), 2, FLAT);
+        verify(milvus, times(2)).replaceSource(eq(a.spaceFingerprint()), eq("note"), eq(1L), anyList(), eq(FLAT));
+        verify(embedder, never()).embedAll(any(EmbeddingClient.Snapshot.class), anyList());
+
+        var active = service.status();
+        assertEquals("milvus", active.get("activeVectorBackend"));
+        assertEquals("flat", active.get("activeVectorSearchMode"));
+        assertEquals(true, active.get("milvusReady"));
+        when(mysql.hasVectors(a.spaceFingerprint())).thenReturn(true);
+        when(milvus.hasVectors(a.spaceFingerprint(), FLAT)).thenReturn(true);
+        when(embedder.embed(a, "问题")).thenReturn(new float[]{1, 0});
+        when(milvus.search(eq(a.spaceFingerprint()), any(float[].class), anyInt(), eq(FLAT))).thenReturn(List.of(
+                new VectorStore.VecHit(1, "note", 1L, 0, "标题", "", "正文", .9)));
+        assertEquals("正文", service.search("问题", 6).getFirst().text());
+        verify(milvus, never()).search(anyString(), any(float[].class), anyInt(), eq(ANN));
+    }
+
+    @Test void modeChangeDuringSyncCannotMarkTheNewIndexReady() {
+        when(settings.effective(VectorIndexService.KEY_VECTOR_BACKEND)).thenReturn("milvus");
+        when(settings.effective(KnowledgeBaseSettings.MILVUS_INDEX_TYPE_KEY)).thenReturn("flat");
+        when(chunks.loadAll()).thenReturn(List.of(storedRow(1)));
+        when(milvus.healthy()).thenReturn(true);
+        doAnswer(invocation -> {
+            when(settings.effective(KnowledgeBaseSettings.MILVUS_INDEX_TYPE_KEY)).thenReturn("ann");
+            return null;
+        }).when(milvus).replaceSource(eq(a.spaceFingerprint()), eq("note"), eq(1L), anyList(), eq(FLAT));
+        assertThrows(IllegalStateException.class, service::syncToMilvus);
+        assertEquals("mysql", service.vectorBackendStatus().get("active"));
+        verify(milvus, never()).clear(a.spaceFingerprint(), ANN);
+    }
+
+    @Test void missingMilvusCollectionShowsMysqlFallbackAndNeedsSync() {
+        syncAnn();
+        when(milvus.hasVectors(a.spaceFingerprint(), ANN)).thenReturn(false);
+        when(milvus.collectionAvailable(a.spaceFingerprint(), ANN)).thenReturn(false);
+        when(milvus.vectorCount(a.spaceFingerprint(), ANN)).thenReturn(-1L);
+        var status = service.status();
+        assertEquals(true, status.get("milvusHealthy"));
+        assertEquals(false, status.get("annReady"));
+        assertEquals(false, status.get("milvusReady"));
+        assertEquals("mysql", status.get("activeVectorBackend"));
+        var backend = service.vectorBackendStatus();
+        assertEquals(false, backend.get("annReady"));
+        assertEquals("mysql", backend.get("active"));
+        assertEquals("mysql", service.configuredBackend());
     }
 }

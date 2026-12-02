@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -15,6 +16,7 @@ import java.util.Objects;
 @Slf4j
 @Service
 public class KnowledgeBaseSettings {
+    public static final String MILVUS_INDEX_TYPE_KEY = "kb.milvus_index_type";
     private final SettingsService settings;
     public KnowledgeBaseSettings(SettingsService settings) { this.settings = settings; }
 
@@ -42,7 +44,8 @@ public class KnowledgeBaseSettings {
             new Field("vectorEnabled", "ai.vector_enabled", "启用向量检索", "retrieval", "boolean", true, null, null, null, false, "关闭后继续使用词面检索。", List.of()),
             new Field("contextualEmbed", "kb.contextual_embed", "嵌入包含标题与小节", "index", "boolean", true, null, null, null, true, "为片段前置来源标题和所属小节。", List.of()),
             new Field("autoIndex", "kb.auto_index", "自动维护索引", "index", "boolean", true, null, null, null, false, "内容变化后增量更新；自动维护开启时，嵌入空间改变也会排队重建。", List.of()),
-            new Field("vectorBackend", "kb.vector_backend", "向量检索后端", "index", "select", "mysql", null, null, null, false, "Milvus 不可用时回退 MySQL；切换后需完整同步。", List.of(Map.of("label", "MySQL 扫描", "value", "mysql"), Map.of("label", "Milvus ANN", "value", "milvus"))),
+            new Field("vectorBackend", "kb.vector_backend", "向量检索后端", "index", "select", "mysql", null, null, null, false, "MySQL 使用全量扫描。Milvus 同步完成前或服务不可用时，查询继续使用 MySQL。", List.of(Map.of("label", "MySQL（全量扫描）", "value", "mysql"), Map.of("label", "Milvus", "value", "milvus"))),
+            new Field("milvusIndexType", MILVUS_INDEX_TYPE_KEY, "Milvus 检索方式", "index", "select", "ann", null, null, null, false, "全量扫描逐条计算余弦相似度。近似最近邻使用索引加速查询。切换后同步已有向量即可。", List.of(Map.of("label", "精确全量扫描（FLAT）", "value", "flat"), Map.of("label", "近似最近邻（ANN）", "value", "ann"))),
             new Field("milvusUri", "kb.milvus_uri", "Milvus 服务地址", "index", "text", "http://127.0.0.1:19530", null, null, null, false, "使用已保存的认证配置；修改地址后需完整同步。", List.of()),
             new Field("rerankEnabled", "kb.rerank", "启用候选重排", "rerank", "boolean", false, null, null, null, false, "按照候选对回答问题的用处重新排序。", List.of()),
             new Field("rerankBackend", "kb.rerank_backend", "重排后端", "rerank", "select", "llm", null, null, null, false, "Cross-Encoder 不可用时回退对话模型。", List.of(Map.of("label", "对话模型", "value", "llm"), Map.of("label", "Cross-Encoder", "value", "cross"))),
@@ -60,8 +63,8 @@ public class KnowledgeBaseSettings {
             new Field("vectorSourcePriority", "kb.vector_source_priority", "向量每来源优先片段数", "retrieval", "number", 1, 1, 12, 1, false, "向量召回先给每来源最佳片段机会，再按相关度补入其余片段。", List.of()),
             new Field("vectorMinScore", "kb.vector_min_score", "向量最低相似度", "retrieval", "number", 0.45, 0, 1, 0.01, false, "低于该余弦相似度的候选被排除。", List.of()),
             new Field("vectorScoreGap", "kb.vector_score_gap", "向量相对分差", "retrieval", "number", 0.08, 0, 1, 0.01, false, "只保留与最高分相差不超过此值的候选。", List.of()),
-            new Field("vectorPoolMultiplier", "kb.vector_pool_multiplier", "ANN 候选倍数", "retrieval", "number", 4, 1, 16, 1, false, "ANN 请求池为候选上限乘倍数或最小池的较大值。", List.of()),
-            new Field("vectorPoolMin", "kb.vector_pool_min", "ANN 最小候选池", "retrieval", "number", 64, 1, 2048, 1, false, "保证后续阈值筛选前有足够候选。", List.of()),
+            new Field("vectorPoolMultiplier", "kb.vector_pool_multiplier", "Milvus 候选倍数", "retrieval", "number", 4, 1, 16, 1, false, "Milvus 返回的候选数取候选上限乘倍数与最小候选数中的较大值。", List.of()),
+            new Field("vectorPoolMin", "kb.vector_pool_min", "Milvus 最小候选池", "retrieval", "number", 64, 1, 2048, 1, false, "保证后续阈值筛选和来源去重前有足够候选。", List.of()),
             new Field("maxPassages", "kb.max_passages", "最多注入原文数", "context", "number", 8, 1, 24, 1, false, "不得超过候选上限；同小节扩展不增加原文条目。", List.of()),
             new Field("totalChars", "kb.total_chars", "总上下文预算", "context", "number", 7000, 1000, 64000, 100, false, "包含说明、标签、分隔符、原文、Wiki 和图谱。", List.of()),
             new Field("passageChars", "kb.passage_chars", "单段原文上限", "context", "number", 1200, 128, 16000, 100, false, "超出时取问题相关原文摘录，不得超过总预算。", List.of()),
@@ -109,6 +112,7 @@ public class KnowledgeBaseSettings {
         public boolean contextualEmbed() { return (Boolean) values.get("contextualEmbed"); }
         public boolean autoIndex() { return (Boolean) values.get("autoIndex"); }
         public String vectorBackend() { return (String) values.get("vectorBackend"); }
+        public String milvusIndexType() { return (String) values.getOrDefault("milvusIndexType", "ann"); }
         public String milvusUri() { return (String) values.get("milvusUri"); }
         public boolean rerankEnabled() { return (Boolean) values.get("rerankEnabled"); }
         public String rerankBackend() { return (String) values.get("rerankBackend"); }
@@ -210,9 +214,11 @@ public class KnowledgeBaseSettings {
             return number;
         }
         if ("select".equals(f.type())) {
-            if (f.options().stream().noneMatch(option -> option.get("value").equals(raw)))
+            String choice = "vectorBackend".equals(f.key()) || "milvusIndexType".equals(f.key())
+                    ? raw.toLowerCase(Locale.ROOT) : raw;
+            if (f.options().stream().noneMatch(option -> option.get("value").equals(choice)))
                 throw new IllegalArgumentException(f.label() + "选项无效");
-            return raw;
+            return choice;
         }
         if (!(value instanceof String) || raw.length() > 2048)
             throw new IllegalArgumentException(f.label() + "须为有效地址");
@@ -252,14 +258,15 @@ public class KnowledgeBaseSettings {
                     ? null : encode(next.values().get(key)));
             if (!Objects.equals(current.values().get(key), next.values().get(key))) {
                 if (f.requiresRebuild()) rebuild.add(key);
-                if (List.of("vectorBackend", "milvusUri").contains(key)) sync = true;
+                if (List.of("vectorBackend", "milvusIndexType", "milvusUri").contains(key)) sync = true;
             }
         }
         settings.updateAll(writes);
         Map<String, Object> out = describe();
         out.put("values", next.values()); out.put("needsRebuild", !rebuild.isEmpty());
         out.put("rebuildFields", List.copyOf(rebuild));
-        out.put("indexImpact", Map.of("requiresRebuild", !rebuild.isEmpty(), "fields", List.copyOf(rebuild), "requiresSync", sync));
+        out.put("indexImpact", Map.of("requiresRebuild", !rebuild.isEmpty(), "fields", List.copyOf(rebuild),
+                "requiresSync", sync && "milvus".equals(next.vectorBackend())));
         return out;
     }
 }

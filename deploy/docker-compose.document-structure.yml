@@ -2,8 +2,6 @@ services:
   backend:
     # Leave host memory for the scanner; JAVA_OPTS uses this cgroup limit for heap sizing.
     mem_limit: ${LEARNHUB_DOCUMENT_BACKEND_MEMORY:-6g}
-    environment:
-      LEARNHUB_DOCUMENT_STRUCTURE_URL: http://document-structure:8084
     networks: [document-structure-private]
 
   document-structure:

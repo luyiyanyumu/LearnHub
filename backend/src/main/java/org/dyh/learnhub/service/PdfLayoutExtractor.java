@@ -87,7 +87,6 @@ import java.util.regex.Pattern;
 public class PdfLayoutExtractor {
 
     /** 页数上限：与抽正文保持一致，几百页的文档对阅读没有意义 */
-    private static final int MAX_PAGES = 300;
 
     /** 判定为"中缝"的最小空隙（pt）。普通词间距只有 2~4pt，两栏之间通常 12pt 以上 */
     private static final double MIN_GUTTER = 12.0;
@@ -401,9 +400,8 @@ public class PdfLayoutExtractor {
     public Layout extract(Path path) {
         try (PDDocument doc = Loader.loadPDF(path.toFile())) {
             int total = doc.getNumberOfPages();
-            int pages = Math.min(total, MAX_PAGES);
             List<PageLayout> out = new ArrayList<>();
-            for (int i = 1; i <= pages; i++) {
+            for (int i = 1; i <= total; i++) {
                 PageLayout pl = layoutPage(doc, doc.getPage(i - 1), i);
                 if (!pl.blocks().isEmpty()) {
                     out.add(pl);

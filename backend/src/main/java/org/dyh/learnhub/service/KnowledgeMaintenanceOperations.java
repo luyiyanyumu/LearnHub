@@ -80,6 +80,7 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         for (var field : KnowledgeBaseSettings.fields()) if (field.requiresRebuild()
                 || List.of("autoIndex", "vectorEnabled", "vectorBackend", "milvusUri").contains(field.key()))
             parameters.put(field.key(), config.values().get(field.key()));
+        if ("milvus".equals(config.vectorBackend())) parameters.put("milvusIndexType", config.milvusIndexType());
         identity.put("index", parameters);
         var target = embedding.snapshot();
         identity.put("embedding", target == null ? "unconfigured" : List.of(target.configured(), target.spaceFingerprint()));

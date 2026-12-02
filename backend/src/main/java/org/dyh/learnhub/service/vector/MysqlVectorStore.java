@@ -3,11 +3,13 @@ package org.dyh.learnhub.service.vector;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.dyh.learnhub.ai.EmbeddingClient;
 import org.dyh.learnhub.entity.KbChunk;
 import org.dyh.learnhub.mapper.KbChunkMapper;
 import org.springframework.stereotype.Service;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,10 +31,11 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class MysqlVectorStore implements VectorStore {
 
+    private static final VarHandle FLOAT32 = MethodHandles.byteArrayViewVarHandle(float[].class, ByteOrder.LITTLE_ENDIAN);
     private final KbChunkMapper mapper;
 
     /** 全量块缓存 + 产生它的指纹（指纹变了就作废） */
-    private record Cached(String fingerprint, List<KbChunk> rows) { }
+    private record Cached(String fingerprint, List<KbChunk> rows, double[] vectorNorms) { }
     private volatile Cached cache;
 
     @Override
@@ -47,9 +50,9 @@ public class MysqlVectorStore implements VectorStore {
 
     @Override
     public boolean hasVectors(String space) {
-        return space != null && !space.isBlank() && chunks().stream()
+        return space != null && !space.isBlank() && chunks().rows().stream()
                 .anyMatch(c -> space.equals(c.getEmbeddingSpace()) && c.getVec() != null
-                        && c.getDim() != null && c.getDim() > 0 && c.getVec().length == c.getDim() * 4);
+                        && c.getDim() != null && c.getDim() > 0 && c.getVec().length == (long) c.getDim() * Float.BYTES);
     }
 
     @Override
@@ -72,11 +75,16 @@ public class MysqlVectorStore implements VectorStore {
     @Override
     public List<VecHit> search(String space, float[] query, int pool) {
         if (space == null || space.isBlank() || query == null || query.length == 0) return List.of();
-        List<KbChunk> all = chunks();
+        Cached snapshot = chunks();
+        List<KbChunk> all = snapshot.rows();
+        double queryNorm = queryNorm(query);
         List<VecHit> out = new ArrayList<>(all.size());
         int skipped = 0;
+        int row = 0;
         for (KbChunk c : all) {
-            if (c.getVec() == null || c.getVec().length != query.length * 4
+            double vectorNorm = snapshot.vectorNorms()[row++];
+            byte[] vector = c.getVec();
+            if (vector == null || vector.length != (long) query.length * Float.BYTES
                     || c.getDim() == null || c.getDim() != query.length) {
                 continue;   // 半成品行（嵌入失败/历史遗留）：跳过而不是抛 NPE
             }
@@ -86,7 +94,7 @@ public class MysqlVectorStore implements VectorStore {
                 skipped++;
                 continue;
             }
-            double score = EmbeddingClient.cosine(query, EmbeddingClient.toVector(c.getVec()));
+            double score = cosine(query, queryNorm, vector, vectorNorm);
             if (!Double.isFinite(score)) continue;
             out.add(new VecHit(c.getId(), c.getSourceType(), c.getSourceId(),
                     c.getSeq() == null ? 0 : c.getSeq(), c.getTitle(), c.getCategory(),
@@ -99,28 +107,67 @@ public class MysqlVectorStore implements VectorStore {
         return out;
     }
 
+    private static double queryNorm(float[] query) {
+        double squaredNorm = 0;
+        for (float value : query) squaredNorm += value * (double) value;
+        return Math.sqrt(squaredNorm);
+    }
+
+    private static double storedNorm(byte[] vector) {
+        double squaredNorm = 0;
+        for (int offset = 0; offset < vector.length; offset += Float.BYTES) {
+            double value = (float) FLOAT32.get(vector, offset);
+            squaredNorm += value * value;
+        }
+        return Math.sqrt(squaredNorm);
+    }
+
+    private static double cosine(float[] query, double queryNorm, byte[] vector, double vectorNorm) {
+        // Match the exact scan's accumulation order and zero-vector semantics without decoding the BLOB into an array.
+        if (queryNorm == 0 || vectorNorm == 0) return 0;
+        double dot = 0;
+        for (int i = 0; i < query.length; i++) dot += query[i] * (double) (float) FLOAT32.get(vector, i * Float.BYTES);
+        return dot / (queryNorm * vectorNorm);
+    }
+
     @Override
     public Map<String, Object> stats() {
         Map<String, Object> o = new LinkedHashMap<>();
         o.put("backend", name());
-        o.put("chunks", chunks().size());
+        o.put("chunks", chunks().rows().size());
         o.put("note", "全量扫描（float32 余弦），无外部依赖");
         return o;
     }
 
     /** 带指纹缓存的全量块载入 */
-    private List<KbChunk> chunks() {
+    private Cached chunks() {
         String fp = mapper.cacheFingerprint();
         Cached local = cache;
         if (local != null && fp != null && fp.equals(local.fingerprint())) {
-            return local.rows();
+            return local;
         }
-        List<KbChunk> rows = mapper.loadAll();
-        cache = new Cached(fp, rows);
-        return rows;
+        return refresh(local, fp);
     }
 
-    private void invalidate() {
+    private synchronized Cached refresh(Cached observed, String fingerprint) {
+        Cached local = cache;
+        if (local != observed) fingerprint = mapper.cacheFingerprint();
+        if (local != null && fingerprint != null && fingerprint.equals(local.fingerprint())) return local;
+        List<KbChunk> rows = List.copyOf(mapper.loadAll());
+        double[] vectorNorms = new double[rows.size()];
+        for (int i = 0; i < rows.size(); i++) {
+            var chunk = rows.get(i);
+            byte[] vector = chunk.getVec();
+            Integer dim = chunk.getDim();
+            if (vector != null && dim != null && dim > 0 && vector.length == (long) dim * Float.BYTES)
+                vectorNorms[i] = storedNorm(vector);
+        }
+        local = new Cached(fingerprint, rows, vectorNorms);
+        cache = local;
+        return local;
+    }
+
+    private synchronized void invalidate() {
         cache = null;
     }
 
@@ -133,7 +180,7 @@ public class MysqlVectorStore implements VectorStore {
     /** 兜底：清掉缓存后强制重载（诊断用） */
     public List<KbChunk> reload() {
         invalidate();
-        return chunks();
+        return chunks().rows();
     }
 
     /** 便捷：按来源统计块数（诊断用） */

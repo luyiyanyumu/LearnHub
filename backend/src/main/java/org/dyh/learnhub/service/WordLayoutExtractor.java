@@ -40,7 +40,7 @@ public class WordLayoutExtractor {
     private static final int MAX_PARTS = 2_048;
     private static final long MAX_EXPANDED_BYTES = 64L * 1024 * 1024;
     private static final int MAX_DEPTH = 100;
-    private static final int MAX_CHARS = DocumentTextService.MAX_TEXT_CHARS;
+    private static final int MAX_TABLE_PADDING_CELLS = 800_000;
     private static final String MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     private static final String REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     private static final String HARD_BREAK = "\u0003hardbreak\u0004", PAGE_BREAK = "\u0003pagebreak\u0004";
@@ -558,8 +558,9 @@ public class WordLayoutExtractor {
     static String markdownTable(List<List<String>> rows) throws IOException {
         int columns = rows.stream().mapToInt(List::size).max().orElse(0);
         if (columns == 0) return "";
-        if ((long) columns * (rows.size() + 1) > MAX_CHARS)
-            throw new IOException("Word 表格补齐列后超过抽取长度上限");
+        long paddingCells = (long) columns * rows.size() - rows.stream().mapToLong(List::size).sum();
+        if (paddingCells > MAX_TABLE_PADDING_CELLS)
+            throw new IOException("表格中空白单元格的补齐范围过大，原件已保留");
         StringBuilder table = new StringBuilder();
         for (int row = 0; row < rows.size(); row++) {
             table.append('|');
@@ -669,15 +670,14 @@ public class WordLayoutExtractor {
             String marker = "\u0001image" + images.size() + "\u0002";
             images.put(marker, image); text.append(marker);
         }
-        void markup(String markdown, String visible) throws IOException {
+        void markup(String markdown, String visible) {
             String marker = "\u0005markup" + markups.size() + "\u0006";
             markups.put(marker, new Markup(markdown, visible)); append(marker, false);
         }
         final StringBuilder text = new StringBuilder();
         final StringBuilder prose = new StringBuilder();
         final List<OmmlLatexConverter.Result> formulas = new ArrayList<>();
-        void append(String value, boolean ordinary) throws IOException {
-            if ((long) text.length() + value.length() > MAX_CHARS) throw new IOException("Word 段落或表格超过抽取长度上限");
+        void append(String value, boolean ordinary) {
             text.append(value); if (ordinary) prose.append(value);
         }
         String status() {
@@ -708,9 +708,8 @@ public class WordLayoutExtractor {
         int chars;
         String currentPart = "word/document.xml";
         Parsed(boolean forSearch) { this.forSearch = forSearch; }
-        void add(PdfLayoutExtractor.Block block) throws IOException {
+        void add(PdfLayoutExtractor.Block block) {
             int length = Math.max(block.text().length(), block.latex() == null ? 0 : block.latex().length());
-            if ((long) chars + length > MAX_CHARS || blocks.size() >= 20_000) throw new IOException("Word 正文超过抽取长度上限");
             blocks.add(block); chars += length;
         }
     }

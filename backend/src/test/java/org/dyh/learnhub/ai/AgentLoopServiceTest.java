@@ -88,6 +88,39 @@ class AgentLoopServiceTest {
         verify(sessions).append(eq(SESSION), eq(AgentSessionService.ROLE_REPLY_ACTIONS), contains("查看合成示例"), isNull(), isNull());
     }
 
+    @Test void answerAccompanyingOnlyReplyOptionsIsSavedInFull() throws Exception {
+        source(21, "合成说明原文");
+        String body = "## 合成使用说明\n\n先读取原文，再核对其中的合成示例。\n\n```text\n合成示例内容\n```";
+        script(tools(call("read", "get_note", Map.of("note_id", 21))),
+                toolsWithText(body, call("options", "set_reply_actions", Map.of("actions", List.of(
+                        Map.of("kind", "follow_up", "label", "查看示例", "prompt", "请展示完整的合成示例"),
+                        Map.of("kind", "copy", "label", "复制说明"))))));
+
+        AiChatVO result = chat();
+
+        assertEquals(body, result.getReply());
+        assertEquals("answer", result.getRunSummary().get("stopReason"));
+        assertEquals(List.of("follow_up", "copy"), result.getReplyActions().stream().map(a -> a.get("kind")).toList());
+        assertEquals(2, requestSnapshots.size());
+        verify(sessions).append(eq(SESSION), eq(AgentSessionService.ROLE_ASSISTANT), eq(body), isNull(), isNull(), anyInt(), anyString());
+        verify(sessions).append(eq(SESSION), eq(AgentSessionService.ROLE_REPLY_ACTIONS), contains("查看示例"), isNull(), isNull());
+    }
+
+    @Test void replyOptionsWithPreliminaryTextDoNotEndAnUnfinishedPlan() throws Exception {
+        script(tools(call("plan-start", "update_plan", plan("in_progress", "pending"))),
+                toolsWithText("合成阶段说明，尚有内容待核对。", call("options", "set_reply_actions", Map.of("actions", List.of(
+                        Map.of("kind", "copy", "label", "复制说明"))))),
+                tools(call("plan-done", "update_plan", plan("completed", "completed"))),
+                answer("合成最终结论，所有步骤已核对。"));
+
+        AiChatVO result = chat();
+
+        assertEquals("合成最终结论，所有步骤已核对。", result.getReply());
+        assertEquals("answer", result.getRunSummary().get("stopReason"));
+        assertEquals(4, requestSnapshots.size());
+        assertTrue(toolResults(requestSnapshots.get(2)).get("options").path("ok").asBoolean());
+    }
+
     @Test void readonlyOptionsCanFollowPendingWriteInTheSameBatch() throws Exception {
         stubPending();
         script(tools(call("write", "create_note", Map.of("title", "合成稿", "content", "合成正文")),
@@ -238,9 +271,20 @@ class AgentLoopServiceTest {
 
     @Test void oversizedFreshSourceIsProcessedInFullBatchesThenAnswersWithoutRepeatingItsReadOrClaimingFullVerification() throws Exception {
         String original = "合成来源事实：方案甲使用两级索引。\n" + "合成原文材料".repeat(50_000) + "synthetic-unread-tail";
+        String reply = "根据已读节选，合成方案甲使用两级索引；其余内容尚未核对。";
         source(21, original);
         when(grounding.enabled()).thenReturn(true);
-        script(tools(call("huge-read", "get_note", Map.of("note_id", 21))), answer("根据已读节选，合成方案甲使用两级索引；其余内容尚未核对。"));
+        when(grounding.checkBatches(eq(QUESTION), anyList(), eq(reply), any(Duration.class), any())).thenAnswer(call -> {
+            List<String> batches = call.getArgument(1);
+            assertTrue(batches.size() > 1);
+            assertTrue(batches.getFirst().contains("合成来源事实"));
+            assertTrue(batches.getLast().contains("synthetic-unread-tail"));
+            assertTrue(batches.stream().allMatch(batch -> batch.length() <= RetrievalContextService.TOTAL_CHARS));
+            java.util.function.BiConsumer<Integer, Integer> progress = call.getArgument(4);
+            progress.accept(1, batches.size());
+            return new GroundingService.Result(false, true, List.of(), "已核对 1 批，仍有批次未完成。", batches.getFirst().length());
+        });
+        script(tools(call("huge-read", "get_note", Map.of("note_id", 21))), answer(reply));
 
         AiChatVO result = chat();
 
@@ -260,10 +304,15 @@ class AgentLoopServiceTest {
         assertFalse(result.getReply().contains("模型没有给出文字答复"));
         assertEquals(1, result.getRetrieved().size());
         assertEquals(false, result.getGrounding().get("checked"));
+        assertEquals("已核对 1 批，仍有批次未完成。", result.getGrounding().get("note"));
+        assertTrue(result.getProgress().stream().anyMatch(row -> result.getGrounding().get("note").equals(row.get("detail"))));
         verify(grounding, never()).check(anyString(), anyString(), anyString());
+        verify(grounding).checkBatches(eq(QUESTION), anyList(), eq(reply), any(Duration.class), any());
         verify(notes, times(1)).detail(21L);
         verify(sessions).appendTaskMemory(eq(SESSION), eq(memory));
         verify(sessions).append(eq(SESSION), eq("assistant"), startsWith("根据已读节选"), isNull(), isNull(), anyInt(), eq("stop"));
+        verify(sessions).append(eq(SESSION), eq(AgentSessionService.ROLE_PROGRESS),
+                contains("\"grounding\":{\"checked\":false"), isNull(), isNull());
         assertPaired(requestSnapshots.get(1));
     }
 
@@ -417,6 +466,12 @@ class AgentLoopServiceTest {
     private DeepSeekClient.ChatResult tools(JsonNode... calls) {
         ObjectNode message = json.createObjectNode().put("role", "assistant"); message.putArray("tool_calls").addAll(List.of(calls));
         return new DeepSeekClient.ChatResult(message, "tool_calls", 4, 4, 0);
+    }
+
+    private DeepSeekClient.ChatResult toolsWithText(String text, JsonNode... calls) {
+        DeepSeekClient.ChatResult result = tools(calls);
+        ((ObjectNode) result.message()).put("content", text);
+        return result;
     }
 
     private DeepSeekClient.ChatResult answer(String text) {

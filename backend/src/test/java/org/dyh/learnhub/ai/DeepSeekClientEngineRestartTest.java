@@ -19,6 +19,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class DeepSeekClientEngineRestartTest {
 
+    @Test
+    void providerThinkingOptionUsesTheOfficialHost() {
+        assertTrue(DeepSeekClient.supportsThinkingParam("https://api.deepseek.com/v1"));
+        assertFalse(DeepSeekClient.supportsThinkingParam("https://api.deepseek.com.example.test/v1"));
+        assertFalse(DeepSeekClient.supportsThinkingParam("https://gateway.example.test/api.deepseek.com"));
+    }
+
     /** 原样取自线上那次失败的响应体（只去掉了外层换行） */
     private static final String CRASHED = "{\"error\": {\"type\": \"server_error\", "
             + "\"message\": \"the engine stopped unexpectedly (exit code 3221226505); "

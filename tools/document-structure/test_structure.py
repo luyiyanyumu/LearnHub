@@ -53,14 +53,24 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(["pp_ocr_lines_recovered"], result["warnings"])
         self.assertEqual(2, result["blocks"][0]["level"])
 
-    def test_formula_candidate_excludes_raw_math_text(self):
+    def test_formula_candidate_preserves_located_ocr_evidence_without_counting_it_as_body(self):
         line = Line("log misread", (5, 5, 30, 20), .94)
         region = ("formula", (3, 3, 32, 22), "$x=1$")
         formula = {"dt_polys": [3, 3, 32, 22], "rec_formula": r"x=\sqrt{4}"}
         result = assemble_page(payload([line], [region], [formula]), 100, 120, lambda *_: None)
-        self.assertEqual({"id": "b1", "type": "formula", "text": "", "rect": region[1], "words": 0,
-                          "latex": formula["rec_formula"]}, result["blocks"][0])
+        self.assertEqual({"id": "b1", "type": "formula", "text": line.text, "rect": region[1], "words": 0,
+                          "latex": formula["rec_formula"], "confidence": line.confidence}, result["blocks"][0])
         self.assertEqual(["pp_formula_needs_review"], result["warnings"])
+
+    def test_formula_candidate_excludes_weak_or_poorly_located_ocr_evidence(self):
+        region = ("formula", (3, 3, 32, 22), "")
+        for line in (Line("return null;", (5, 5, 30, 20), .72),
+                     Line("return null;", (0, 5, 48, 20), .95)):
+            with self.subTest(line=line):
+                result = assemble_page(payload([line], [region]), 100, 120, lambda *_: None)
+                self.assertEqual(1, len(result["blocks"]))
+                self.assertEqual("", result["blocks"][0]["text"])
+                self.assertNotIn("confidence", result["blocks"][0])
 
     def test_figures_without_ocr_preserve_the_source_crop(self):
         for label in ("image", "chart", "figure"):

@@ -12,7 +12,7 @@ export function knowledgeIndexView(status, loading = false, maintenance = null) 
     ? (maintenance.message || '后台会自动合并变更并更新索引，可在知识库维护查看进度。')
     : maintenance?.enabled === false ? '自动维护已关闭，可在知识库维护开启或点击立即维护；高级修复中也可单独重建索引。'
       : '请到知识库维护查看后台更新状态。'
-  if (!configured) return { ...base, keywordOnly: true, label: '未配置嵌入模型', description: '关键词检索仍可用。请在设置 → 模型档案与分工中选择向量嵌入档案。' + updateHint + (status.reason ? ' ' + status.reason : '') }
+  if (!configured) return { ...base, keywordOnly: true, label: '未配置嵌入模型', description: '关键词检索仍可用。请在设置 → 模型 → 向量模型中选择嵌入档案。' + updateHint + (status.reason ? ' ' + status.reason : '') }
   if (!enabled) return { ...base, keywordOnly: true, label: '向量检索已关闭', description: '关键词检索仍可用；开启向量检索后可使用嵌入模型与索引。' }
   const ready = { ...base, canRebuild: !maintenance?.running }
   if (status.embeddingChanged || (chunks > 0 && compatible === 0)) return { ...ready, keywordOnly: compatible === 0, warning: true, label: '嵌入索引待更新', description: '嵌入服务或模型已变化，旧向量不能用于当前模型。' + updateHint + '关键词检索仍可用。' }

@@ -2,6 +2,27 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import request, { fileApi } from '../api/index.js'
 
+test('formula crop keeps the completeness status and optional preview revision on the pinned endpoint', async () => {
+  const adapter = request.defaults.adapter
+  const blob = new Blob(['synthetic formula crop'], { type: 'image/png' })
+  const signal = new AbortController().signal
+  let headers = { 'x-learnhub-formula-crop': 'possible-clipping' }
+  request.defaults.adapter = async config => {
+    assert.equal(config.url, '/files/41/extraction-block-image?page=2')
+    assert.equal(config.responseType, 'blob')
+    assert.equal(config.signal, signal)
+    return { data: blob, status: 200, statusText: '', headers, config }
+  }
+  try {
+    assert.deepEqual(await fileApi.formulaCrop('/api/files/41/extraction-block-image?page=2', signal),
+      { blob, status: 'possible-clipping' })
+    const revision = 'd'.repeat(64)
+    headers = { 'x-learnhub-formula-crop': 'complete', 'x-learnhub-crop-revision': revision }
+    assert.deepEqual(await fileApi.formulaCrop('/api/files/41/extraction-block-image?page=2', signal),
+      { blob, status: 'complete', revision })
+  } finally { request.defaults.adapter = adapter }
+})
+
 test('extraction read APIs preserve their contracts and uploads wait for OCR without retrying', async () => {
   const adapter = request.defaults.adapter
   const calls = []
@@ -25,6 +46,15 @@ test('extraction read APIs preserve their contracts and uploads wait for OCR wit
     const pageImage = new URL(fileApi.extractionPageImageUrl(41, 2, 'a'.repeat(64)), 'http://synthetic.local')
     assert.equal(pageImage.searchParams.get('page'), '2')
     assert.equal(pageImage.searchParams.get('sourceRevision'), 'a'.repeat(64))
+    const blockImage = new URL(fileApi.extractionBlockImageUrl(41, {
+      page: 2, blockId: 'formula + 1', sourceRevision: 'a'.repeat(64), version: 'published',
+    }), 'http://synthetic.local')
+    assert.equal(blockImage.pathname, '/api/files/41/extraction-block-image')
+    assert.deepEqual(Object.fromEntries(blockImage.searchParams), {
+      page: '2', blockId: 'formula + 1', sourceRevision: 'a'.repeat(64), version: 'published',
+    })
+    assert.equal(new URL(fileApi.extractionBlockImageUrl(41, { page: 2, blockId: 'paragraph', exact: true }), 'http://synthetic.local')
+      .searchParams.get('exact'), 'true')
     await fileApi.markdown(41)
     await fileApi.downloadMarkdown(41)
     await fileApi.downloadMarkdown(41, true)
@@ -51,6 +81,20 @@ test('extraction read APIs preserve their contracts and uploads wait for OCR wit
       ['/files/41/extraction-jobs', 'post'], ['/files/extraction-jobs/body-1', 'get'],
     ])
     assert.deepEqual(JSON.parse(calls[14].data), { resume: true })
+    await fileApi.startExtraction(41, { method: 'vision', force: true })
+    assert.deepEqual(JSON.parse(calls[16].data), { resume: false, force: true, method: 'vision' })
+    await fileApi.startExtraction(41, { method: 'deepseek_ocr', resume: true })
+    assert.deepEqual(JSON.parse(calls[17].data), { resume: true, method: 'deepseek_ocr' })
+    await fileApi.pauseExtractionJob('body 1', 'extraction')
+    await fileApi.resumeExtractionJob('body 1', 'extraction')
+    await fileApi.pauseExtractionJob('high 1', 'structure')
+    await fileApi.resumeExtractionJob('high 1', 'structure')
+    await fileApi.activeCleaningJobs()
+    assert.deepEqual(calls.slice(18).map(call => [call.url, call.method]), [
+      ['/files/extraction-jobs/body%201/pause', 'post'], ['/files/extraction-jobs/body%201/resume', 'post'],
+      ['/files/structure-jobs/high%201/pause', 'post'], ['/files/structure-jobs/high%201/resume', 'post'],
+      ['/files/active-cleaning-jobs', 'get'],
+    ])
   } finally { request.defaults.adapter = adapter }
 })
 
@@ -76,5 +120,45 @@ test('Markdown version reads and exports remain pinned while publication is a se
     assert.equal(calls[4].url, '/files/41/publish-scan')
     assert.equal(calls[4].method, 'post')
     assert.deepEqual(JSON.parse(calls[4].data), { sourceRevision: revision.sourceRevision, artifactRevision: revision.artifactRevision })
+  } finally { request.defaults.adapter = adapter }
+})
+
+test('single-block recognition requests a preview with the chosen method and artifact version', async () => {
+  const adapter = request.defaults.adapter
+  const calls = []
+  const preview = { content: '合成识别结果', contentType: 'text', method: 'ocr' }
+  request.defaults.adapter = async config => {
+    calls.push(config)
+    return { data: { code: 200, data: preview }, status: 200, statusText: '', headers: {}, config }
+  }
+  try {
+    const data = { page: 2, blockId: 'block + 1', sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64),
+      version: 'candidate', method: 'ocr' }
+    assert.deepEqual(await fileApi.recognizeExtractionBlock('file 1', data), preview)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, '/files/file%201/recognize-extraction-block')
+    assert.equal(calls[0].method, 'post')
+    assert.deepEqual(JSON.parse(calls[0].data), data)
+    assert.equal(calls[0].silentError, true)
+    assert.equal(calls[0].timeout, 300000)
+  } finally { request.defaults.adapter = adapter }
+})
+
+test('cloud formula review starts the background task with only the pinned report revision', async () => {
+  const adapter = request.defaults.adapter
+  const calls = []
+  const job = { id: 'synthetic-job', method: 'cloud_formula_review', status: 'queued' }
+  request.defaults.adapter = async config => {
+    calls.push(config)
+    return { data: { code: 200, data: job }, status: 200, statusText: '', headers: {}, config }
+  }
+  try {
+    const data = { sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64), version: 'candidate' }
+    assert.deepEqual(await fileApi.startCloudFormulaReviewJob('file 1', data), job)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, '/files/file%201/block-recognition-jobs/cloud-formula-review')
+    assert.equal(calls[0].method, 'post')
+    assert.deepEqual(JSON.parse(calls[0].data), data)
+    assert.equal(calls[0].silentError, true)
   } finally { request.defaults.adapter = adapter }
 })

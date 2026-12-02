@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { fileApi } from '../api'
 import ExtractedFormula from './ExtractedFormula.vue'
@@ -46,7 +46,15 @@ const props = defineProps({
 })
 const emit = defineEmits(['open-original', 'open-region', 'translate', 'persisted'])
 const documentRoot = ref(null)
+const pageIndex = ref(1)
+const pagesPerView = 8
+const viewCount = computed(() => Math.max(1, Math.ceil(props.pages.length / pagesPerView)))
+const visiblePages = computed(() => {
+  const first = (Math.min(pageIndex.value, viewCount.value) - 1) * pagesPerView
+  return props.pages.slice(first, first + pagesPerView)
+})
 const formulaCorrections = ref({})
+const activeRecognitions = ref(new Set())
 const formulaCapabilities = ref(null)
 let requestedFormulaCapabilities = false
 let mounted = true
@@ -98,13 +106,13 @@ function originalMedia(block) {
 
 const renderedBlocks = computed(() => {
   const result = new Map()
-  for (const page of props.pages) {
+  for (const page of visiblePages.value) {
     for (const [index, block] of (page.blocks || []).entries()) {
       if (['formula', 'code', 'figure', 'image'].includes(block.type)) continue
       const inline = ['title', 'authors', 'meta', 'heading', 'note'].includes(block.type) || block.presentation?.placement === 'inline'
       const source = ['title', 'authors', 'meta', 'heading', 'note'].includes(block.type) ? block.text : block.markdown ?? block.text
       result.set(keyOf(page.page, index), source !== undefined ? renderExtractedMarkdown(source, {
-        ...props.artifact, fileId: props.fileId, renderScope: `file-${props.fileId}-page-${page.page}-block-${index}`,
+        ...props.artifact, pages: [page], fileId: props.fileId, renderScope: `file-${props.fileId}-page-${page.page}-block-${index}`,
       }, globalThis.document, { inline }) : renderExtractedText(block.text, { inline }))
     }
   }
@@ -117,6 +125,12 @@ function renderedText(page, index) {
 
 function correctFormula(page, index, latex) {
   formulaCorrections.value = { ...formulaCorrections.value, [keyOf(page, index)]: latex }
+}
+
+function trackRecognition(page, index, active) {
+  const key = keyOf(page, index)
+  if (active) activeRecognitions.value.add(key)
+  else activeRecognitions.value.delete(key)
 }
 
 /** 可翻译的块：标题/作者这类短标签没必要翻 */
@@ -222,12 +236,19 @@ watch(() => props.targetLang, () => {
   translations.value = {}
 })
 watch([() => props.fileId, () => props.pages], () => {
+  pageIndex.value = 1
   formulaCorrections.value = {}
   translations.value = {}
+  activeRecognitions.value.clear()
 })
-function focusBlock(blockId, page) {
+async function focusBlock(blockId, page) {
+  const index = props.pages.findIndex(group => String(group.page) === String(page))
+  if (index >= 0 && Math.floor(index / pagesPerView) + 1 !== pageIndex.value) {
+    pageIndex.value = Math.floor(index / pagesPerView) + 1
+    await nextTick()
+  }
   const nodes = Array.from(documentRoot.value?.querySelectorAll('[data-block-id]') || [])
-  const all = props.pages.flatMap(group => group.blocks || [])
+  const all = visiblePages.value.flatMap(group => group.blocks || [])
   let block = all.find(item => String(item.id) === String(blockId))
   let target = nodes.find(node => node.dataset.blockId === String(blockId))
   const seen = new Set()
@@ -271,9 +292,13 @@ defineExpose({ focusBlock })
       <button type="button" class="reader-btn" @click="copyAll">复制正文</button>
     </div>
     <p v-if="translateError" class="doc-error">翻译失败：{{ translateError }}</p>
+    <div v-if="viewCount > 1" class="reader-toolbar doc-tools" data-translation-ignore>
+      <span class="reader-hint" aria-live="polite">当前显示 {{ visiblePages[0]?.page }}–{{ visiblePages.at(-1)?.page }}</span>
+      <el-pagination v-model:current-page="pageIndex" :page-count="viewCount" :pager-count="5" :disabled="activeRecognitions.size > 0" layout="prev, pager, next, jumper" small />
+    </div>
 
     <div class="doc-scroll">
-      <article v-for="pg in pages" :key="pg.page" class="doc-page" :data-page="pg.page" tabindex="-1">
+      <article v-for="pg in visiblePages" :key="pg.page" class="doc-page" :data-page="pg.page" tabindex="-1">
         <div class="doc-page-sep">
           <span>{{ pageDescription(pg) }}<template v-if="pg.columns > 1"> · {{ pg.columns }} 栏</template></span>
         </div>
@@ -292,6 +317,7 @@ defineExpose({ focusBlock })
             :file-id="fileId"
             :page="pg.page"
             :recognition-capabilities="formulaCapabilities"
+            :draft-latex="formulaCorrections[keyOf(pg.page, i)]"
             :image-src="extractedBlockAssetUrl(b, { ...artifact, fileId })"
             :allow-region-recognition="allowRegionRecognition"
             :data-block-id="b.id"
@@ -301,6 +327,7 @@ defineExpose({ focusBlock })
             @open-region="emit('open-region', $event)"
             @persisted="emit('persisted', $event)"
             @update-latex="correctFormula(pg.page, i, $event)"
+            @recognition-active="trackRecognition(pg.page, i, $event)"
           />
           <!-- 插图：直接把原 PDF 的那块图裁出来贴在这里。**不识别**图里的文字 ——
                图表里的刻度/流程框抽成文字只会变成一堆散落的碎片，看图反而准 -->

@@ -73,6 +73,26 @@ class DocumentMediaProcessorTest {
             assertEquals(input().text(), again.text()); verify(vision, times(2)).analyze(any(), anyString(), any());
         }
     }
+
+    @Test void confirmedOriginalPictureIsNotRecognizedAgainDuringMediaRefresh() throws Exception {
+        when(vision.analyze(any(), anyString(), any())).thenReturn(formula("partial"));
+        try (var handle = handle()) {
+            var first = handle.processor.process(7L, png, "png", input(), false);
+            var page = first.pages().getFirst();
+            var reviewedBlocks = page.blocks().stream()
+                    .map(block -> block.id().equals("p1-media") ? DocumentBlockReview.keepImage(block, block.src()) : block)
+                    .toList();
+            var reviewed = new Extraction(first.status(), first.text(), first.chars(), first.error(), first.sourceSha256(),
+                    first.pipelineVersion(), List.of(new Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                    page.method(), reviewedBlocks, page.label())), first.report());
+            var refreshed = handle.processor.process(7L, png, "png", reviewed, true);
+            var image = refreshed.pages().getFirst().blocks().stream().filter(block -> block.id().equals("p1-media")).findFirst().orElseThrow();
+            assertEquals(DocumentBlockReview.ORIGINAL, image.quality());
+            assertFalse(image.indexed());
+            assertEquals(first.text(), refreshed.text());
+            verify(vision, times(1)).analyze(any(), anyString(), any());
+        }
+    }
     @Test void cachedRecognitionAvoidsRepeatedModelCallsAndForceFailureKeepsReliableResult() throws Exception {
         when(vision.analyze(any(), anyString(), any())).thenReturn(formula("recognized"));
         try (var handle = handle()) {
@@ -92,6 +112,93 @@ class DocumentMediaProcessorTest {
             var result = handle.processor.process(7L, png, "png", input(), false);
             assertEquals(input().text(), result.text()); assertTrue(result.pages().getFirst().blocks().stream().anyMatch(b -> b.src() != null && b.src().startsWith("assets/")));
             verify(vision, never()).analyze(any(), anyString(), any());
+        }
+    }
+    @Test void croppedFiguresKeepOriginalPixelsWithoutCallingRecognition() throws Exception {
+        String question = "Which synthetic shape is larger?";
+        var originalImage = ImageIO.read(png.toFile());
+        originalImage.setRGB(25, 35, 0xff317af0);
+        ImageIO.write(originalImage, "png", png.toFile());
+        var figure = new Block("p1-b1", "figure", "", "", 1, new double[]{10, 10, 100, 60}, 120, 80,
+                null, "non_text", false, -1, -1);
+        var original = new Extraction("empty", "", 0, null, "b".repeat(64), VISION_PIPELINE_VERSION,
+                List.of(new Page(1, 120, 80, "px", "vision", List.of(figure))),
+                new QualityReport(1, 1, 0, 1, null, List.of(), false, false));
+        try (var handle = handle()) {
+            var result = DocumentMarkdownWriter.render(handle.processor.process(7L, png, "png", original, false));
+            var retained = result.pages().getFirst().blocks().getFirst();
+            assertNull(retained.presentation().questionText());
+            assertEquals("non_text", retained.quality());
+            assertFalse(retained.indexed());
+            assertTrue(result.text().isEmpty());
+            assertEquals(1, result.completedPages());
+            var crop = ImageIO.read(directory.resolve(".derived/7").resolve(retained.src()).toFile());
+            assertEquals(90, crop.getWidth());
+            assertEquals(50, crop.getHeight());
+            assertEquals(originalImage.getRGB(25, 35), crop.getRGB(15, 25));
+
+            var paired = new Block(retained.id(), retained.type(), question, question, 1, retained.rect(),
+                    120, 80, null, "recognized", true, -1, -1, 0, retained.src(), null, null,
+                    "先前识别的合成题目", null, -1, -1,
+                    new Presentation(null, "block", null, null, null, "page-image:" + retained.id(), question));
+            var historical = new Extraction("ok", question, question.length(), null, original.sourceSha256(), VISION_PIPELINE_VERSION,
+                    List.of(new Page(1, 120, 80, "px", "vision", List.of(paired))), result.report());
+            var refreshed = DocumentMarkdownWriter.render(handle.processor.process(7L, png, "png", historical, true));
+            assertEquals(question, refreshed.text());
+            assertEquals(paired.presentation(), refreshed.pages().getFirst().blocks().getFirst().presentation());
+            verifyNoInteractions(vision, ocr);
+        }
+    }
+
+    @Test void wholeRasterDocumentKeepsLegacyQuestionTextWhenNoOcrTextExists() {
+        String question = "Which synthetic shape is larger?";
+        when(vision.analyze(any(), anyString(), any())).thenReturn(new DocumentVisionClient.Result(
+                "document", "recognized", "", "", "", List.of(), false, List.of(),
+                "Synthetic", "synthetic-vision", DocumentVisionClient.PROMPT_VERSION, question));
+        var source = new Extraction("empty", "", 0, null, "b".repeat(64), PIPELINE_VERSION,
+                List.of(new Page(1, 120, 80, "px", "text", List.of())),
+                new QualityReport(1, 1, 0, 1, null, List.of(), false, false));
+        try (var handle = handle()) {
+            var result = DocumentMarkdownWriter.render(handle.processor.process(7L, png, "png", source, false));
+            assertEquals(question, result.text());
+            assertTrue(result.markdown().contains(question));
+            assertEquals(1, result.completedPages());
+            verify(vision, times(1)).analyze(any(), anyString(), any());
+            verifyNoInteractions(ocr);
+        }
+    }
+
+    @Test void nativePdfKeepsStandaloneFigureWithoutCallingRecognition() throws Exception {
+        Path path = directory.resolve("synthetic-standalone-figure.pdf");
+        try (var document = new PDDocument()) {
+            var page = new PDPage();
+            document.addPage(page);
+            try (var content = new PDPageContentStream(document, page)) {
+                var image = PDImageXObject.createFromByteArray(document, Files.readAllBytes(png), "synthetic figure");
+                content.drawImage(image, 75, 592, 120, 80);
+            }
+            document.save(path.toFile());
+        }
+        String prose = "Synthetic native paragraph outside the standalone figure.";
+        var body = new Block("p1-b1", "para", prose, prose, 1, new double[]{75, 40, 360, 60},
+                612, 792, null, "accepted", true, 0, prose.length());
+        double[] originalRect = {75, 120, 195, 200};
+        try (var handle = handle()) {
+            for (double[] savedRect : new double[][]{originalRect, null}) {
+                var figure = new Block("p1-b2", "figure", "", "", 1, savedRect, 612, 792, null, "non_text", false,
+                        -1, -1, 0, "1-0", null, null, null);
+                var source = new Extraction("ok", prose, prose.length(), null, "b".repeat(64), PIPELINE_VERSION,
+                        List.of(new Page(1, 612, 792, "pt", "text", List.of(body, figure))),
+                        new QualityReport(1, 1, 0, 0, null, List.of(), false, false));
+                var result = DocumentMarkdownWriter.render(handle.processor.process(7L, path, "pdf", source, false));
+                var retained = result.pages().getFirst().blocks().getLast();
+                assertEquals(prose, result.text());
+                assertTrue(result.markdown().contains(retained.src()));
+                assertTrue(Files.isRegularFile(directory.resolve(".derived/7").resolve(retained.src())));
+                assertArrayEquals(originalRect, retained.rect());
+                assertFalse(result.report().partial());
+            }
+            verifyNoInteractions(vision, ocr);
         }
     }
     @Test void wordExternalRelationshipIsNeverFetchedOrExposedInMarkdown() throws Exception {
