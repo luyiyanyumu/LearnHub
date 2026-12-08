@@ -1,5 +1,7 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.dyh.learnhub.entity.KgNode;
 import org.dyh.learnhub.entity.WikiPage;
@@ -93,7 +95,7 @@ public class KgPipelineService {
     public Map<String, Object> start() {
         Job job = new Job(UUID.randomUUID().toString().substring(0, 8));
         jobs.put(job.id, job);
-        runner.submit(() -> build(job));
+        runner.submit(ModelUsageRun.wrap("构建概念图谱", () -> build(job)));
         return view(job.id);
     }
 

@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.AgentService;
+import org.dyh.learnhub.ai.ModelUsageRun;
 import org.dyh.learnhub.common.Result;
 import org.dyh.learnhub.dto.AiChatRequest;
 import org.dyh.learnhub.dto.AiPolishRequest;
@@ -159,7 +160,7 @@ public class AiController {
     public SseEmitter polishStream(@Valid @RequestBody AiPolishRequest req) {
         SseEmitter emitter = new SseEmitter(320_000L);
 
-        polishStreamPool.execute(() -> {
+        polishStreamPool.execute(ModelUsageRun.wrap("format".equals(req.getMode()) ? "整理笔记格式" : "润色笔记", () -> {
             try {
                 String out = agentService.polish(req.getText(), req.getMode(), new AgentService.ChunkListener() {
                     @Override
@@ -181,7 +182,7 @@ public class AiController {
             } finally {
                 emitter.complete();
             }
-        });
+        }));
 
         return emitter;
     }
@@ -208,7 +209,7 @@ public class AiController {
     public SseEmitter noteMergeStream(@Valid @RequestBody NoteMergeRequest req) {
         SseEmitter emitter = new SseEmitter(320_000L);
 
-        polishStreamPool.execute(() -> {
+        polishStreamPool.execute(ModelUsageRun.wrap("融入笔记", () -> {
             try {
                 // 整篇一次，所以只有"开始"这一个进度点（前端据此显示不确定态 + 已用时间）
                 send(emitter, "progress", Map.of("stage", "start", "total", 1));
@@ -222,7 +223,7 @@ public class AiController {
             } finally {
                 emitter.complete();
             }
-        });
+        }));
 
         return emitter;
     }
@@ -235,8 +236,10 @@ public class AiController {
      */
     @PostMapping("/note-merge-locate")
     public Result<Map<String, Object>> noteMergeLocate(@Valid @RequestBody NoteMergeLocateRequest req) {
-        return Result.ok(agentService.locateMergeSection(
+        var location = new LinkedHashMap<>(agentService.locateMergeSection(
                 req.getTitle(), req.getOutline(), req.getQuestion(), req.getAnswer()));
+        location.put("usageOperationId", ModelUsageRun.currentOrNew("融入笔记").id());
+        return Result.ok(location);
     }
 
     /**
@@ -251,7 +254,7 @@ public class AiController {
         SseEmitter emitter = new SseEmitter(320_000L);
         String mode = StringUtils.hasText(req.getMode()) ? req.getMode().trim() : "rewrite";
 
-        polishStreamPool.execute(() -> {
+        polishStreamPool.execute(ModelUsageRun.wrap("融入笔记", () -> {
             try {
                 // 只改一节，同样只有一个进度点（前端显示不确定态 + 已用时间）
                 send(emitter, "progress", Map.of("stage", "start", "total", 1));
@@ -269,7 +272,7 @@ public class AiController {
             } finally {
                 emitter.complete();
             }
-        });
+        }));
 
         return emitter;
     }
@@ -299,7 +302,7 @@ public class AiController {
         emitter.onTimeout(() -> { close.run(); emitter.complete(); });
         emitter.onError(error -> close.run());
         try {
-            chatStreamPool.execute(() -> {
+            chatStreamPool.execute(ModelUsageRun.wrap("智能体对话", () -> {
                 try {
                     AiChatVO answer = agentService.chat(req, new AgentService.ChatListener() {
                         @Override public void onSession(String sessionId) {
@@ -317,7 +320,7 @@ public class AiController {
                     close.run();
                     emitter.complete();
                 }
-            });
+            }));
         } catch (RejectedExecutionException full) {
             sendChat(emitter, connected, "error", Map.of("message", "当前处理中的对话较多，请稍后重试。本次消息尚未开始处理。"));
             close.run();

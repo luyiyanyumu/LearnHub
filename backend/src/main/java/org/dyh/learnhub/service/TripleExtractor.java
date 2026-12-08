@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 信息抽取（Information Extraction）：从素材里抽出概念三元组 <b>（头实体，关系，尾实体）</b>。
@@ -53,6 +55,7 @@ public class TripleExtractor {
     private static final int BATCH_CHARS = 4000;
     /** A formula/code block stays atomic; this hard ceiling bounds a single model request. */
     private static final int MAX_ATOMIC_CHARS = 32_000;
+    private static final Pattern DISPLAY_DOLLARS = Pattern.compile("(?<!\\$)\\$\\$(?!\\$)");
     /** 每批最多接受多少条三元组 */
     private static final int MAX_PER_BATCH = 12;
     /** 抽取时的输出预算：思考关了，这个额度对 JSON 足够 */
@@ -123,7 +126,7 @@ public class TripleExtractor {
             String user = "素材（第 " + (i + 1) + "/" + parts.size() + " 段）：\n"
                     + (strict ? "[" + sourceCite + "] 《" + title + "》\n" : "") + parts.get(i);
             String reply;
-            try {
+            try (var usage = ModelUsageContext.open("概念三元组抽取", t.label())) {
                 reply = strict ? chatStrict(system, user, t) : chat(system, user, t);
             } catch (Exception e) {
                 if (strict) throw new IllegalStateException("图谱来源抽取失败，保留已有关系；原因："
@@ -239,29 +242,29 @@ public class TripleExtractor {
         if (text == null || text.isBlank()) return List.of();
         String[] lines = text.split("(?<=\n)", -1);
         int[] bracketEnds = matchedBracketEnds(lines);
+        int[] dollarEnds = matchedDollarEnds(lines);
         List<String> units = new ArrayList<>();
         StringBuilder atomic = new StringBuilder();
         String fence = null;
-        boolean dollars = false;
+        int dollarEnd = -1;
         int bracketEnd = -1;
         int environments = 0;
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             boolean inFence = fence != null;
-            boolean wasProtected = inFence || dollars || i <= bracketEnd || environments > 0;
+            boolean wasProtected = inFence || i <= dollarEnd || i <= bracketEnd || environments > 0;
             fence = fenceAfter(line, fence);
-            boolean containsMath = bracketEnds[i] >= i;
+            boolean containsMath = bracketEnds[i] >= i || dollarEnds[i] >= i;
             if (!inFence && fence == null) {
                 // Inline code cannot open a display formula.
                 String math = line.replaceAll("`[^`]*`", "");
-                containsMath |= math.contains("$$") || math.contains("\\begin{");
+                containsMath |= math.contains("\\begin{");
                 bracketEnd = Math.max(bracketEnd, bracketEnds[i]);
-                int count = math.split("(?<!\\\\)\\$\\$", -1).length - 1;
-                if (count % 2 == 1) dollars = !dollars;
+                dollarEnd = Math.max(dollarEnd, dollarEnds[i]);
                 environments += occurrences(math, "\\begin{") - occurrences(math, "\\end{");
                 environments = Math.max(0, environments);
             }
-            boolean protectedNow = fence != null || dollars || i < bracketEnd || environments > 0;
+            boolean protectedNow = fence != null || i < dollarEnd || i < bracketEnd || environments > 0;
             if (wasProtected || protectedNow || containsMath) {
                 atomic.append(line);
                 if (atomic.length() > MAX_ATOMIC_CHARS) {
@@ -289,6 +292,51 @@ public class TripleExtractor {
         }
         if (!current.isEmpty()) parts.add(current.toString());
         return parts;
+    }
+
+    /** Only pair display delimiters within a Markdown paragraph and outside fenced code. */
+    private static int[] matchedDollarEnds(String[] lines) {
+        int[] ends = new int[lines.length];
+        Arrays.fill(ends, -1);
+        int open = -1;
+        boolean hasOpeningContent = false;
+        String fence = null;
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            boolean inFence = fence != null;
+            fence = fenceAfter(line, fence);
+            String content = line.strip().replaceFirst("^(?:>\\h*)+", "");
+            if (inFence || fence != null || content.isEmpty()) {
+                open = -1;
+                continue;
+            }
+            if (!content.contains("$$")) continue;
+            String math = content.replaceAll("`[^`]*`", "\uFFFC");
+            var markers = DISPLAY_DOLLARS.matcher(math);
+            int first = -1;
+            int last = -1;
+            while (markers.find()) {
+                int at = markers.start();
+                int before = at;
+                while (before > 0 && math.charAt(before - 1) == '\\') before--;
+                if ((at - before) % 2 != 0) continue;
+                if (first == -1) first = at;
+                last = at;
+            }
+            if (first == -1) continue;
+            if (last > first) {
+                ends[i] = i;
+                open = -1;
+            } else if (open >= 0 && first + 2 == math.length()
+                    && (hasOpeningContent || first > 0 || i > open + 1)) {
+                ends[open] = i;
+                open = -1;
+            } else if (first == 0) {
+                open = i;
+                hasOpeningContent = math.length() > 2;
+            }
+        }
+        return ends;
     }
 
     /** A literal \[ in prose must not absorb the rest of the source as a display formula. */

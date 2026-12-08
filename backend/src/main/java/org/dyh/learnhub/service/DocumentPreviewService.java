@@ -47,13 +47,22 @@ public class DocumentPreviewService {
     private final FileStorageService files;
 
     public Map<String, Object> preview(Long id) {
+        return preview(id, null, true);
+    }
+
+    public Map<String, Object> preview(Long id, Integer chapter, boolean outline) {
+        return preview(id, chapter, outline, false);
+    }
+
+    public Map<String, Object> preview(Long id, Integer chapter, boolean outline, boolean imageAnchors) {
         var item = files.download(id);
         String name = item.originName();
         int dot = name.lastIndexOf('.');
         String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
         try {
             Path path = item.resource().getFile().toPath();
-            Map<String, Object> result = new LinkedHashMap<>(render(path, ext));
+            Map<String, Object> result = new LinkedHashMap<>(chapter != null && "epub".equals(ext)
+                    ? EpubDocumentReader.preview(path, chapter, outline, imageAnchors) : render(path, ext));
             result.put("id", id);
             result.put("originName", name);
             result.put("ext", ext);
@@ -63,10 +72,17 @@ public class DocumentPreviewService {
         }
     }
 
+    public byte[] epubImage(Long id, String token) throws IOException {
+        var item = files.download(id);
+        if (!item.originName().toLowerCase(Locale.ROOT).endsWith(".epub")) throw new IOException("资料不是 EPUB");
+        return EpubDocumentReader.image(item.resource().getFile().toPath(), "epub:" + token);
+    }
+
     /** Package visible for tests using newly generated, isolated documents. */
     Map<String, Object> render(Path path, String ext) throws IOException {
+        if ("epub".equals(ext)) return EpubDocumentReader.preview(path);
         if (!Set.of("md", "markdown", "docx", "docm", "doc").contains(ext)) {
-            throw new IllegalArgumentException("原文预览支持 Word（docx/docm/doc）和 Markdown（md/markdown）");
+            throw new IllegalArgumentException("原文预览支持 EPUB、Word（docx/docm/doc）和 Markdown（md/markdown）");
         }
         if (Files.size(path) > MAX_FILE_BYTES) {
             throw new IllegalArgumentException("原文件超过 20 MiB，请下载原文件阅读");
@@ -342,7 +358,11 @@ public class DocumentPreviewService {
             Node extent = descendant(node, "extent");
             String cx = extent instanceof Element e ? e.getAttribute("cx") : "";
             String width = cx.matches("[0-9]{1,12}") ? ";width:" + Math.min(Long.parseLong(cx) / 9525.0, 1600) + "px" : "";
-            out.add("<img src=\"" + src + "\" alt=\"" + escape(alt) + "\" style=\"max-width:100%;height:auto" + width + "\">");
+            // Relationship IDs are local to their owning OOXML part (body, header, footnote, ...).
+            String part = out.owner.getPackagePart().getPartName().getName();
+            String source = part.matches("/word/[A-Za-z0-9_./-]+\\.xml") && id.matches("[A-Za-z0-9_.-]{1,100}")
+                    ? " data-word-image=\"word:" + part.substring(1) + "#" + id + "\"" : "";
+            out.add("<img src=\"" + src + "\" alt=\"" + escape(alt) + "\"" + source + " style=\"max-width:100%;height:auto" + width + "\">");
         }
     }
 

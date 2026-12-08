@@ -16,6 +16,15 @@ import static org.mockito.Mockito.*;
 class DocumentExtractionControllerTest {
     private final DocumentBlockRecognitionJobs blockJobs = mock(DocumentBlockRecognitionJobs.class);
 
+    @Test void acceptsAnExplicitSelectionWithoutTreatingAnInvalidScopeAsTheWholeReport() throws Exception {
+        var json = new ObjectMapper();
+        var type = DocumentExtractionController.BlockRecognitionJobRequest.class;
+        var request = json.readValue("{\"method\":\"vision\",\"blocks\":[{\"page\":8,\"blockId\":\"abc\"}]}", type);
+        assertEquals(List.of(new FileStorageService.BlockRecognitionRef(8, "abc")), request.blocks());
+        assertNull(json.readValue("{\"method\":\"vision\"}", type).blocks());
+        assertTrue(json.readValue("{\"method\":\"vision\",\"blocks\":null}", type).blocks().isEmpty());
+    }
+
     @Test void ambiguousSingleCropReturnsAnActionableReviewMessage() {
         var files = mock(FileStorageService.class);
         var controller = new DocumentExtractionController(files, mock(DocumentOcrClient.class), mock(DocumentVisionClient.class),
@@ -269,5 +278,35 @@ class DocumentExtractionControllerTest {
         assertEquals(capability, controller.capabilities().getData().get("deepseekOcr"));
         controller.startExtraction(8L, format);
         verify(jobs).startCleaning(8L, true, false, CleaningMethod.DEEPSEEK_OCR);
+    }
+
+    @Test void migrationUsesTheSelectedCleaningMethodAndKeepsTheLegacyDefault() {
+        var jobs = mock(DocumentProcessingJobs.class);
+        var vision = mock(DocumentVisionClient.class);
+        var deepSeek = mock(DocumentDeepSeekOcrClient.class);
+        var controller = new DocumentExtractionController(mock(FileStorageService.class), mock(DocumentOcrClient.class),
+                vision, jobs, mock(DocumentStructureClient.class), deepSeek, blockJobs);
+        var fileIds = List.of(41L, 42L);
+        var localRequest = new DocumentExtractionController.MigrationRequest(false, true, "ocr", fileIds);
+        var visionRequest = new DocumentExtractionController.MigrationRequest(false, true, "vision", fileIds);
+        var cloudRequest = new DocumentExtractionController.MigrationRequest(false, true, "deepseek_ocr", fileIds);
+        when(vision.capabilities()).thenReturn(Map.of("available", false, "reason", "合成视觉档案未配置"));
+        when(deepSeek.capabilities()).thenReturn(Map.of("available", false, "reason", "合成云端档案未配置"));
+        assertEquals("合成视觉档案未配置", assertThrows(IllegalArgumentException.class, () -> controller.migrate(visionRequest)).getMessage());
+        assertEquals("合成云端档案未配置", assertThrows(IllegalArgumentException.class, () -> controller.migrate(cloudRequest)).getMessage());
+        assertThrows(IllegalArgumentException.class, () -> controller.migrate(
+                new DocumentExtractionController.MigrationRequest(false, true, "unknown", fileIds)));
+        verifyNoInteractions(jobs);
+
+        when(vision.capabilities()).thenReturn(Map.of("available", true));
+        when(deepSeek.capabilities()).thenReturn(Map.of("available", true));
+        controller.migrate(localRequest);
+        controller.migrate(visionRequest);
+        controller.migrate(cloudRequest);
+        controller.migrate(null);
+        verify(jobs).startMigration(false, true, CleaningMethod.OCR, fileIds);
+        verify(jobs).startMigration(false, true, CleaningMethod.VISION, fileIds);
+        verify(jobs).startMigration(false, true, CleaningMethod.DEEPSEEK_OCR, fileIds);
+        verify(jobs).startMigration(false, true);
     }
 }

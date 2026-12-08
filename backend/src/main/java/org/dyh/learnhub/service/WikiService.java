@@ -1,5 +1,7 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
@@ -19,6 +21,7 @@ import org.commonmark.node.Text;
 import org.commonmark.parser.Parser;
 import org.dyh.learnhub.ai.AgentService;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.common.KnowledgeChangedEvent;
 import org.dyh.learnhub.entity.AppSetting;
@@ -729,7 +732,7 @@ public class WikiService {
     public Map<String, Object> startRecompile() {
         Job job = new Job(UUID.randomUUID().toString().substring(0, 8), "recompile", "impact");
         jobs.put(job.id, job);
-        jobRunner.submit(() -> recompile(job));
+        jobRunner.submit(ModelUsageRun.wrap("重新编译知识库 Wiki", () -> recompile(job)));
         return jobView(job.id);
     }
 
@@ -879,7 +882,7 @@ public class WikiService {
         Job job = new Job(UUID.randomUUID().toString().substring(0, 8), topicKey, t.id());
         job.model = t.model();
         jobs.put(job.id, job);
-        jobRunner.submit(() -> runGenerate(job, topic, m, t));
+        jobRunner.submit(ModelUsageRun.wrap("生成主题 Wiki", () -> runGenerate(job, topic, m, t)));
         return jobView(job.id);
     }
 
@@ -1026,7 +1029,7 @@ public class WikiService {
             Job job = new Job(UUID.randomUUID().toString().substring(0, 8), topicKey, t.id());
             job.model = t.model();
             jobs.put(job.id, job);
-            jobRunner.submit(() -> runGenerate(job, topic, m, t));
+            jobRunner.submit(ModelUsageRun.wrap("自动更新主题 Wiki", () -> runGenerate(job, topic, m, t)));
         } catch (Exception e) {
             log.warn("wiki 自动更新排程失败：{} - {}", topicKey, e.toString());
         }
@@ -1095,7 +1098,7 @@ public class WikiService {
         List<Map<String, String>> messages = List.of(
                 Map.of("role", "system", "content", system),
                 Map.of("role", "user", "content", sb.toString()));
-        try {
+        try (var usage = ModelUsageContext.open("主题 Wiki 生成", t.label())) {
             long started = System.currentTimeMillis();
             String out = client.chatStream(messages, t.baseUrl(), t.apiKey(), t.model(),
                     client.maxTokensOf(t.id()), 0.3,

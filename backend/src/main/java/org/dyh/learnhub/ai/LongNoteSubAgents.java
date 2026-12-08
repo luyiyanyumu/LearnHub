@@ -66,7 +66,8 @@ final class LongNoteSubAgents {
                 while (next < plan.size() && pending.size() < MAX_CONCURRENT
                         && remainingMillis.getAsLong() > 0) {
                     int index = next++;
-                    Future<Part> future = completed.submit(() -> write(index, plan.get(index), writer, remainingMillis));
+                    Future<Part> future = completed.submit(ModelUsageRun.wrapCallable("笔记长文生成",
+                            () -> write(index, plan.get(index), writer, remainingMillis)));
                     pending.put(future, index);
                 }
                 Future<Part> future = completed.poll();

@@ -1,5 +1,8 @@
-const TERMINAL = new Set(['completed', 'partial', 'failed'])
+const TERMINAL = new Set(['completed', 'partial', 'failed', 'cancelled'])
 const STORAGE_KEY = 'learnhub-document-tasks-v1'
+const DISMISSED_STORAGE_KEY = 'learnhub-dismissed-document-tasks-v1'
+const MAX_DISMISSED_TASKS = 100
+const TASK_ID = /^[\w-]{1,200}$/
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i
 
 export function extractionTasksFromRoute(query = {}) {
@@ -31,7 +34,7 @@ export function extractionTaskLabel(job) {
     const coverage = pendingScanCoverage(job)
     if (coverage?.totalPages > 0 && coverage.completedPages === coverage.totalPages) return '扫描完成，待审核发布'
   }
-  return { queued: '排队中', running: '处理中', pausing: '正在暂停', paused: '已暂停', completed: '已完成', partial: '部分完成，仍有内容待处理', failed: '处理失败' }[job?.status] || '等待状态'
+  return { queued: '排队中', running: '处理中', pausing: '正在暂停', paused: '已暂停', completed: '已完成', partial: '部分完成，仍有内容待处理', failed: '处理失败', cancelled: '已取消' }[job?.status] || '等待状态'
 }
 
 const PAGE_STAGE_LABELS = {
@@ -112,6 +115,11 @@ export function readExtractionTasks(storage = globalThis.localStorage) {
   try {
     const value = JSON.parse(storage?.getItem(STORAGE_KEY) || '{}')
     const tasks = Object.fromEntries(['media', 'migration'].filter(kind => validSavedTask(value?.[kind])).map(kind => [kind, value[kind]]))
+    const mediaByFile = {}
+    for (const job of [tasks.media, ...Object.values(value?.mediaByFile || {})]) {
+      if (validSavedTask(job) && /^[1-9]\d*$/.test(String(job.fileId))) mediaByFile[job.fileId] = job
+    }
+    if (Object.keys(mediaByFile).length) tasks.mediaByFile = mediaByFile
     const cleaning = {}
     const legacy = ['extraction', 'structure'].map(kind => ({ ...value?.[kind], kind }))
     for (const item of [...legacy, ...Object.values(value?.cleaning || {})]) {
@@ -125,7 +133,30 @@ export function readExtractionTasks(storage = globalThis.localStorage) {
 }
 
 function validSavedTask(item) {
-  return typeof item?.id === 'string' && /^[\w-]{1,200}$/.test(item.id) && !extractionTaskFinished(item)
+  return validTaskId(item?.id) && !extractionTaskFinished(item)
+}
+
+function validTaskId(id) {
+  return typeof id === 'string' && TASK_ID.test(id)
+}
+
+export function readDismissedExtractionTasks(storage) {
+  try {
+    const target = storage === undefined ? globalThis.localStorage : storage
+    const value = JSON.parse(target?.getItem(DISMISSED_STORAGE_KEY) || '[]')
+    return new Set(Array.isArray(value) ? value.filter(validTaskId).slice(-MAX_DISMISSED_TASKS) : [])
+  } catch { return new Set() }
+}
+
+export function rememberDismissedExtractionTask(id, storage) {
+  if (!validTaskId(id)) return
+  try {
+    const target = storage === undefined ? globalThis.localStorage : storage
+    const dismissed = readDismissedExtractionTasks(target)
+    dismissed.delete(id)
+    dismissed.add(id)
+    target?.setItem(DISMISSED_STORAGE_KEY, JSON.stringify([...dismissed].slice(-MAX_DISMISSED_TASKS)))
+  } catch { /* A denied storage write does not affect dismissal in the current view. */ }
 }
 
 export function rememberExtractionTask(kind, job, storage = globalThis.localStorage) {
@@ -142,6 +173,17 @@ export function rememberExtractionTask(kind, job, storage = globalThis.localStor
       }
       if (Object.keys(cleaning).length) tasks.cleaning = cleaning
       else delete tasks.cleaning
+    } else if (kind === 'media' && item) {
+      const active = tasks.mediaByFile || {}
+      if (validSavedTask(item) && /^[1-9]\d*$/.test(String(item.fileId))) active[item.fileId] = item
+      else for (const [id, saved] of Object.entries(active)) if (saved.id === item.id) delete active[id]
+      if (Object.keys(active).length) {
+        tasks.mediaByFile = active
+        tasks.media = validSavedTask(item) ? item : Object.values(active)[0]
+      } else {
+        delete tasks.mediaByFile
+        delete tasks.media
+      }
     } else if (validSavedTask(item)) tasks[kind] = item
     else delete tasks[kind]
     storage?.setItem(STORAGE_KEY, JSON.stringify(tasks))

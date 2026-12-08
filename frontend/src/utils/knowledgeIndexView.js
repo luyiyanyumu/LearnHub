@@ -34,19 +34,40 @@ export function maintenanceTime(value) {
   return Number.isFinite(time.getTime()) ? time.toLocaleString('zh-CN', { hour12: false }) : '—'
 }
 
+export function maintenanceProgress(progress) {
+  if (!progress) return null
+  const { current, total, unit } = progress
+  const detail = typeof progress.detail === 'string' ? progress.detail.trim() : ''
+  if (!Number.isSafeInteger(current) || !Number.isSafeInteger(total) || current < 0 || total <= 0 || current > total) {
+    return detail ? { detail, label: '', percentage: null } : null
+  }
+  const suffix = typeof unit === 'string' && unit.trim() ? ` ${unit.trim()}` : ''
+  return {
+    detail,
+    label: `${current.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')}${suffix}`,
+    percentage: current === total ? 100 : Math.min(99.9, Math.round(current / total * 1000) / 10),
+  }
+}
+
 /** One read at a time, no automatic writes, and no response may outlive its owner. */
-export function createKnowledgeMaintenanceLoader({ load, onState, interval = 5000, setTimer = setTimeout, clearTimer = clearTimeout }) {
-  let active = false, disposed = false, revision = 0, timer, controller
+export function createKnowledgeMaintenanceLoader({ load, onState, interval = 5000, liveInterval = 1000, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  let active = false, disposed = false, live = false, revision = 0, timer, controller
   let state = { status: null, loading: false, submitting: false, error: '' }
   const publish = changes => { state = { ...state, ...changes }; if (!disposed) onState(state) }
   function cancelRead() { clearTimer(timer); timer = undefined; controller?.abort(); controller = null }
-  function schedule() { if (active && !disposed && !state.submitting) timer = setTimer(() => { timer = undefined; refresh() }, interval) }
-  async function refresh() {
+  function schedule() {
+    if (!active || disposed || state.submitting) return
+    const { status } = state
+    const progressing = status?.running || (status?.pending && (status.enabled !== false || status.nextRunAt))
+    const delay = live && progressing && !state.error ? liveInterval : interval
+    timer = setTimer(() => { timer = undefined; void refresh(true) }, delay)
+  }
+  async function refresh(background = false) {
     if (disposed || state.submitting) return false
     cancelRead()
     const current = ++revision
     const request = controller = new AbortController()
-    publish({ loading: true, error: '' })
+    if (!background || !state.status) publish({ loading: true, error: '' })
     try {
       const status = await load(request.signal)
       if (disposed || current !== revision) return false
@@ -61,9 +82,21 @@ export function createKnowledgeMaintenanceLoader({ load, onState, interval = 500
     }
   }
   return {
-    refresh,
+    refresh: () => refresh(),
     start() { if (disposed) return; active = true; return refresh() },
     stop() { active = false; cancelRead(); if (!state.submitting) { revision++; publish({ loading: false }) } },
+    setLive(value) {
+      if (disposed || live === value) return
+      live = value
+      if (live) return controller ? undefined : refresh()
+      const wasReading = !!controller
+      cancelRead()
+      if (wasReading) {
+        revision++
+        if (state.loading) publish({ loading: false })
+      }
+      schedule()
+    },
     async submit(action) {
       if (disposed || state.submitting) return false
       cancelRead(); const current = ++revision

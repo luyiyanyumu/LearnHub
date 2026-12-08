@@ -41,7 +41,7 @@ const props = defineProps({
   sourceLocation: { type: Object, default: null },
   cropSelection: { type: Object, default: null },
 })
-const emit = defineEmits(['crop-change'])
+const emit = defineEmits(['crop-change', 'reading-state'])
 
 /**
  * 工作线程 URL 后面挂一个版本查询串。
@@ -69,6 +69,8 @@ const rendering = ref(false)
 /** 连续模式的页容器：key = 页码，value = { canvas, textLayer } 的 ref 集合 */
 const pages = ref([])               // [{ n, canvas, text }] —— 连续模式用
 const textSpans = ref(0)
+const continuousPageSize = ref(null)
+const continuousAvailableWidth = ref(0)
 
 const translationReader = ref(null)
 
@@ -79,11 +81,21 @@ let resizeTimer = null
 let observedWidth = 0
 let io = null
 let saveTimer = null
+let closed = false
 let pendingJump = null
 let pendingLocate = null
 
 const displayScale = computed(() => scale.value)
 const pageLabel = computed(() => `${pageNo.value} / ${totalPages.value || '–'}`)
+const continuousPlaceholder = computed(() => {
+  if (!continuousPageSize.value) return undefined
+  const { width, height } = continuousPageSize.value
+  const ratio = fitWidth.value ? Math.max(0.2, continuousAvailableWidth.value / width) : scale.value
+  return {
+    '--pdf-placeholder-width': `${Math.floor(width * ratio)}px`,
+    '--pdf-placeholder-height': `${Math.floor(height * ratio)}px`,
+  }
+})
 const regionStyle = computed(() => sourceRegionStyle(props.sourceLocation))
 const cropPage = computed(() => Number(props.cropSelection?.page))
 const cropPageDimensions = reactive(new Map())
@@ -98,6 +110,7 @@ async function open() {
   error.value = ''
   outline.value = []
   pages.value = []
+  continuousPageSize.value = null
   cropPageDimensions.clear()
   try {
     doc = await pdfjsLib.getDocument({ url: props.src, withCredentials: false }).promise
@@ -179,12 +192,12 @@ function visiblePages() {
 
 async function render() {
   if (!doc) return
+  scheduleSave()
   if (mode.value === 'continuous') {
     await buildContinuous()
   } else {
     await buildFixed()
   }
-  scheduleSave()
 }
 
 /** 单页/双页：渲染到同一块画布区域（每页一个 canvas + 文字层） */
@@ -205,6 +218,15 @@ async function buildFixed() {
 async function buildContinuous() {
   const host = wrap.value
   if (!host) return
+  const currentDocument = doc
+  if (!continuousPageSize.value) {
+    const firstPage = await currentDocument.getPage(1)
+    if (currentDocument !== doc || mode.value !== 'continuous' || host !== wrap.value) return
+    const { width, height } = firstPage.getViewport({ scale: 1 })
+    continuousPageSize.value = { width, height }
+  }
+  const { paddingLeft, paddingRight } = getComputedStyle(host)
+  continuousAvailableWidth.value = host.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight)
   pages.value = Array.from({ length: totalPages.value }, (_, i) => ({
     n: i + 1, canvas: null, text: null, spans: 0, holder: null,
   }))
@@ -243,7 +265,7 @@ async function renderOne(n, holder, fixed) {
     let s = scale.value
     if (fitWidth.value && wrap.value) {
       const base = page.getViewport({ scale: 1 })
-      const avail = (fixed ? wrap.value.clientWidth : wrap.value.clientWidth) - 24
+      const avail = fixed ? wrap.value.clientWidth - 24 : continuousAvailableWidth.value
       s = Math.max(0.2, avail / (base.width * (mode.value === 'double' ? 2 : 1)))
       scale.value = s
     }
@@ -317,10 +339,10 @@ async function revealSourceLocation(n, holder) {
 function go(delta) {
   const step = mode.value === 'double' ? 2 : 1
   const next = Math.min(Math.max(1, pageNo.value + delta * step), totalPages.value || 1)
-  if (next !== pageNo.value) {
-    pageNo.value = next
-    render()
-  }
+  if (next === pageNo.value) return false
+  pageNo.value = next
+  render()
+  return true
 }
 
 function jump(p) {
@@ -355,7 +377,14 @@ function setMode(m) {
 async function rerenderAll() {
   const host = wrap.value
   if (!host) return
-  host.querySelectorAll('.pdf-page-box').forEach((b) => { b.dataset.done = '0' })
+  host.querySelectorAll('.pdf-page-box').forEach((box) => {
+    box.dataset.done = '0'
+    if (mode.value === 'continuous') {
+      const canvas = box.querySelector('.pdf-canvas')
+      canvas?.style.removeProperty('width')
+      canvas?.style.removeProperty('height')
+    }
+  })
   if (mode.value === 'continuous') {
     pages.value.forEach((p) => { p.spans = 0 })
     textSpans.value = 0
@@ -398,19 +427,25 @@ async function translateFullPage() {
 // ------------------------------------------------------------------
 
 function scheduleSave() {
-  if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => {
-    fileApi.saveReading(props.fileId, {
-      page: pageNo.value,
-      scale: Number(scale.value.toFixed(2)),
-      mode: mode.value,
-    }).catch(() => { /* 保存失败不打扰阅读 */ })
-  }, 1200)
+  if (closed) return
+  clearTimeout(saveTimer)
+  const position = { page: pageNo.value, scale: Number(scale.value.toFixed(2)), mode: mode.value }
+  emit('reading-state', props.fileId, position)
+  saveTimer = setTimeout(flushReadingState, 1200)
+}
+
+function flushReadingState() {
+  if (saveTimer === null) return
+  clearTimeout(saveTimer)
+  saveTimer = null
+  fileApi.saveReading(props.fileId, {
+    page: pageNo.value, scale: Number(scale.value.toFixed(2)), mode: mode.value,
+  }).catch(() => { /* 保存失败不打扰阅读 */ })
 }
 
 /** 连续模式下滚动会改变"当前页"：用视口中心最近的页更新页码（页码也用于保存位置） */
 function onScroll() {
-  if (mode.value !== 'continuous' || !wrap.value) return
+  if (mode.value !== 'continuous' || !wrap.value?.clientHeight) return
   const boxes = wrap.value.querySelectorAll('.pdf-page-box')
   const mid = wrap.value.scrollTop + wrap.value.clientHeight / 3
   let cur = pageNo.value
@@ -423,13 +458,12 @@ function onScroll() {
   }
 }
 
-function onKey(e) {
-  if (!wrap.value?.getClientRects().length) return
-  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
-  const tag = (e.target?.tagName || '').toLowerCase()
-  if (['input', 'textarea', 'select', 'button'].includes(tag) || e.target?.isContentEditable) return
-  if (e.key === 'PageDown' || e.key === 'ArrowRight') go(1)
-  else if (e.key === 'PageUp' || e.key === 'ArrowLeft') go(-1)
+const pageKeys = new Map([['PageDown', 1], ['ArrowRight', 1], ['PageUp', -1], ['ArrowLeft', -1]])
+function onKey(event) {
+  const delta = pageKeys.get(event.key)
+  if (!delta || event.defaultPrevented || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
+  if (event.target.isContentEditable || event.target.closest('input, textarea, select, button')) return
+  if (go(delta)) event.preventDefault()
 }
 
 watch(() => props.src, open)
@@ -446,17 +480,18 @@ watch(cropPage, page => {
 }, { immediate: true, flush: 'post' })
 defineExpose({ jump, focusSource: () => wrap.value?.focus({ preventScroll: true }) })
 onBeforeUnmount(() => {
+  closed = true
   if (renderTask) { try { renderTask.cancel() } catch (e) { /* ignore */ } }
   if (resizeObserver) resizeObserver.disconnect()
   if (resizeTimer) clearTimeout(resizeTimer)
   if (io) io.disconnect()
-  if (saveTimer) clearTimeout(saveTimer)
+  flushReadingState()
   if (doc) { try { doc.destroy() } catch (e) { /* ignore */ } }
-  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('pagehide', flushReadingState)
 })
 
 open()
-window.addEventListener('keydown', onKey)
+window.addEventListener('pagehide', flushReadingState)
 </script>
 
 <template>
@@ -505,10 +540,10 @@ window.addEventListener('keydown', onKey)
         </template>
       </aside>
 
-      <div ref="wrap" class="pdf-canvas-wrap" tabindex="-1" aria-label="PDF 原文页面" @scroll="onScroll">
+      <div ref="wrap" class="pdf-canvas-wrap reader-scroll-surface" tabindex="0" role="region" aria-label="PDF 原文页面" @scroll="onScroll" @keydown="onKey">
         <div v-if="loading" class="pdf-state">正在解析 PDF…</div>
         <div v-else-if="error" class="pdf-state pdf-error">{{ error }}</div>
-        <div class="pdf-pages" :class="'mode-' + mode">
+        <div class="pdf-pages" :class="'mode-' + mode" :style="mode === 'continuous' ? continuousPlaceholder : undefined">
           <div
             v-for="p in pages"
             :key="p.n"
@@ -633,6 +668,7 @@ window.addEventListener('keydown', onKey)
 /* 画布区 */
 .pdf-canvas-wrap {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   background: #6b7280;
@@ -672,6 +708,13 @@ window.addEventListener('keydown', onKey)
   position: relative;
   z-index: 1;
   pointer-events: none;  /* 命中测试交给上层文字层：canvas 不拦鼠标 */
+}
+.mode-continuous .pdf-canvas {
+  width: var(--pdf-placeholder-width);
+  height: var(--pdf-placeholder-height);
+}
+.mode-continuous .pdf-page-box:not([data-done='1']) .pdf-textlayer {
+  visibility: hidden;
 }
 .pdf-page-no {
   position: absolute;

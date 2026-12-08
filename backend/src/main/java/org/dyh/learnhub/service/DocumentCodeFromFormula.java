@@ -33,6 +33,16 @@ final class DocumentCodeFromFormula {
             + "|(?:return|throw)\\h+[^;]+;"
             + "|" + IDENTIFIER + "(?:\\." + IDENTIFIER + ")+\\h*\\(.*\\)\\h*;");
     private static final Pattern CLOSING_BRACE = Pattern.compile("}[;]?");
+    private static final String PYTHON_NAME = "[A-Za-z_]\\w*";
+    private static final String PYTHON_MEMBER = PYTHON_NAME + "(?:\\." + PYTHON_NAME + ")*";
+    private static final String PYTHON_VALUE = "(?:" + PYTHON_MEMBER + "|-?\\d+(?:\\.\\d+)?)";
+    private static final String PYTHON_STRING =
+            "(?:[rR]?(?:\"(?:[^\"\\\\\\r\\n]|\\\\[^\\r\\n])*+\"|'(?:[^'\\\\\\r\\n]|\\\\[^\\r\\n])*+'))";
+    private static final Pattern PYTHON_LINE = Pattern.compile(
+            "(?:if|elif|while)\\h+" + PYTHON_VALUE + "\\h*(?:==|!=|<=|>=)\\h*" + PYTHON_VALUE + "\\h*:"
+            + "|" + PYTHON_NAME + "\\h*=\\h*" + PYTHON_NAME + "(?:\\." + PYTHON_NAME + ")+\\h*\\(\\h*"
+            + PYTHON_STRING + "(?:\\h*,\\h*(?:" + PYTHON_STRING + "|" + PYTHON_VALUE + "))*+\\h*\\)"
+            + "(?:\\." + PYTHON_NAME + "\\(\\))*");
     private static final Pattern CODE_WRAPPER = Pattern.compile(
             "(?<![\\w$])\\\\(?:texttt|mathtt|mathrm|text|operatorname)"
             + "\\{((?:\\\\[{}%_$#&]|[^{}\\\\])*)\\}(?![\\w$])");
@@ -44,15 +54,15 @@ final class DocumentCodeFromFormula {
     record Snippet(String code, String language) { }
 
     static Snippet detect(String sourceText, String latex) {
-        var original = recognize(sourceText);
+        var original = recognize(sourceText, true);
         if (original != null) return original;
         var candidate = unwrapLatex(latex);
         if (candidate == null || sourceText != null && !sourceText.isBlank() && !sourceText.strip().equals(latex.strip()))
             return null;
-        return recognize(candidate);
+        return recognize(candidate, candidate.equals(latex.strip()));
     }
 
-    private static Snippet recognize(String code) {
+    private static Snippet recognize(String code, boolean literal) {
         if (code == null || code.isBlank() || code.length() > MAX_CHARS) return null;
         if (code.codePoints().anyMatch(cp -> cp == 0xfffd || Character.getType(cp) == Character.PRIVATE_USE
                 || Character.isISOControl(cp) && cp != '\n' && cp != '\r' && cp != '\t')) return null;
@@ -67,6 +77,8 @@ final class DocumentCodeFromFormula {
         if (lines.stream().anyMatch(DocumentCodeFromFormula::isCodeLine)
                 && lines.stream().allMatch(line -> isCodeLine(line) || CLOSING_BRACE.matcher(line).matches()))
             return new Snippet(code, "java");
+        if (literal && lines.stream().allMatch(line -> PYTHON_LINE.matcher(line).matches()))
+            return new Snippet(code, "python");
         return null;
     }
 

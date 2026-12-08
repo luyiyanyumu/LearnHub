@@ -263,11 +263,16 @@ final class AgentChatProgress {
             case "update_note", "append_to_note", "edit_note" -> "准备笔记修改";
             case "write_long_note" -> "生成完整笔记";
             case "write_note_sections" -> "分批生成笔记片段";
+            case AgentContentBatch.TOOL -> "试运行批量内容改动";
             case "set_reply_actions" -> "设置本轮操作选项";
             case "create_quick_ref", "update_quick_ref" -> "准备速查卡修改";
             case "add_file_from_url" -> "准备导入资料";
             case "create_word_document" -> "准备 Word 文档";
             case "inspect_capabilities" -> "检查现有工具与项目源码";
+            case AgentService.LIST_SOURCE_FILES -> "查找本地源码文件";
+            case AgentService.READ_SOURCE_FILE -> "读取本地源码";
+            case AgentService.SOURCE_WORKSPACE_TERMINAL -> "查询工作副本的终端状态";
+            case AgentService.SOURCE_PATCH_TOOL -> "校验补丁并准备确认";
             case "evolve_tool" -> "审查并测试自适应工具";
             case "test_adaptive_tool" -> "试运行代码工具与合成测试";
             case "manage_adaptive_tool" -> "管理自适应工具版本";

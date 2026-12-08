@@ -20,8 +20,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
+import static org.dyh.learnhub.service.KnowledgeMaintenanceService.StepProgress;
 import static org.dyh.learnhub.service.KnowledgeMaintenanceService.StepResult;
 
 /** Real operations behind the serial scheduler. Every job is observed until its actual result. */
@@ -52,6 +54,7 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
     private String wikiMaterialRevision = "";
     private final Set<String> checkedWikiMaterials = new LinkedHashSet<>();
     private final Map<String, String> unavailableWikiMaterials = new LinkedHashMap<>();
+    private final Set<String> updatedWikiTopics = new LinkedHashSet<>();
     private String lastWikiAttempt = "";
 
     public KnowledgeMaintenanceOperations(KnowledgeMaintenanceSourceMapper sources, AppSettingMapper settingsStore,
@@ -101,28 +104,28 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         return revision;
     }
 
-    @Override public StepResult execute(String step) throws Exception {
+    @Override public StepResult execute(String step, Consumer<StepProgress> report) throws Exception {
         if (input == null) fingerprint();
         return switch (step) {
-            case "index" -> maintainIndex();
-            case "wiki" -> maintainWiki();
-            case "graph" -> maintainGraph();
+            case "index" -> maintainIndex(report);
+            case "wiki" -> maintainWiki(report);
+            case "graph" -> maintainGraph(report);
             case "documents" -> maintainDocuments();
             case "communities" -> maintainCommunities();
-            case "summaries" -> maintainSummaries();
+            case "summaries" -> maintainSummaries(report);
             case "check" -> maintainCheck();
             default -> throw new IllegalArgumentException("未知维护步骤: " + step);
         };
     }
 
-    private StepResult maintainIndex() throws Exception {
+    private StepResult maintainIndex(Consumer<StepProgress> report) throws Exception {
         var cfg = configuration.snapshot();
         if (!cfg.vectorEnabled() || !cfg.autoIndex()) return done("自动向量索引已关闭，关键词检索仍可用");
         Map<String, Object> state = index.status();
         if (!Boolean.TRUE.equals(state.get("configured"))) return input.readableSources() == 0
                 ? done("暂无待索引原文") : waiting(text(state.get("reason")));
         if (Boolean.TRUE.equals(state.get("embeddingChanged"))) {
-            await(index.startRebuild(), index::jobView);
+            await(index.startRebuild(), index::jobView, job -> report.accept(jobProgress(job, "个来源", "更新检索索引")));
         } else {
             Map<String, Object> result = index.reindexAutomatically();
             if (Boolean.TRUE.equals(result.get("skipped"))) return waiting(text(result.get("reason")));
@@ -137,12 +140,13 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         return done("索引已同步");
     }
 
-    private StepResult maintainWiki() throws Exception {
+    private StepResult maintainWiki(Consumer<StepProgress> report) throws Exception {
         if (input.readableSources() == 0) return done("暂无可生成知识页的原文，已有页面保留供核对");
         String revision = input.fingerprint();
         AppSetting compiled = settingsStore.selectById(ENTITY_REVISION);
         if (compiled == null || !revision.equals(compiled.getSettingValue())) {
-            Map<String, Object> result = await(entities.startAutomatically(), entities::view);
+            Map<String, Object> result = await(entities.startAutomatically(), entities::view,
+                    job -> report.accept(jobProgress(job, "项", "编译知识页")));
             if (Boolean.FALSE.equals(result.get("automatic"))) return waiting("已有手动编译任务，完成后继续自动补齐");
             if (!revision.equals(fingerprint())) return waiting("编译期间原文已更新，将继续处理新版本");
             saveEntityRevision(revision);
@@ -152,6 +156,7 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         if (!revision.equals(wikiMaterialRevision)) {
             checkedWikiMaterials.clear();
             unavailableWikiMaterials.clear();
+            updatedWikiTopics.clear();
             wikiMaterialRevision = revision;
         }
         List<String> unchecked = candidates.stream().filter(row -> "entity".equals(text(row.get("topicType"))))
@@ -163,6 +168,8 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         // Wrap after the last attempted key, so one failed page cannot monopolise every retry batch.
         List<Map<String, Object>> eligible = candidates.stream()
                 .filter(row -> !unavailableWikiMaterials.containsKey(text(row.get("topicKey")))).toList();
+        updatedWikiTopics.removeAll(eligible.stream().map(row -> text(row.get("topicKey"))).toList());
+        int total = updatedWikiTopics.size() + eligible.size();
         List<Map<String, Object>> ordered = new ArrayList<>();
         for (Map<String, Object> topic : eligible)
             if (text(topic.get("topicKey")).compareTo(lastWikiAttempt) > 0) ordered.add(topic);
@@ -174,11 +181,20 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         for (Map<String, Object> topic : ordered) {
             if (attempted >= WIKI_BATCH) break;
             String key = text(topic.get("topicKey"));
+            String title = text(topic.get("title")).isBlank() ? key : text(topic.get("title"));
             attempted++;
             lastWikiAttempt = key;
+            report.accept(new StepProgress(updatedWikiTopics.size(), total, "页", "正在准备《" + title + "》"));
             try {
-                await(wiki.startGenerate(key, null), wiki::jobView);
+                await(wiki.startGenerate(key, null), wiki::jobView, job -> {
+                    String detail = "《" + title + "》 · " + jobStage(job, "正在生成");
+                    int chars = number(job.get("chars"));
+                    if (chars > 0) detail += " · 已生成 " + chars + " 字";
+                    report.accept(new StepProgress(updatedWikiTopics.size(), total, "页", detail));
+                });
+                updatedWikiTopics.add(key);
                 processed++;
+                report.accept(new StepProgress(updatedWikiTopics.size(), total, "页", "已更新《" + title + "》"));
             } catch (InterruptedException interrupted) {
                 throw interrupted;
             } catch (Exception failure) {
@@ -203,9 +219,9 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         return !Boolean.TRUE.equals(topic.get("generated")) || Boolean.TRUE.equals(topic.get("stale"));
     }
 
-    private StepResult maintainGraph() {
+    private StepResult maintainGraph(Consumer<StepProgress> report) {
         if (pipeline.hasRunningJobs()) return waiting("已有概念图谱任务，完成后继续维护");
-        Map<String, Object> result = concepts.maintain(3);
+        Map<String, Object> result = concepts.maintain(3, report);
         return new StepResult(Boolean.TRUE.equals(result.get("complete")), text(result.get("message")));
     }
 
@@ -229,13 +245,16 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         return done("关联、规则推理和社区划分已更新");
     }
 
-    private StepResult maintainSummaries() {
+    private StepResult maintainSummaries(Consumer<StepProgress> report) {
         var status = summaries.status();
-        if (number(status.get("missing")) + number(status.get("stale")) == 0) return done("社区摘要已同步");
+        int total = number(status.get("missing")) + number(status.get("stale"));
+        if (total == 0) return done("社区摘要已同步");
+        report.accept(new StepProgress(0, total, "篇", "正在生成本批社区摘要"));
         Map<String, Object> result = summaries.summarize(3);
         if (number(result.get("failed")) > 0) throw new IllegalStateException("部分社区摘要生成失败，稍后自动重试");
         var after = summaries.status();
         int remaining = number(after.get("missing")) + number(after.get("stale"));
+        report.accept(new StepProgress(total - remaining, total, "篇", "本轮社区摘要已保存"));
         return new StepResult(remaining == 0, remaining == 0 ? "社区摘要已同步" : "还有 " + remaining + " 个社区摘要待生成");
     }
 
@@ -253,7 +272,8 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
         else settingsStore.updateById(row);
     }
 
-    static Map<String, Object> await(Map<String, Object> initial, Function<String, Map<String, Object>> status)
+    private static Map<String, Object> await(Map<String, Object> initial, Function<String, Map<String, Object>> status,
+                                             Consumer<Map<String, Object>> observer)
             throws InterruptedException {
         String id = text(initial.get("jobId"));
         if (id.isBlank()) throw new IllegalStateException("维护任务没有返回任务编号");
@@ -265,9 +285,19 @@ public class KnowledgeMaintenanceOperations implements KnowledgeMaintenanceServi
                 throw new IllegalStateException("维护任务未完成：" + text(current.get("error")));
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException("后台维护已停止");
             if (System.nanoTime() >= deadline) throw new IllegalStateException("维护任务仍在运行，稍后核对后继续");
+            observer.accept(current);
             Thread.sleep(250);
             current = status.apply(id);
         }
+    }
+
+    private static StepProgress jobProgress(Map<String, Object> job, String unit, String fallback) {
+        return new StepProgress(number(job.get("done")), number(job.get("total")), unit, jobStage(job, fallback));
+    }
+
+    private static String jobStage(Map<String, Object> job, String fallback) {
+        String stage = text(job.get("stage"));
+        return stage.isBlank() ? fallback : stage;
     }
 
     private String serialize(Object value) {

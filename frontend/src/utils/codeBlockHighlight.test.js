@@ -30,3 +30,22 @@ test('reading and editing share lazy language support and unknown languages reta
     assert.equal(await loadCodeBlockLanguage(language), null)
   }
 })
+
+test('terminal modes keep separate syntax and reuse support for saved aliases', async () => {
+  const fixtures = [
+    { name: 'cmd', aliases: ['CMD', 'bat', 'batch', 'dos'], source: '@echo off\nREM sample\nset ITEM=%~dp0\necho !ITEM!',
+      expected: [['echo', 'tok-keyword'], ['REM sample', 'tok-comment'], ['%~dp0', 'tok-variableName'], ['!ITEM!', 'tok-variableName']] },
+    { name: 'bash', aliases: ['sh', 'zsh', 'shell'], source: '# sample\nfor name in "$HOME"; do\n  echo "$name"\ndone',
+      expected: [['# sample', 'tok-comment'], ['for', 'tok-keyword'], ['$HOME', 'tok-variableName']] },
+    { name: 'powershell', aliases: ['PowerShell', 'PS1', 'pwsh'], source: '# sample\nforeach ($name in $names) { Write-Output "sample" }',
+      expected: [['# sample', 'tok-comment'], ['foreach', 'tok-keyword'], ['$name', 'tok-variableName'], ['"sample"', 'tok-string']] },
+  ]
+  for (const { name, aliases, source, expected } of fixtures) {
+    const support = await loadCodeBlockLanguage(name)
+    assert.ok(support, `${name} has a CodeMirror mode`)
+    for (const alias of aliases) assert.strictEqual(await loadCodeBlockLanguage(alias), support)
+    const lines = highlightCodeBlockLines(source, support)
+    assert.equal(lines.map(line => line.map(token => token.text).join('')).join('\n'), source)
+    for (const [text, className] of expected) assert.ok(lines.flat().some(token => token.text === text && token.className.includes(className)))
+  }
+})

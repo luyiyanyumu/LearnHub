@@ -297,7 +297,7 @@ defineExpose({ focusBlock })
       <el-pagination v-model:current-page="pageIndex" :page-count="viewCount" :pager-count="5" :disabled="activeRecognitions.size > 0" layout="prev, pager, next, jumper" small />
     </div>
 
-    <div class="doc-scroll">
+    <div class="doc-scroll reader-scroll-surface" tabindex="0" role="region" aria-label="按块阅读正文">
       <article v-for="pg in visiblePages" :key="pg.page" class="doc-page" :data-page="pg.page" tabindex="-1">
         <div class="doc-page-sep">
           <span>{{ pageDescription(pg) }}<template v-if="pg.columns > 1"> · {{ pg.columns }} 栏</template></span>
@@ -323,7 +323,7 @@ defineExpose({ focusBlock })
             :data-block-id="b.id"
             :style="presentationStyle(b)"
             tabindex="-1"
-            @open-original="emit('open-original', $event)"
+            @open-original="b.id ? emit('open-region', { ...b, page: pg.page }) : emit('open-original', $event)"
             @open-region="emit('open-region', $event)"
             @persisted="emit('persisted', $event)"
             @update-latex="correctFormula(pg.page, i, $event)"

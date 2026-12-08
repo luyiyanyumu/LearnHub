@@ -18,8 +18,9 @@ class ServerTests(unittest.TestCase):
         self.active = 0
         self.gate = threading.Lock()
 
-        def recognizer(raw, runtime, timeout):
+        def recognizer(raw, runtime, timeout, *, mode=None):
             self.calls.append(raw)
+            self.mode = mode
             if raw == b"slow":
                 with self.gate:
                     self.active += 1
@@ -64,6 +65,14 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.request(path=path)[0], 400)
         self.assertEqual(self.request(path="/other")[0], 404)
         self.assertFalse(self.calls)
+
+    def test_code_mode_is_explicit_and_fixed(self):
+        self.assertEqual(self.request(headers={"X-LearnHub-OCR-Mode": "code"})[0], 200)
+        self.assertEqual(self.mode, "code")
+        self.assertEqual(self.request(headers={"X-LearnHub-OCR-Mode": "code,other"})[0], 400)
+        self.assertEqual(self.calls, [b"png"])
+        self.assertEqual(self.request()[0], 200)
+        self.assertIsNone(self.mode)
 
     def test_json_urls_credentials_and_wrong_media_type_never_reach_recognizer(self):
         self.assertEqual(self.request(body=b'{"url":"https://example.invalid"}', headers={"Content-Type": "application/json"})[0], 415)

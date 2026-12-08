@@ -175,6 +175,22 @@ class TripleExtractorMaintenanceTest {
         assertTrue(parts.stream().allMatch(part -> part.equals(formula) || part.length() <= 4000));
     }
 
+    @Test void proseDollarMarkersDoNotReverseTheNextDisplayFormulaOrGroupSubsequentPages() {
+        String prose = "这是跨页的合成正文，用于检验普通段落可以分批读取。\n".repeat(1600);
+        String formula = "$$\n" + "x = y + z \\\\\n".repeat(500) + "$$\n";
+        String attachedDelimiters = "$$a=b\n" + "x = y + z \\\\\n".repeat(500) + "c=d$$\n";
+        String inline = "同行公式 $$" + "x + ".repeat(1300) + "y$$ 结束。\n";
+        String quoted = "> $$\n" + "> x = y + z \\\\\n".repeat(500) + "> $$\n";
+        String source = "普通正文里的字面量 $$ 和 `$$`。\n\n$$\n\n" + formula + "\n" + prose
+                + "\n字面量 \\$$ 也保留。\n\n" + attachedDelimiters + "\n" + inline + "\n" + quoted;
+
+        List<String> parts = TripleExtractor.splitSource(source, 4000);
+
+        assertEquals(source, String.join("", parts));
+        assertEquals(List.of(formula, attachedDelimiters, inline, quoted),
+                parts.stream().filter(part -> part.length() > 4000).toList());
+    }
+
     @Test void atomicFormulaBeyondHardCeilingFailsClearlyWithoutAnyModelRequest() {
         String body = "x".repeat(32_001);
         for (String source : List.of("$$\n" + body + "\n$$\n", "\\[\n" + body + "\n\\]\n")) {

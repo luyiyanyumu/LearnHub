@@ -125,6 +125,7 @@ public class AgentAppCommands {
         String path = command.path();
         String sample = SLOT.matcher(path).replaceAll("value");
         if (!METHODS.contains(command.method()) || !path.startsWith("/api/") || path.startsWith("/api/cli/")
+                || path.startsWith("/api/source-workspace/worker/")
                 || !sample.matches("[A-Za-z0-9_./-]+") || sample.contains("//")
                 || !URI.create(sample).normalize().getPath().equals(sample)) return "此路由不在应用命令执行范围内。";
         if (path.equals("/api/ai/chat") || path.equals("/api/ai/chat-stream")) return "内置智能体不能递归开启自己的对话。";

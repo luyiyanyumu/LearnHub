@@ -347,13 +347,17 @@ public class FileStorageService {
             return;
         }
         int done = 0;
-        for (FileInfo info : todo) {
-            Path path = storageDir().resolve(info.getStoreName());
-            if (!Files.exists(path)) {
-                continue;
-            }
-            extractInto(info, path, false);
-            done++;
+        for (FileInfo item : todo) {
+            var lock = extractionLocks.computeIfAbsent(item.getId(), unused -> new java.util.concurrent.locks.ReentrantLock());
+            if (!lock.tryLock()) continue;
+            try {
+                FileInfo info = fileInfoMapper.selectById(item.getId());
+                if (info == null || info.getTextStatus() != null && !Set.of("pending", "failed").contains(info.getTextStatus())) continue;
+                Path path = storageDir().resolve(info.getStoreName());
+                if (!Files.exists(path)) continue;
+                extractInto(info, path, false);
+                done++;
+            } finally { lock.unlock(); }
         }
         log.info("启动补抽正文：{} 条", done);
         if (done > 0) {
@@ -406,8 +410,17 @@ public class FileStorageService {
         // Preserve compatibility with lightweight callers/mocks that only implement the old text extractor.
         DocumentTextService.Extracted r = detailed == null ? documentTextService.extract(path, info.getExt(), info.getSize())
                 : new DocumentTextService.Extracted(detailed.status(), detailed.text(), detailed.error(), detailed.chars());
-        return persistExtraction(info, path, detailed, r, trainEligible);
+        String status = persistExtraction(info, path, detailed, r, trainEligible);
+        if (trainEligible && "epub".equalsIgnoreCase(info.getExt()) && Set.of("ok", "empty").contains(status)
+                && detailed != null && mediaProcessor != null && mediaProcessor.epubImageOcrConfigured()
+                && detailed.pages().stream().flatMap(page -> page.blocks().stream())
+                    .anyMatch(block -> "figure".equals(block.type()) && block.src() != null)) {
+            events.publishEvent(new EpubIllustrationsImported(info.getId()));
+        }
+        return status;
     }
+
+    record EpubIllustrationsImported(Long fileId) { }
 
     private DocumentIngestionService.Extraction renderWithOriginalImages(FileInfo info, Path source,
                                                                           DocumentIngestionService.Extraction extraction) {
@@ -541,8 +554,21 @@ public class FileStorageService {
 
     private String persistExtraction(FileInfo info, Path path, DocumentIngestionService.Extraction detailed,
                                      DocumentTextService.Extracted r, boolean trainEligible, boolean replaceGeneratedProse) {
+        return persistExtraction(info, path, detailed, r, trainEligible, replaceGeneratedProse, Set.of());
+    }
+
+    private String persistExtraction(FileInfo info, Path path, DocumentIngestionService.Extraction detailed,
+                                     DocumentTextService.Extracted r, boolean trainEligible, boolean replaceGeneratedProse,
+                                     Set<BlockRecognitionRef> verifiedTableSources) {
+        return persistExtraction(info, path, detailed, r, trainEligible, replaceGeneratedProse, verifiedTableSources, Set.of());
+    }
+
+    private String persistExtraction(FileInfo info, Path path, DocumentIngestionService.Extraction detailed,
+                                     DocumentTextService.Extracted r, boolean trainEligible, boolean replaceGeneratedProse,
+                                     Set<BlockRecognitionRef> verifiedTableSources, Set<BlockRecognitionRef> confirmedBatchSources) {
         boolean hadReliableVersion = "ok".equals(info.getTextStatus()) && StringUtils.hasText(info.getTextContent());
-        if (hadReliableVersion && detailed != null && "ok".equals(r.status()) && losesReliableEvidence(info,detailed,replaceGeneratedProse)) {
+        if (hadReliableVersion && detailed != null && "ok".equals(r.status())
+                && losesReliableEvidence(info, detailed, replaceGeneratedProse, currentExtraction(info), verifiedTableSources, confirmedBatchSources)) {
             FileInfo failure=new FileInfo(); failure.setId(info.getId());
             failure.setTextError("本次处理未覆盖上次可靠原文，已保留上次正文和定位；请检查抽取报告或重试");
             fileInfoMapper.updateById(failure);
@@ -589,6 +615,17 @@ public class FileStorageService {
 
     private boolean losesReliableEvidence(FileInfo info, DocumentIngestionService.Extraction next, boolean replaceGeneratedProse,
                                           java.util.Optional<DocumentIngestionService.Extraction> previous) {
+        return losesReliableEvidence(info, next, replaceGeneratedProse, previous, Set.of());
+    }
+
+    private boolean losesReliableEvidence(FileInfo info, DocumentIngestionService.Extraction next, boolean replaceGeneratedProse,
+            java.util.Optional<DocumentIngestionService.Extraction> previous, Set<BlockRecognitionRef> verifiedTableSources) {
+        return losesReliableEvidence(info, next, replaceGeneratedProse, previous, verifiedTableSources, Set.of());
+    }
+
+    private boolean losesReliableEvidence(FileInfo info, DocumentIngestionService.Extraction next, boolean replaceGeneratedProse,
+            java.util.Optional<DocumentIngestionService.Extraction> previous, Set<BlockRecognitionRef> verifiedTableSources,
+            Set<BlockRecognitionRef> confirmedBatchSources) {
         boolean currentScan=DocumentIngestionService.isCurrentStructuredPipeline(next.pipelineVersion());
         boolean forceReplacement=replaceGeneratedProse && currentScan;
         boolean replacementVerified=forceReplacement && previous.isPresent() && completeReplacementCoverage(previous.get(),next);
@@ -602,6 +639,7 @@ public class FileStorageService {
                 Set<String> newFormulaEvidence = null;
                 for (var old:oldPage.blocks()) {
                     if (!old.indexed() || !Set.of("formula","figure","image").contains(String.valueOf(old.type()))) continue;
+                    if (confirmedBatchCorrection(confirmedBatchSources, previous.get(), next, old, newPage)) continue;
                     if (replacementVerified && !"formula".equals(old.type())) continue;
                     if (supersededAutomaticImageText(previous.get(),next,oldPage,newPage,old)) continue;
                     if ("formula".equals(old.type())) {
@@ -633,6 +671,9 @@ public class FileStorageService {
             for (var block:oldPage.blocks()) {
                 if (!block.indexed()) continue;
                 if (newPage==null) return true;
+                if (confirmedBatchCorrection(confirmedBatchSources, previous.get(), next, block, newPage)) continue;
+                if (verifiedTableSources.contains(new BlockRecognitionRef(oldPage.page(), block.id()))
+                        && isTableRepairSource(block)) continue;
                 if (supersededAutomaticImageText(previous.get(),next,oldPage,newPage,block)) continue;
                 if (confirmedSameVersionCorrection(previous.get(),next,block,newPage)) continue;
                 if ("formula".equals(block.type()) && excludedPublishedFormula(previous.get(), next, oldPage, newPage, block)) continue;
@@ -654,6 +695,17 @@ public class FileStorageService {
             }
         }
         return false;
+    }
+
+    private static boolean confirmedBatchCorrection(Set<BlockRecognitionRef> confirmed, DocumentIngestionService.Extraction previous,
+            DocumentIngestionService.Extraction next, DocumentIngestionService.Block before, DocumentIngestionService.Page afterPage) {
+        return afterPage != null && confirmed.contains(new BlockRecognitionRef(before.page(), before.id()))
+                && previous.sourceSha256().equals(next.sourceSha256()) && previous.pipelineVersion().equals(next.pipelineVersion())
+                && afterPage.blocks().stream().anyMatch(block -> block.indexed() && before.id().equals(block.id())
+                        && before.page() == block.page() && Arrays.equals(before.rect(), block.rect())
+                        && java.util.Objects.equals(before.rawText(), block.rawText())
+                        && java.util.Objects.equals(before.src(), block.src())
+                        && DocumentBlockReview.CONFIRMED.equals(block.latexMessage()));
     }
 
     private static String formulaEvidence(DocumentIngestionService.Block block) {
@@ -682,11 +734,26 @@ public class FileStorageService {
                 && newPage.blocks().stream().anyMatch(block -> block.indexed()
                 && ("formula".equals(block.type()) && DocumentBlockReview.CONFIRMED.equals(block.latexMessage())
                 && overlappingFormulaRegion(old, block)
-                || ("formula".equals(block.type()) || "markdown".equals(block.type()) && StringUtils.hasText(block.markdown()))
-                && block.latexMessage() != null && block.latexMessage().startsWith(PUBLISHED_FORMULA_REVIEW)
-                && sameFormulaRegion(old, block) && StringUtils.hasText(previous.sourceSha256())
+                || ("formula".equals(block.type())
+                || ("markdown".equals(block.type()) || "code".equals(block.type())) && StringUtils.hasText(block.markdown()))
+                && block.latexMessage() != null && block.latexMessage().contains(PUBLISHED_FORMULA_REVIEW)
+                && StringUtils.hasText(previous.sourceSha256())
                 && previous.sourceSha256().equals(next.sourceSha256())
-                && block.latexMessage().equals(publishedFormulaReview(previous, oldPage, old))));
+                && matchesPublishedFormulaReview(previous, oldPage, newPage, old, block)));
+    }
+
+    private static boolean matchesPublishedFormulaReview(DocumentIngestionService.Extraction published,
+            DocumentIngestionService.Page oldPage, DocumentIngestionService.Page page,
+            DocumentIngestionService.Block old, DocumentIngestionService.Block resolved) {
+        String proof = publishedFormulaReview(published, oldPage, old);
+        boolean original = sameFormulaRegion(old, resolved);
+        String manual = hasExactRecognitionArea(oldPage, resolved.rect()) && hasExactRecognitionArea(page, resolved.rect())
+                ? publishedCropProof(proof, resolved.rect()) : null;
+        return resolved.latexMessage().lines().anyMatch(value -> original && value.equals(proof) || value.equals(manual));
+    }
+
+    private static String publishedCropProof(String proof, double[] rect) {
+        return proof + "/crop/" + sha256Hex(Arrays.toString(rect));
     }
 
     private static String publishedFormulaReview(DocumentIngestionService.Extraction published, DocumentIngestionService.Page page,
@@ -870,11 +937,15 @@ public class FileStorageService {
         if (!Files.exists(path)) {
             throw new IllegalStateException("文件已丢失: " + info.getStoreName());
         }
+        if (processMedia && "epub".equalsIgnoreCase(info.getExt()) && mediaProcessor != null
+                && mediaProcessor.epubImageOcrConfigured()) forceLocalScan = true;
         long size = info.getSize() == null ? path.toFile().length() : info.getSize();
         if (size <= DocumentIngestionService.maxSourceBytes(info.getExt()) && documentTextService.prefersStructured(info.getExt()))
             return extractInBackground(id, true, false, ignored -> { });
         // Keep the source-verified native Office body while refreshing its embedded images in place.
         // Reparsing first can replace reliable local image OCR with an older visual cache before the HQ scan is saved.
+        if (forceLocalScan && processMedia && "epub".equalsIgnoreCase(info.getExt()) && isCurrentMarkdown(id))
+            return processMedia(id, false, true, localSession);
         if (forceLocalScan && processMedia && size <= DocumentIngestionService.maxSourceBytes(info.getExt())
                 && DocumentFormatAdapter.structured(info.getExt()) && currentExtraction(info).filter(value ->
                     DocumentIngestionService.PIPELINE_VERSION.equals(value.pipelineVersion()) && "markdown".equals(value.format())
@@ -1385,7 +1456,11 @@ public class FileStorageService {
     }
 
     public record FormulaCropRequest(String version, String sourceRevision, String artifactRevision, int page, String blockId,
-                                     double[] rect) { }
+                                     double[] rect, String expectedCropRevision) {
+        public FormulaCropRequest(String version, String sourceRevision, String artifactRevision, int page, String blockId, double[] rect) {
+            this(version, sourceRevision, artifactRevision, page, blockId, rect, null);
+        }
+    }
 
     public record FormulaCropRegion(double[] rect, double width, double height, String coordinateUnit, boolean manual,
                                     boolean possibleClipping, String cropRevision) { }
@@ -1398,6 +1473,7 @@ public class FileStorageService {
 
     public static final class BlockRecognitionRevisionChanged extends IllegalStateException {
         BlockRecognitionRevisionChanged() { super("扫描或核对结果已更新，请重新加载清洗报告后操作"); }
+        BlockRecognitionRevisionChanged(String message) { super(message); }
     }
 
     static final class IncompleteFormulaCrop extends IllegalStateException {
@@ -1407,6 +1483,13 @@ public class FileStorageService {
     /** Enumerates every reviewable crop in one report, independently of the review list's pagination. */
     public BlockRecognitionPlan planBlockRecognition(Long id, String version, String sourceRevision, String artifactRevision) {
         return planReviewCrops(id, version, sourceRevision, artifactRevision, null, false);
+    }
+
+    BlockRecognitionPlan planSelectedBlockRecognition(Long id, String version, String sourceRevision, String artifactRevision,
+                                                      Set<BlockRecognitionRef> selection) {
+        if (selection == null || selection.isEmpty() || selection.stream().anyMatch(ref -> !validBlockRecognitionRef(ref)))
+            throw new IllegalArgumentException("请选择要重新识别的内容块");
+        return planReviewCrops(id, version, sourceRevision, artifactRevision, selection, false, true);
     }
 
     BlockRecognitionPlan planCloudFormulaReview(Long id, String version, String sourceRevision, String artifactRevision) {
@@ -1435,6 +1518,11 @@ public class FileStorageService {
 
     private BlockRecognitionPlan planReviewCrops(Long id, String version, String sourceRevision,
                                                   String artifactRevision, Set<BlockRecognitionRef> visible, boolean formulasOnly) {
+        return planReviewCrops(id, version, sourceRevision, artifactRevision, visible, formulasOnly, false);
+    }
+
+    private BlockRecognitionPlan planReviewCrops(Long id, String version, String sourceRevision, String artifactRevision,
+                                                 Set<BlockRecognitionRef> visible, boolean formulasOnly, boolean requireAllRefs) {
         FileInfo info = require(id);
         var report = blockRecognitionReport(info, version, sourceRevision, artifactRevision);
         Path source = storageDir().resolve(info.getStoreName());
@@ -1444,6 +1532,7 @@ public class FileStorageService {
         Set<String> availableImages = null;
         var targets = new ArrayList<BlockRecognitionTarget>();
         int skipped = 0;
+        int located = 0;
         for (var page : report.pages()) {
             if (visible != null && !restrictedPages.contains(page.page())) continue;
             var ids = page.blocks().stream().filter(block -> block.id() != null && block.page() == page.page())
@@ -1451,6 +1540,12 @@ public class FileStorageService {
             for (var block : page.blocks()) {
                 var ref = new BlockRecognitionRef(page.page(), block.id());
                 if (visible != null && !visible.contains(ref)) continue;
+                boolean unique = pageCounts.get(page.page()) == 1L && validBlockRecognitionRef(ref)
+                        && block.page() == page.page() && ids.getOrDefault(block.id(), 0L) == 1L;
+                if (requireAllRefs) {
+                    if (!unique) throw new IllegalArgumentException("所选内容块无法唯一定位，请刷新清洗报告");
+                    located++;
+                }
                 if (formulasOnly) {
                     if (!formulaNeedsReview(block)) continue;
                 } else {
@@ -1460,15 +1555,26 @@ public class FileStorageService {
                     if (!formulaNeedsReview(block) && !otherNeedsReview(block, availableImages == null ? Set.of() : availableImages))
                         continue;
                 }
-                if (pageCounts.get(page.page()) != 1L || !validBlockRecognitionRef(ref) || block.page() != page.page()
-                        || ids.getOrDefault(block.id(), 0L) != 1L || !hasPhysicalBlockCrop(ext, page)
-                        || formulasOnly && !DocumentBlockReview.cloudFormulaReviewable(block)) {
+                if (!unique || formulasOnly && !DocumentBlockReview.cloudFormulaReviewable(block)) {
                     skipped++;
                     continue;
                 }
                 try {
                     DocumentBlockReview.verifyReviewable(block);
                 } catch (IllegalArgumentException | IllegalStateException locked) {
+                    skipped++;
+                    continue;
+                }
+                if (!hasPhysicalBlockCrop(ext, page)) {
+                    // Explicit selections and candidate lookups can refer to an exact, content-addressed EPUB image.
+                    // The original unfiltered job continues to enumerate physical crops only.
+                    if (!formulasOnly && visible != null && isEpubImageReview(ext, page, block)) {
+                        var parent = localScanReviewParent(page, block);
+                        if (parent != null && DocumentBlockReview.isFigure(parent)) {
+                            targets.add(new BlockRecognitionTarget(ref, blockRecognitionFingerprint(page, block)));
+                            continue;
+                        }
+                    }
                     skipped++;
                     continue;
                 }
@@ -1480,7 +1586,13 @@ public class FileStorageService {
                 targets.add(new BlockRecognitionTarget(ref, blockRecognitionFingerprint(page, block, manual)));
             }
         }
-        return new BlockRecognitionPlan(List.copyOf(targets), skipped);
+        if (requireAllRefs && located != visible.size()) throw new IllegalArgumentException("所选内容块不在当前报告，请刷新后重试");
+        return new BlockRecognitionPlan(List.copyOf(targets), requireAllRefs ? visible.size() - targets.size() : skipped);
+    }
+
+    private static boolean isEpubImageReview(String ext, DocumentIngestionService.Page page, DocumentIngestionService.Block block) {
+        return "epub".equalsIgnoreCase(ext) && "chapter".equals(page.coordinateUnit())
+                && DocumentMediaProcessor.epubImageNeedsReview(block);
     }
 
     private DocumentIngestionService.Extraction blockRecognitionReport(FileInfo info, String version, String sourceRevision,
@@ -1533,9 +1645,15 @@ public class FileStorageService {
                                        DocumentIngestionService.Page page, DocumentIngestionService.Block block) {
         if (!"formula".equals(block.type())) return null;
         var saved = extractionStore.readManualFormulaCrop(id, source, version, page.page(), block.id());
-        if (saved == null || !report.sourceSha256().equals(saved.sourceRevision()) || !hasExactRecognitionArea(page, saved.rect())
-                || !blockRecognitionFingerprint(page, block).equals(saved.blockFingerprint())) return null;
-        return saved.rect();
+        if (saved != null && report.sourceSha256().equals(saved.sourceRevision()) && hasExactRecognitionArea(page, saved.rect())
+                && (blockRecognitionFingerprint(page, block).equals(saved.blockFingerprint())
+                || DocumentBlockReview.CONFIRMED.equals(block.latexMessage()) && Arrays.equals(block.rect(), saved.rect())))
+            return saved.rect();
+        // A version decision copies the chosen rectangle into the draft, which can later become the published report.
+        if (hasExactRecognitionArea(page, block.rect()) && block.latexMessage() != null
+                && block.latexMessage().lines().anyMatch(line -> line.startsWith(PUBLISHED_FORMULA_REVIEW)
+                && line.endsWith(publishedCropProof("", block.rect())))) return block.rect();
+        return null;
     }
 
     private record ReviewCropLocation(DocumentIngestionService.Page page, DocumentIngestionService.Block block) { }
@@ -1552,15 +1670,19 @@ public class FileStorageService {
 
     /** Recognize only the original pixels of a pinned review block. Saving remains a separate review action. */
     public DocumentBlockRecognition.Preview recognizeExtractionBlock(Long id, BlockRecognitionRequest request) {
-        return recognizeExtractionBlock(id, request, false);
+        return recognizeExtractionBlock(id, request, false, null);
     }
 
     public DocumentBlockRecognition.Preview recognizeSingleExtractionBlock(Long id, BlockRecognitionRequest request) {
-        return recognizeExtractionBlock(id, request, true);
+        return recognizeExtractionBlock(id, request, true, null);
     }
 
-    private DocumentBlockRecognition.Preview recognizeExtractionBlock(Long id, BlockRecognitionRequest request,
-                                                                          boolean interactive) {
+    DocumentBlockRecognition.Preview recognizeSelectedExtractionBlock(Long id, BlockRecognitionRequest request, String fingerprint) {
+        return recognizeExtractionBlock(id, request, true, fingerprint);
+    }
+
+    private DocumentBlockRecognition.Preview recognizeExtractionBlock(Long id, BlockRecognitionRequest request, boolean interactive,
+                                                                     String plannedFingerprint) {
         var ref = request == null ? null : new BlockRecognitionRef(request.page(), request.blockId());
         if (!validBlockRecognitionRef(ref))
             throw new IllegalArgumentException("重新识别参数无效，请刷新清洗报告");
@@ -1576,14 +1698,29 @@ public class FileStorageService {
             Path source = storageDir().resolve(info.getStoreName());
             var location = reviewCropLocation(report, ref);
             block = location.block();
-            DocumentBlockReview.verifyReviewable(block);
-            String asset = verifiedReviewAsset(id, source, report, block);
-            if (!formulaNeedsReview(block) && !otherNeedsReview(block, asset == null ? Set.of() : Set.of(asset)))
-                throw new IllegalStateException("该内容块无需核对，请刷新清洗报告");
-            var crop = reviewBlockCrop(info, source, report, request.version(), location, true);
-            if (crop.possibleClipping()) throw new IncompleteFormulaCrop();
-            png = crop.png();
-            if (crop.formula()) cropFingerprint = blockRecognitionFingerprint(location.page(), block, crop.manual() ? crop.rect() : null);
+            boolean interactiveFormula = interactive && plannedFingerprint == null && "formula".equals(block.type())
+                    && hasPhysicalBlockCrop(info.getExt(), location.page());
+            if (interactiveFormula) DocumentBlockReview.requireContentBlock(block);
+            else DocumentBlockReview.verifyReviewable(block);
+            if (interactive && isEpubImageReview(info.getExt(), location.page(), block)) {
+                var parent = localScanReviewParent(location.page(), block);
+                if (parent == null || !DocumentBlockReview.isFigure(parent))
+                    throw new IllegalStateException("无法核验这项图片文字的原图，请刷新清洗报告");
+                // The exact parent in the selected revision authorizes this content-addressed, verified original PNG.
+                try { png = new DocumentMediaAssets(id, source).existing(parent.src()).png(); }
+                catch (Exception unavailable) { throw new IllegalStateException("原图缺失或校验失败，请刷新清洗报告", unavailable); }
+                cropFingerprint = blockRecognitionFingerprint(location.page(), block);
+            } else {
+                String asset = verifiedReviewAsset(id, source, report, block);
+                if (!interactiveFormula && !formulaNeedsReview(block) && !otherNeedsReview(block, asset == null ? Set.of() : Set.of(asset)))
+                    throw new IllegalStateException("该内容块无需核对，请刷新清洗报告");
+                var crop = reviewBlockCrop(info, source, report, request.version(), location, true);
+                if (crop.possibleClipping()) throw new IncompleteFormulaCrop();
+                png = crop.png();
+                if (crop.formula() || plannedFingerprint != null)
+                    cropFingerprint = blockRecognitionFingerprint(location.page(), block, crop.manual() ? crop.rect() : null);
+            }
+            if (plannedFingerprint != null && !plannedFingerprint.equals(cropFingerprint)) throw new BlockRecognitionRevisionChanged();
         } finally { lock.unlock(); }
         var preview = interactive ? blockRecognition.recognizeSingleCrop(png, block, method)
                 : blockRecognition.recognize(png, block, method);
@@ -1679,7 +1816,7 @@ public class FileStorageService {
                     if (latex == null) continue;
                     var checked = decision.apply(block, latex);
                     if (checked == null) continue;
-                    blocks.set(index, checked);
+                    blocks.set(index, manual == null ? checked : withReviewSourceRectangle(checked, manual));
                     selected.add(ref);
                     changed = true;
                 }
@@ -1689,7 +1826,7 @@ public class FileStorageService {
             if (selected.isEmpty()) return new FormulaRecognitionConfirmation(0, artifactRevision);
 
             var result = DocumentMarkdownWriter.render(withStructuredPages(input, pages));
-            verifyFormulaReviewProjection(input, result, selected);
+            verifyReviewProjection(input, result, selected);
             Path path = storageDir().resolve(info.getStoreName());
             if ("candidate".equals(version)) {
                 try { extractionStore.savePendingScan(id, path, result); }
@@ -1699,19 +1836,19 @@ public class FileStorageService {
         } finally { lock.unlock(); }
     }
 
-    private static void verifyFormulaReviewProjection(DocumentIngestionService.Extraction input,
+    private static void verifyReviewProjection(DocumentIngestionService.Extraction input,
                                                       DocumentIngestionService.Extraction result,
                                                       Set<BlockRecognitionRef> selected) {
         for (int index = 0; index < input.pages().size(); index++) {
             var before = input.pages().get(index);
             var after = result.pages().get(index);
             if (DocumentIngestionService.isCompletedPage(before) && !DocumentIngestionService.isCompletedPage(after))
-                throw new IllegalStateException("公式核对会损失已有页面覆盖，未保存");
+                throw new IllegalStateException("核对会损失已有页面覆盖，未保存");
             for (int offset = 0; offset < before.blocks().size(); offset++) {
                 var original = before.blocks().get(offset);
                 var current = after.blocks().get(offset);
                 if (!current.indexed() && (original.indexed() || selected.contains(new BlockRecognitionRef(before.page(), original.id()))))
-                    throw new IllegalStateException("公式核对会损失可检索内容，未保存");
+                    throw new IllegalStateException("核对会损失可检索内容，未保存");
             }
         }
     }
@@ -1770,10 +1907,16 @@ public class FileStorageService {
             if (blockIndex < 0) throw new IllegalStateException("内容块已变化，请刷新清洗报告");
             var block = blocks.get(blockIndex);
             DocumentBlockReview.verifyReviewable(block);
-            String asset = verifiedReviewAsset(id, path, input, block);
+            boolean localScan = DocumentMediaProcessor.localScanNeedsReview(block);
+            String asset = localScan ? verifiedLocalScanReviewAsset(id, path, input, page, block)
+                    : verifiedReviewAsset(id, path, input, block);
+            if (localScan && asset == null)
+                throw new IllegalStateException("此处原图无法核验，请刷新清洗报告");
             if (!formulaNeedsReview(block) && !otherNeedsReview(block, asset == null ? Set.of() : Set.of(asset)))
                 throw new IllegalStateException("该内容块无需核对，请刷新清洗报告");
-            if ("keep-image".equals(review.action()) && !DocumentBlockReview.isFigure(block))
+            if (localScan && "insert-image".equals(review.action()))
+                throw new IllegalArgumentException("原图已在正文中保留，可核对图片文字、保留原图或排除图片文字");
+            if ("keep-image".equals(review.action()) && !localScan && !DocumentBlockReview.isFigure(block))
                 throw new IllegalArgumentException("仅图片内容块可保留为原图");
             var updated = switch (review.action()) {
                 case "exclude" -> DocumentBlockReview.exclude(block, DocumentBlockReview.isFigure(block) ? asset : block.src());
@@ -1783,7 +1926,7 @@ public class FileStorageService {
                         new ReviewCropLocation(page, block), review.cropRevision());
                 default -> DocumentBlockReview.confirm(block, review.contentType(), review.content(), review.language(), asset);
             };
-            if ("confirm".equals(review.action()) && "formula".equals(block.type()) && "markdown".equals(updated.type())) {
+            if ("confirm".equals(review.action()) && "formula".equals(block.type())) {
                 var crop = manualFormulaArea(id, path, input, review.version(), page, block);
                 if (crop != null) updated = withReviewSourceRectangle(updated, crop);
             }
@@ -1804,6 +1947,77 @@ public class FileStorageService {
         } finally { lock.unlock(); }
     }
 
+    public record SelectedConfirmations(String version, String sourceRevision, String artifactRevision,
+                                       List<BlockRecognitionRef> blocks, String recognitionJobId, boolean dryRun) { }
+    public record ConfirmationSkip(int page, String blockId, String reason) { }
+    public record SelectedConfirmationResult(String version, String artifactRevision, int confirmable,
+                                             int confirmed, int recognized, List<ConfirmationSkip> skipped) { }
+
+    SelectedConfirmationResult confirmSelected(Long id, SelectedConfirmations request,
+            BiFunction<BlockRecognitionTarget, Boolean, DocumentBlockRecognitionJobs.Item> candidateFor) {
+        if (request.blocks() == null || request.blocks().isEmpty() || request.blocks().stream().anyMatch(ref -> !validBlockRecognitionRef(ref))
+                || new LinkedHashSet<>(request.blocks()).size() != request.blocks().size())
+            throw new IllegalArgumentException("请选择有唯一页码和标识的待核对内容块");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请稍后再次核对");
+        try {
+            FileInfo info = require(id);
+            var input = blockRecognitionReport(info, request.version(), request.sourceRevision(), request.artifactRevision());
+            Path path = storageDir().resolve(info.getStoreName());
+            var updates = new LinkedHashMap<BlockRecognitionRef, DocumentIngestionService.Block>();
+            var skipped = new ArrayList<ConfirmationSkip>();
+            int recognized = 0;
+            for (var ref : request.blocks()) {
+                try {
+                    var location = reviewCropLocation(input, ref);
+                    var page = location.page();
+                    var block = location.block();
+                    DocumentBlockReview.verifyReviewable(block);
+                    boolean imageScan = DocumentMediaProcessor.localScanNeedsReview(block);
+                    String asset = imageScan ? verifiedLocalScanReviewAsset(id, path, input, page, block) : verifiedReviewAsset(id, path, input, block);
+                    if (imageScan && asset == null) throw new IllegalArgumentException("图片文字对应的原图无法核验");
+                    if (!formulaNeedsReview(block) && !otherNeedsReview(block, asset == null ? Set.of() : Set.of(asset)))
+                        throw new IllegalArgumentException("该内容块无需核对");
+                    var manual = manualFormulaArea(id, path, input, request.version(), page, block);
+                    var target = new BlockRecognitionTarget(ref, blockRecognitionFingerprint(page, block, manual));
+                    var item = candidateFor.apply(target, false);
+                    if (item != null && (item.preview() == null || StringUtils.hasText(item.error())))
+                        throw new IllegalArgumentException(StringUtils.hasText(item.error()) ? item.error() : "没有可确认的重新识别候选");
+                    var preview = item == null ? null : item.preview();
+                    var updated = DocumentBlockReview.confirmSelection(block, preview, asset);
+                    // An unedited formula that cannot be compared with its complete source crop needs individual review.
+                    if (preview == null && "formula".equals(block.type()) && hasPhysicalBlockCrop(info.getExt(), page)
+                            && reviewBlockCrop(info, path, input, request.version(), location, true).possibleClipping())
+                        throw new IncompleteFormulaCrop();
+                    updates.put(ref, manual == null ? updated : withReviewSourceRectangle(updated, manual));
+                    if (preview != null) recognized++;
+                } catch (BlockRecognitionRevisionChanged stale) {
+                    throw stale;
+                } catch (IllegalArgumentException | IllegalStateException unconfirmable) {
+                    skipped.add(new ConfirmationSkip(ref.page(), ref.blockId(), unconfirmable.getMessage()));
+                }
+            }
+            String revision = request.artifactRevision();
+            if (!updates.isEmpty()) {
+                var pages = input.pages().stream().map(page -> new DocumentIngestionService.Page(page.page(), page.width(), page.height(),
+                        page.coordinateUnit(), page.method(), page.blocks().stream().map(block -> block.page() == page.page()
+                                ? updates.getOrDefault(new BlockRecognitionRef(page.page(), block.id()), block) : block).toList(), page.label())).toList();
+                var rendered = DocumentMarkdownWriter.render(withStructuredPages(input, pages));
+                verifyReviewProjection(input, rendered, updates.keySet());
+                if (!request.dryRun()) {
+                    var result = withQualityReport(rendered, extractionStore.currentReport(id, path, rendered));
+                    if ("candidate".equals(request.version())) {
+                        try { extractionStore.savePendingScan(id, path, result); }
+                        catch (IOException failed) { throw new IllegalStateException("核对结果无法保存，原有正文保留", failed); }
+                    } else saveExtractionResult(info, path, result, false, Set.of(), updates.keySet());
+                    revision = markdownRevision(result);
+                }
+            }
+            return new SelectedConfirmationResult(request.version(), revision, updates.size(), request.dryRun() ? 0 : updates.size(),
+                    recognized, List.copyOf(skipped));
+        } finally { lock.unlock(); }
+    }
+
     private static DocumentIngestionService.Block withReviewSourceRectangle(DocumentIngestionService.Block block, double[] rect) {
         return new DocumentIngestionService.Block(block.id(), block.type(), block.rawText(), block.cleanText(), block.page(),
                 rect, block.width(), block.height(), block.confidence(), block.quality(), block.indexed(),
@@ -1813,6 +2027,107 @@ public class FileStorageService {
 
     public record BatchBlockReview(String version, String sourceRevision, String artifactRevision,
                                    List<BatchReviewEvidence> results) { }
+
+    public record BatchContentSnapshot(long id, String title, String version, String sourceRevision, String artifactRevision,
+                                       List<BatchContentBlock> blocks) { }
+
+    public record BatchContentBlock(int page, String blockId, String type, String text, String language, boolean indexed) { }
+
+    public record BatchContentChange(int page, String blockId, String action, String contentType, String content, String language) { }
+
+    public record BatchContentRequest(String version, String sourceRevision, String artifactRevision,
+                                      List<BatchContentChange> changes) { }
+
+    public record BatchContentDifference(int page, String blockId, String action, String beforeType, String afterType,
+                                         String before, String after) { }
+
+    public record BatchContentResult(String artifactRevision, List<BatchContentDifference> changes) { }
+
+    private record BatchContentVersion(FileInfo file, Path source, String version, DocumentIngestionService.Extraction extraction) { }
+
+    /** Read only selected completed pages. The script receives data for the resolved version and cannot choose what gets saved. */
+    public BatchContentSnapshot readBatchContent(Long id, String version, List<Integer> pages) {
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请稍后再读取");
+        try {
+            var selected = loadBatchContentVersion(id, version);
+            var extraction = selected.extraction();
+            String title = java.util.Objects.toString(selected.file().getOriginName(), "资料 #" + id);
+            return new BatchContentSnapshot(id, title, selected.version(), extraction.sourceSha256(), markdownRevision(extraction),
+                    DocumentBatchContent.snapshot(extraction, pages));
+        } finally { lock.unlock(); }
+    }
+
+    public BatchContentResult previewBatchContent(Long id, BatchContentRequest request) {
+        return processBatchContent(id, request, false);
+    }
+
+    public BatchContentResult applyBatchContent(Long id, BatchContentRequest request) {
+        return processBatchContent(id, request, true);
+    }
+
+    private BatchContentVersion loadBatchContentVersion(Long id, String requested) {
+        if (!Set.of("latest", "candidate", "published").contains(String.valueOf(requested)))
+            throw new IllegalArgumentException("请选择最新、已发布或待审核的清洗结果");
+        FileInfo info = require(id);
+        Path source = storageDir().resolve(info.getStoreName());
+        if (!"published".equals(requested)) {
+            var candidate = extractionStore.readPendingScan(id, source);
+            if (candidate.isPresent()) return new BatchContentVersion(info, source, "candidate", candidate.get());
+            if ("candidate".equals(requested)) throw new IllegalStateException("待审核清洗结果已变化，请重新读取");
+        }
+        return new BatchContentVersion(info, source, "published", currentExtraction(info)
+                .orElseThrow(() -> new IllegalStateException("资料尚无可修改的清洗结果")));
+    }
+
+    private BatchContentResult processBatchContent(Long id, BatchContentRequest request, boolean apply) {
+        if (request == null || !Set.of("candidate", "published").contains(String.valueOf(request.version()))
+                || request.sourceRevision() == null || !request.sourceRevision().matches("[a-f0-9]{64}")
+                || request.artifactRevision() == null || !request.artifactRevision().matches("[a-f0-9]{64}"))
+            throw new IllegalArgumentException("需要明确的资料版本与修订编号，请重新读取");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请稍后再修改");
+        try {
+            var selected = loadBatchContentVersion(id, request.version());
+            var input = selected.extraction();
+            verifyMarkdownRevision(input, request.sourceRevision(), request.artifactRevision());
+            var plan = DocumentBatchContent.plan(input, request.changes());
+            if (plan.differences().isEmpty()) return new BatchContentResult(request.artifactRevision(), List.of());
+
+            var projected = DocumentMarkdownWriter.render(withStructuredPages(input, plan.pages()));
+            var result = withQualityReport(projected, extractionStore.currentReport(id, selected.source(), projected));
+            Set<BlockRecognitionRef> confirmed = plan.differences().stream().filter(change -> "replace".equals(change.action()))
+                    .map(change -> new BlockRecognitionRef(change.page(), change.blockId())).collect(Collectors.toSet());
+            verifyBatchContentProjection(input, result, confirmed);
+            boolean candidate = "candidate".equals(selected.version());
+            if (!candidate && losesReliableEvidence(selected.file(), result, false, java.util.Optional.of(input), Set.of(), confirmed))
+                throw new IllegalStateException("本次改动会影响已有可靠正文或原文定位，请重新准备");
+            if (apply) {
+                if (candidate) {
+                    try { extractionStore.savePendingScan(id, selected.source(), result); }
+                    catch (IOException failure) { throw new IllegalStateException("待审核结果无法保存", failure); }
+                } else {
+                    saveExtractionResult(selected.file(), selected.source(), result, false, Set.of(), confirmed);
+                }
+            }
+            return new BatchContentResult(markdownRevision(result), plan.differences());
+        } finally { lock.unlock(); }
+    }
+
+    private static void verifyBatchContentProjection(DocumentIngestionService.Extraction input,
+            DocumentIngestionService.Extraction result, Set<BlockRecognitionRef> confirmed) {
+        if (result.completedPages() < input.completedPages())
+            throw new IllegalArgumentException("改动会减少原件的有效页覆盖");
+        for (int page = 0; page < input.pages().size(); page++) {
+            var before = input.pages().get(page).blocks();
+            var after = result.pages().get(page).blocks();
+            for (int index = 0; index < before.size(); index++) {
+                var old = before.get(index);
+                if ((old.indexed() || confirmed.contains(new BlockRecognitionRef(old.page(), old.id()))) && !after.get(index).indexed())
+                    throw new IllegalArgumentException("改动会产生无法收录的内容，请核对第 " + old.page() + " 页");
+            }
+        }
+    }
 
     public record BatchReviewEvidence(int page, String blockId, String comparisonResponse, String blindResponse) { }
 
@@ -2096,11 +2411,27 @@ public class FileStorageService {
         return DocumentBlockReview.isFigure(block) ? verifiedBlockAsset(id, path, input, block) : null;
     }
 
+    private String verifiedLocalScanReviewAsset(Long id, Path path, DocumentIngestionService.Extraction input,
+            DocumentIngestionService.Page page, DocumentIngestionService.Block marker) {
+        var parent = localScanReviewParent(page, marker);
+        return parent == null ? null : verifiedBlockAsset(id, path, input, parent);
+    }
+
+    private static DocumentIngestionService.Block localScanReviewParent(DocumentIngestionService.Page page,
+                                                                        DocumentIngestionService.Block marker) {
+        String parentId = DocumentMediaProcessor.localScanParent(marker);
+        var parents = page.blocks().stream().filter(block -> parentId.equals(block.id())).limit(2).toList();
+        if (parents.size() != 1) return null;
+        var parent = parents.getFirst();
+        return parent.page() == marker.page() && DocumentMediaProcessor.officeScanRegion(parent)
+                && marker.src().equals(parent.src()) ? parent : null;
+    }
+
     private String verifiedBlockAsset(Long id, Path path, DocumentIngestionService.Extraction input,
                                       DocumentIngestionService.Block block) {
         if (block.src() == null || !block.src().matches("assets/[a-f0-9]{64}\\.png")) return null;
         try {
-            extractionStore.asset(id, path, input, block.src().substring(7, 71));
+            extractionStore.verifyAsset(id, path, input, block.src().substring(7, 71));
             return block.src();
         } catch (IOException | IllegalArgumentException missing) { return null; }
     }
@@ -2305,15 +2636,481 @@ public class FileStorageService {
     }
 
     public record PublishedFormulaResolution(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
-                                             int page, String blockId, String choice, String latex, String contentType, String content) {
+                                             int page, String blockId, String choice, String latex, String contentType,
+                                             String content, String language, String candidateBlockId,
+                                             List<String> relatedPublishedBlockIds, double[] codeRect, Integer remainderOffset,
+                                             double[] remainderRect) {
         public PublishedFormulaResolution(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
                                           int page, String blockId, String choice, String latex) {
             this(sourceRevision, artifactRevision, publishedArtifactRevision, page, blockId, choice, latex, null, null);
+        }
+
+        public PublishedFormulaResolution(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                          int page, String blockId, String choice, String latex, String contentType, String content) {
+            this(sourceRevision, artifactRevision, publishedArtifactRevision, page, blockId, choice, latex, contentType, content, null);
+        }
+
+        public PublishedFormulaResolution(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                          int page, String blockId, String choice, String latex, String contentType,
+                                          String content, String language) {
+            this(sourceRevision, artifactRevision, publishedArtifactRevision, page, blockId, choice, latex, contentType,
+                    content, language, null, null, null, null, null);
         }
     }
 
     public record PublishedFormulaRecognition(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
                                               int page, String blockId, String method) { }
+
+    public record CodeContinuation(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                   int page, String blockId, int continuationPage, String continuationBlockId,
+                                   String content, Integer remainderOffset, double[] continuationRect, double[] remainderRect) {
+        public CodeContinuation(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                int page, String blockId, int continuationPage, String continuationBlockId, String content) {
+            this(sourceRevision, artifactRevision, publishedArtifactRevision, page, blockId, continuationPage,
+                    continuationBlockId, content, null, null, null);
+        }
+    }
+
+    public record CodeRegionRepair(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                  List<CodeRegionEdit> edits, boolean validateOnly) {
+        public CodeRegionRepair(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                List<CodeRegionEdit> edits) {
+            this(sourceRevision, artifactRevision, publishedArtifactRevision, edits, false);
+        }
+    }
+
+    public record CodeRegionEdit(int page, List<String> blockIds, List<CodeRegionPart> parts,
+                                List<String> excludePublishedFormulaIds) { }
+
+    public record CodeRegionPart(String type, String content, String language, double[] rect,
+                                String continuationKey, String blockId, Integer start, Integer end) { }
+
+    public record TableRegionRepair(String version, String sourceRevision, String artifactRevision,
+                                    List<TableRegionEdit> edits, List<Integer> resolvedPages, boolean validateOnly) { }
+
+    public record TableRegionEdit(int page, List<String> blockIds, double[] rect, List<List<String>> rows, Boolean hasHeader) { }
+
+    /** Repair verified table cells from retained source regions without rescanning or changing other blocks. */
+    public Map<String, Object> repairTableRegions(Long id, TableRegionRepair request) {
+        if (request == null || request.edits() == null || request.resolvedPages() == null
+                || request.edits().isEmpty() && request.resolvedPages().isEmpty())
+            throw new IllegalArgumentException("请选择要修正或确认的表格页");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请等待当前任务完成");
+        try {
+            FileInfo info = require(id);
+            var input = blockRecognitionReport(info, request.version(), request.sourceRevision(), request.artifactRevision());
+            if (!"markdown".equals(input.format()))
+                throw new IllegalArgumentException("当前版本没有可修正的结构化 Markdown");
+            var warnings = Set.copyOf(input.report().warnings());
+            var resolved = new LinkedHashSet<Integer>();
+            for (Integer page : request.resolvedPages()) {
+                if (page == null || page < 1 || !resolved.add(page) || !warnings.contains(tablePendingNotice(page))
+                        || input.pages().stream().noneMatch(value -> value.page() == page && hasPhysicalFormulaCoordinates(value)))
+                    throw new IllegalArgumentException("待确认的表格页无效、重复或已处理");
+            }
+            var edits = new LinkedHashMap<Integer, List<TableRegionEdit>>();
+            var touched = new LinkedHashSet<BlockRecognitionRef>();
+            for (var edit : request.edits()) {
+                if (edit == null || edit.page() < 1 || !warnings.contains(tablePendingNotice(edit.page()))
+                        || edit.blockIds() == null || edit.blockIds().isEmpty())
+                    throw new IllegalArgumentException("请为待核对的表格页指定原文内容块");
+                for (String blockId : edit.blockIds()) {
+                    var ref = new BlockRecognitionRef(edit.page(), blockId);
+                    if (!validBlockRecognitionRef(ref) || !touched.add(ref))
+                        throw new IllegalArgumentException("不能重复替换表格内容块");
+                }
+                edits.computeIfAbsent(edit.page(), unused -> new ArrayList<>()).add(edit);
+            }
+            var repairedPages = Set.copyOf(edits.keySet());
+            var pages = new ArrayList<DocumentIngestionService.Page>();
+            for (var page : input.pages()) {
+                var pageEdits = edits.remove(page.page());
+                pages.add(pageEdits == null ? page : repairTablesOnPage(page, pageEdits));
+            }
+            if (!edits.isEmpty()) throw new BlockRecognitionRevisionChanged();
+            var replacements = new LinkedHashMap<String, String>();
+            for (int page : resolved) replacements.put(tablePendingNotice(page),
+                    "第 " + page + " 页表格结构已对照原文" + (repairedPages.contains(page) ? "修正" : "核对"));
+            var report = input.report();
+            var updatedReport = new DocumentIngestionService.QualityReport(report.totalPages(), report.processedPages(),
+                    report.ocrPages(), report.rejectedPages(), report.meanConfidence(),
+                    report.warnings().stream().map(warning -> replacements.getOrDefault(warning, warning)).toList(),
+                    report.truncated(), report.partial());
+            var rendered = DocumentMarkdownWriter.render(withQualityReport(withStructuredPages(input, pages), updatedReport));
+            Path path = storageDir().resolve(info.getStoreName());
+            var result = withQualityReport(rendered, extractionStore.currentReport(id, path, rendered));
+            if (!request.validateOnly()) {
+                if ("candidate".equals(request.version())) {
+                    try { extractionStore.savePendingScan(id, path, result); }
+                    catch (IOException failure) { throw new IllegalStateException("表格修正无法保存，原有清洗结果保留", failure); }
+                } else saveExtractionResult(info, path, result, false, touched);
+            }
+            return Map.of("artifactRevision", request.validateOnly() ? request.artifactRevision() : markdownRevision(result),
+                    "version", request.version(), "repaired", request.edits().size(), "resolvedPages", List.copyOf(resolved),
+                    "partial", result.report().partial(), "validateOnly", request.validateOnly());
+        } finally { lock.unlock(); }
+    }
+
+    private static String tablePendingNotice(int page) {
+        return "第 " + page + " 页表格结构待核对，已保留可用文字与坐标";
+    }
+
+    private static DocumentIngestionService.Page repairTablesOnPage(DocumentIngestionService.Page page, List<TableRegionEdit> edits) {
+        if (!hasPhysicalFormulaCoordinates(page)) throw new IllegalArgumentException("表格修正必须保留原文页坐标");
+        var blocks = new ArrayList<>(page.blocks());
+        double tolerance = "px".equals(page.coordinateUnit()) ? 8 * 96.0 / 72 : 8;
+        for (var edit : edits) {
+            double[] area = exactRecognitionArea(page, edit.rect());
+            var ids = new LinkedHashSet<>(edit.blockIds());
+            var targets = blocks.stream().filter(block -> ids.contains(block.id())).toList();
+            if (targets.size() != ids.size() || targets.stream().map(DocumentIngestionService.Block::id).distinct().count() != ids.size())
+                throw new BlockRecognitionRevisionChanged();
+            if (targets.stream().anyMatch(block -> block.page() != page.page() || !isTableRepairSource(block)
+                    || !hasExactRecognitionArea(page, block.rect()) || !containsCodeRegion(area, block.rect(), tolerance)
+                    || regionCoverage(block.rect(), area) < .7))
+                throw new IllegalArgumentException("第 " + page.page() + " 页表格包含不可替换或跨出原文表格区域的内容块");
+            if (blocks.stream().anyMatch(block -> !ids.contains(block.id()) && block.indexed()
+                    && hasExactRecognitionArea(page, block.rect()) && regionCoverage(block.rect(), area) >= .18))
+                throw new IllegalArgumentException("第 " + page.page() + " 页表格区域与未选中的正文内容重叠");
+            String table = reviewedTableHtml(edit.rows(), Boolean.TRUE.equals(edit.hasHeader()));
+            var first = targets.getFirst();
+            int position = blocks.indexOf(first);
+            blocks.removeIf(block -> ids.contains(block.id()));
+            blocks.add(position, new DocumentIngestionService.Block(first.id(), "table", table, table, page.page(),
+                    area.clone(), page.width(), page.height(), null, "accepted", true, -1, -1, 0,
+                    null, null, null, DocumentBlockReview.CONFIRMED, table, -1, -1));
+        }
+        return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                page.method(), List.copyOf(blocks), page.label());
+    }
+
+    private static boolean isTableRepairSource(DocumentIngestionService.Block block) {
+        return Set.of("para", "paragraph", "text", "markdown", "heading", "table").contains(String.valueOf(block.type()))
+                && block.indexed() && !StringUtils.hasText(block.src()) && block.presentation() == null
+                && !DocumentBlockReview.hasManualDecision(block) && !DocumentBlockReview.isResolved(block);
+    }
+
+    private static String reviewedTableHtml(List<List<String>> rows, boolean hasHeader) {
+        if (rows == null || rows.isEmpty() || rows.getFirst() == null || rows.getFirst().isEmpty())
+            throw new IllegalArgumentException("请填写可核验的原文表格行列");
+        int columns = rows.getFirst().size();
+        boolean hasText = false;
+        var html = new StringBuilder("<table>");
+        html.append(hasHeader ? "<thead>" : "<tbody>");
+        for (int row = 0; row < rows.size(); row++) {
+            if (hasHeader && row == 1) html.append("</thead><tbody>");
+            String tag = hasHeader && row == 0 ? "th" : "td";
+            var values = rows.get(row);
+            if (values == null || values.size() != columns)
+                throw new IllegalArgumentException("表格每行必须保留同样数量的单元格");
+            html.append("<tr>");
+            for (String value : values) {
+                if (value == null || value.codePoints().anyMatch(cp -> Character.isISOControl(cp)
+                        && cp != '\n' && cp != '\r' && cp != '\t'))
+                    throw new IllegalArgumentException("表格单元格必须是有效原文文字");
+                hasText |= StringUtils.hasText(value);
+                String escaped = org.springframework.web.util.HtmlUtils.htmlEscape(value.replace("\r\n", "\n").replace('\r', '\n'));
+                html.append('<').append(tag).append('>').append(escaped.replace("\n", "<br>"))
+                        .append("</").append(tag).append('>');
+            }
+            html.append("</tr>");
+        }
+        if (!hasText) throw new IllegalArgumentException("表格没有可收录文字");
+        return html.append(hasHeader && rows.size() == 1 ? "</thead></table>" : "</tbody></table>").toString();
+    }
+
+    private record CodeRegionLink(DocumentIngestionService.Page page, DocumentIngestionService.Block block, String language) { }
+
+    /** Replace verified code regions together in the pending version after validating every affected source part. */
+    public Map<String, Object> repairCodeRegions(Long id, CodeRegionRepair request) {
+        if (request == null || request.edits() == null || request.edits().isEmpty())
+            throw new IllegalArgumentException("请选择要核对的代码区域");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请等待当前任务完成");
+        try {
+            FileInfo info = require(id);
+            var versions = publishedFormulaVersions(info, request.sourceRevision(), request.artifactRevision(),
+                    request.publishedArtifactRevision());
+            var candidate = versions.candidate();
+            var before = unpreservedFormulas(versions.published(), candidate);
+            var edits = new LinkedHashMap<Integer, List<CodeRegionEdit>>();
+            var touched = new LinkedHashSet<BlockRecognitionRef>();
+            var coveredOldFormulas = new LinkedHashSet<BlockRecognitionRef>();
+            for (var edit : request.edits()) {
+                if (edit == null || edit.page() < 1 || edit.blockIds() == null || edit.blockIds().isEmpty()
+                        || edit.parts() == null || edit.parts().isEmpty())
+                    throw new IllegalArgumentException("请填写页码、已核对的内容块和替换片段");
+                for (String blockId : edit.blockIds()) {
+                    var ref = new BlockRecognitionRef(edit.page(), blockId);
+                    if (!validBlockRecognitionRef(ref) || !touched.add(ref))
+                        throw new IllegalArgumentException("不能重复替换同一个内容块");
+                }
+                edits.computeIfAbsent(edit.page(), unused -> new ArrayList<>()).add(edit);
+            }
+            var links = new LinkedHashMap<String, List<CodeRegionLink>>();
+            var pages = new ArrayList<DocumentIngestionService.Page>();
+            for (var page : candidate.pages()) {
+                var pageEdits = edits.remove(page.page());
+                pages.add(pageEdits == null ? page : repairCodeRegionsOnPage(page, versions.published(), pageEdits, coveredOldFormulas, links));
+            }
+            if (!edits.isEmpty()) throw new BlockRecognitionRevisionChanged();
+            var linked = applyRepairedCodeLinks(pages, links);
+            var result = DocumentMarkdownWriter.render(withStructuredPages(candidate, linked));
+            var remaining = unpreservedFormulas(versions.published(), result);
+            var selected = before.stream().filter(plan -> coveredOldFormulas.contains(
+                    new BlockRecognitionRef(plan.old().page(), plan.old().id()))).toList();
+            if (request.validateOnly()) validatePublishedFormulaDecisions(remaining, before, selected);
+            else savePublishedFormulaDecisions(info, result, remaining, before, selected);
+            return Map.of("artifactRevision", request.validateOnly() ? request.artifactRevision() : markdownRevision(result),
+                    "repaired", request.edits().size(), "resolved", coveredOldFormulas.size(), "remaining", remaining.size(),
+                    "validateOnly", request.validateOnly());
+        } finally { lock.unlock(); }
+    }
+
+    private static DocumentIngestionService.Page repairCodeRegionsOnPage(DocumentIngestionService.Page page,
+            DocumentIngestionService.Extraction published, List<CodeRegionEdit> edits,
+            Set<BlockRecognitionRef> coveredOldFormulas, Map<String, List<CodeRegionLink>> links) {
+        if (!hasPhysicalFormulaCoordinates(page)) throw new IllegalArgumentException("代码区域必须对应原文页坐标");
+        var blocks = new ArrayList<>(page.blocks());
+        for (var edit : edits) {
+            var targets = new LinkedHashMap<String, DocumentIngestionService.Block>();
+            int first = -1;
+            for (String id : edit.blockIds()) {
+                var matches = blocks.stream().filter(block -> block.page() == page.page() && id.equals(block.id())).limit(2).toList();
+                if (matches.size() != 1) throw new BlockRecognitionRevisionChanged();
+                var target = matches.getFirst();
+                int index = blocks.indexOf(target);
+                if (first < 0) first = index;
+                if (index != first + targets.size())
+                    throw new IllegalArgumentException("每次替换须选中顺序相邻的内容块");
+                if (!repairableCodeRegionBlock(target) || !hasExactRecognitionArea(page, target.rect()))
+                    throw new IllegalArgumentException("代码区域包含已经核对或无法定位的内容块");
+                targets.put(id, target);
+            }
+            var repaired = repairCodeRegionParts(page, edit, targets, links);
+            validateRepairedCodeRegion(page, targets, repaired, blocks);
+            blocks.subList(first, first + targets.size()).clear();
+            blocks.addAll(first, repaired);
+            selectRepairedFormulaExclusions(page, published, edit, repaired, blocks, coveredOldFormulas);
+        }
+        return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                page.method(), List.copyOf(blocks), page.label());
+    }
+
+    private static boolean repairableCodeRegionBlock(DocumentIngestionService.Block block) {
+        return Set.of("para", "paragraph", "text", "markdown", "heading", "formula").contains(String.valueOf(block.type()))
+                && !DocumentBlockReview.hasManualDecision(block) && !DocumentBlockReview.isResolved(block)
+                && (block.latexMessage() == null || !block.latexMessage().contains(PUBLISHED_FORMULA_REVIEW))
+                && (!StringUtils.hasText(block.src()) || "formula".equals(block.type()) && block.src().matches("assets/[a-f0-9]{64}\\.png"))
+                && (block.presentation() == null || "formula".equals(block.type())
+                    && "block".equals(block.presentation().placement()) && block.presentation().groupId() == null);
+    }
+
+    private static List<DocumentIngestionService.Block> repairCodeRegionParts(DocumentIngestionService.Page page,
+            CodeRegionEdit edit, Map<String, DocumentIngestionService.Block> targets, Map<String, List<CodeRegionLink>> links) {
+        var parts = new ArrayList<DocumentIngestionService.Block>();
+        var ends = new LinkedHashMap<String, Integer>();
+        var divisions = new ArrayList<>(targets.keySet());
+        int preceding = -1;
+        for (var part : edit.parts()) {
+            if (part == null) throw new IllegalArgumentException("替换片段不能为空");
+            if ("code".equals(part.type())) {
+                var rect = exactRecognitionArea(page, part.rect());
+                if (part.blockId() != null || part.start() != null || part.end() != null
+                        || !StringUtils.hasText(part.content()))
+                    throw new IllegalArgumentException("请提供已经对照原文的代码");
+                String id = edit.parts().size() == 1 && targets.size() == 1 ? divisions.getFirst()
+                        : "reviewed-code-" + UUID.randomUUID();
+                var code = DocumentBlockReview.confirm(new DocumentIngestionService.Block(id, "code", part.content(),
+                        part.content(), page.page(), rect.clone(), page.width(), page.height(), null, "accepted",
+                        true, -1, -1), "code", part.content(), part.language(), null);
+                parts.add(code);
+                if (StringUtils.hasText(part.continuationKey())) {
+                    if (!part.continuationKey().matches("[A-Za-z0-9_.-]{1,100}") || !StringUtils.hasText(part.language()))
+                        throw new IllegalArgumentException("跨页代码需要分组标识和统一语言");
+                    links.computeIfAbsent(part.continuationKey(), unused -> new ArrayList<>())
+                            .add(new CodeRegionLink(page, code, part.language()));
+                }
+            } else if ("preserve".equals(part.type())) {
+                var target = targets.get(part.blockId());
+                if (target == null || part.content() != null || part.language() != null || part.continuationKey() != null)
+                    throw new IllegalArgumentException("保留片段须来自所选原文内容块");
+                int index = divisions.indexOf(part.blockId());
+                if (index < preceding) throw new IllegalArgumentException("保留正文顺序必须与原文一致");
+                preceding = index;
+                parts.add(preserveCodeRegionText(page, target, part, ends));
+            } else throw new IllegalArgumentException("请选择代码或保留原正文");
+        }
+        if (parts.stream().noneMatch(block -> "code".equals(block.type())))
+            throw new IllegalArgumentException("每个替换区域都须包含已核对的代码");
+        return List.copyOf(parts);
+    }
+
+    private static DocumentIngestionService.Block preserveCodeRegionText(DocumentIngestionService.Page page,
+            DocumentIngestionService.Block original, CodeRegionPart part, Map<String, Integer> ends) {
+        String text = java.util.Objects.toString(original.cleanText(), "");
+        int start = part.start() == null ? 0 : part.start();
+        int end = part.end() == null ? text.length() : part.end();
+        int prior = ends.getOrDefault(original.id(), 0);
+        if (start < prior || start < 0 || end > text.length() || start >= end
+                || start > 0 && text.charAt(start - 1) != '\n'
+                || end < text.length() && text.charAt(end) != '\n' && text.charAt(end - 1) != '\n')
+            throw new IllegalArgumentException("保留正文须按原有完整行选择且不得重复");
+        ends.put(original.id(), end);
+        if (start == 0 && end == text.length()) {
+            if (part.rect() != null && !Arrays.equals(part.rect(), original.rect()))
+                throw new IllegalArgumentException("完整保留的内容块须沿用原有位置");
+            return original;
+        }
+        var area = exactRecognitionArea(page, part.rect());
+        if (!containsCodeRegion(original.rect(), area, 8)
+                || !Set.of("para", "paragraph", "text", "markdown").contains(original.type()))
+            throw new IllegalArgumentException("只能拆分具有明确原文位置的普通正文");
+        var markdown = original.markdown();
+        boolean literal = DocumentMarkdownWriter.literalText(text).equals(markdown);
+        if (!literal && !DocumentMarkdownWriter.inlineText(text).equals(markdown))
+            throw new IllegalArgumentException("无法安全保留所选正文原有格式");
+        String preserved = text.substring(start, end);
+        if (!StringUtils.hasText(preserved))
+            throw new IllegalArgumentException("保留片段没有可用正文");
+        String fragment = literal ? DocumentMarkdownWriter.literalText(preserved) : DocumentMarkdownWriter.inlineText(preserved);
+        if (!markdown.contains(fragment.strip()))
+            throw new IllegalArgumentException("无法核验保留片段的原有 Markdown");
+        String id = prior == 0 ? original.id() : "retained-prose-" + UUID.randomUUID();
+        return new DocumentIngestionService.Block(id, original.type(), preserved, preserved, original.page(), area.clone(),
+                original.width(), original.height(), original.confidence(), original.quality(), original.indexed(), -1, -1,
+                original.level(), original.src(), null, null, original.latexMessage(), fragment, -1, -1, original.presentation());
+    }
+
+    private static void validateRepairedCodeRegion(DocumentIngestionService.Page page,
+            Map<String, DocumentIngestionService.Block> targets, List<DocumentIngestionService.Block> parts,
+            List<DocumentIngestionService.Block> originalBlocks) {
+        double tolerance = "px".equals(page.coordinateUnit()) ? 8 * 96.0 / 72 : 8;
+        double[] bounds = {Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 0, 0};
+        for (var target : targets.values()) {
+            var rect = target.rect();
+            bounds[0] = Math.min(bounds[0], rect[0]);
+            bounds[1] = Math.min(bounds[1], rect[1]);
+            bounds[2] = Math.max(bounds[2], rect[2]);
+            bounds[3] = Math.max(bounds[3], rect[3]);
+        }
+        double previousBottom = 0;
+        for (var part : parts) {
+            var area = part.rect();
+            if (area[1] < previousBottom - 2 || !containsCodeRegion(bounds, area, tolerance)
+                    || regionCoverage(area, bounds) < .7)
+                throw new IllegalArgumentException("第 " + page.page() + " 页的替换区域超出所选内容或彼此重叠");
+            previousBottom = area[3];
+            if (!"code".equals(part.type())) continue;
+            if (originalBlocks.stream().anyMatch(block -> !targets.containsKey(block.id())
+                    && !DocumentBlockReview.isPublishedFormulaExclusion(block)
+                    && !"page_furniture".equals(block.quality()) && hasExactRecognitionArea(page, block.rect())
+                    && regionCoverage(block.rect(), area) >= .20 && regionCoverage(area, block.rect()) >= .08))
+                throw new IllegalArgumentException("第 " + page.page() + " 页的代码区域与未选中的内容重叠");
+        }
+        for (var target : targets.values()) {
+            if (parts.contains(target)) continue;
+            if ("heading".equals(target.type())) {
+                String badge = java.util.Objects.toString(target.cleanText(), "").strip().toLowerCase(Locale.ROOT);
+                if (parts.stream().noneMatch(part -> "code".equals(part.type())
+                        && containsCodeRegion(part.rect(), target.rect(), tolerance)
+                        && part.markdown().lines().findFirst().orElse("").replaceFirst("^[\u0060]+", "").equals(badge)))
+                    throw new IllegalArgumentException("只能替换位于代码区域内的原始语言标签，正文标题须保留");
+            }
+            if (!codePartsCoverSource(target.rect(), parts, tolerance))
+                throw new IllegalArgumentException("第 " + page.page() + " 页的内容块 " + target.id() + " 尚有未保留且未被代码覆盖的范围");
+        }
+    }
+
+    private static boolean codePartsCoverSource(double[] source, List<DocumentIngestionService.Block> parts, double tolerance) {
+        double coveredTo = source[1];
+        for (var part : parts) {
+            var area = part.rect();
+            double overlap = Math.min(area[2], source[2]) - Math.max(area[0], source[0]);
+            if (overlap < .6 * Math.min(area[2] - area[0], source[2] - source[0])) continue;
+            if (area[1] > coveredTo + tolerance) break;
+            if (area[3] > coveredTo) coveredTo = area[3];
+        }
+        return coveredTo >= source[3] - tolerance;
+    }
+
+    private static void selectRepairedFormulaExclusions(DocumentIngestionService.Page page,
+            DocumentIngestionService.Extraction published, CodeRegionEdit edit, List<DocumentIngestionService.Block> parts,
+            List<DocumentIngestionService.Block> blocks, Set<BlockRecognitionRef> covered) {
+        if (edit.excludePublishedFormulaIds() == null || edit.excludePublishedFormulaIds().isEmpty()) return;
+        var oldPages = published.pages().stream().filter(old -> old.page() == page.page()).limit(2).toList();
+        if (oldPages.size() != 1) throw new BlockRecognitionRevisionChanged();
+        var oldPage = oldPages.getFirst();
+        for (String id : edit.excludePublishedFormulaIds()) {
+            var ref = new BlockRecognitionRef(page.page(), id);
+            if (!validBlockRecognitionRef(ref) || !covered.add(ref))
+                throw new IllegalArgumentException("旧版公式位置无效或重复");
+            var matches = oldPage.blocks().stream().filter(block -> id.equals(block.id())).limit(2).toList();
+            if (matches.size() != 1) throw new BlockRecognitionRevisionChanged();
+            var old = matches.getFirst();
+            if (!"formula".equals(old.type()) || !old.indexed() || old.page() != page.page()
+                    || !java.util.Objects.equals(oldPage.coordinateUnit(), page.coordinateUnit())
+                    || Math.abs(oldPage.width() - page.width()) > .5 || Math.abs(oldPage.height() - page.height()) > .5
+                    || !hasExactRecognitionArea(oldPage, old.rect())
+                    || parts.stream().noneMatch(part -> "code".equals(part.type())
+                    && regionCoverage(old.rect(), part.rect()) >= .75 && containsCodeRegion(part.rect(), old.rect(), 8)))
+                throw new IllegalArgumentException("第 " + page.page() + " 页有旧版公式不在已核对的代码范围内");
+            addPublishedFormulaExclusion(published, oldPage, page, blocks, old, "旧版公式标记已核对为代码");
+        }
+    }
+
+    private static List<DocumentIngestionService.Page> applyRepairedCodeLinks(List<DocumentIngestionService.Page> pages,
+            Map<String, List<CodeRegionLink>> links) {
+        var presentation = new LinkedHashMap<BlockRecognitionRef, DocumentIngestionService.Presentation>();
+        var pageByNumber = pages.stream().collect(Collectors.toMap(DocumentIngestionService.Page::page, page -> page));
+        for (var group : links.values()) {
+            if (group.size() == 1) continue;
+            var parts = group.stream().sorted(java.util.Comparator.comparingInt(part -> part.page().page())).toList();
+            if (parts.size() > 4) throw new IllegalArgumentException("一个代码分组最多跨四个相邻原文页");
+            for (int i = 1; i < parts.size(); i++) {
+                var before = parts.get(i - 1);
+                var after = parts.get(i);
+                var first = before.block().rect();
+                var next = after.block().rect();
+                double overlap = Math.min(first[2], next[2]) - Math.max(first[0], next[0]);
+                if (after.page().page() != before.page().page() + 1 || !after.language().equals(before.language())
+                        || !after.page().coordinateUnit().equals(before.page().coordinateUnit())
+                        || Math.abs(after.page().width() - before.page().width()) > .5
+                        || Math.abs(after.page().height() - before.page().height()) > .5
+                        || first[3] < before.page().height() * .70 || next[1] > after.page().height() * .30
+                        || overlap < .65 * Math.min(first[2] - first[0], next[2] - next[0])
+                        || interveningCodeRegionContent(pageByNumber.get(before.page().page()), before.block(),
+                                pageByNumber.get(after.page().page()))
+                        || interveningCodeRegionContent(pageByNumber.get(after.page().page()), after.block(), null))
+                    throw new IllegalArgumentException("跨页代码必须位于相邻原文页的连续区域");
+            }
+            var linked = new DocumentIngestionService.Presentation("code-continuation-" + UUID.randomUUID(),
+                    "block", null, null, null, null);
+            for (var part : parts) presentation.put(new BlockRecognitionRef(part.page().page(), part.block().id()), linked);
+        }
+        if (presentation.isEmpty()) return List.copyOf(pages);
+        return pages.stream().map(page -> {
+            var blocks = page.blocks().stream().map(block -> {
+                var group = presentation.get(new BlockRecognitionRef(page.page(), block.id()));
+                if (group == null) return block;
+                return new DocumentIngestionService.Block(block.id(), block.type(), block.rawText(), block.cleanText(),
+                        block.page(), block.rect(), block.width(), block.height(), block.confidence(), block.quality(), block.indexed(),
+                        block.start(), block.end(), block.level(), block.src(), block.latex(), block.latexStatus(), block.latexMessage(),
+                        block.markdown(), block.markdownStart(), block.markdownEnd(), group);
+            }).toList();
+            return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                    page.method(), blocks, page.label());
+        }).toList();
+    }
+
+    private static boolean interveningCodeRegionContent(DocumentIngestionService.Page page,
+            DocumentIngestionService.Block part, DocumentIngestionService.Page followingPage) {
+        return page.blocks().stream().anyMatch(block -> block != part && block.indexed()
+                && !"page_furniture".equals(block.quality()) && hasExactRecognitionArea(page, block.rect())
+                && (followingPage == null ? block.rect()[3] <= part.rect()[1] + 2
+                        : block.rect()[1] >= part.rect()[3] - 2 && !recurringCodePageFooter(page, followingPage, block)));
+    }
 
     private record PublishedFormulaVersions(DocumentIngestionService.Extraction published,
                                             DocumentIngestionService.Extraction candidate) { }
@@ -2358,41 +3155,364 @@ public class FileStorageService {
             var location = reviewCropLocation(published, ref);
             if ("exclude".equals(request.choice()))
                 return excludePublishedFormula(info, versions, plans, plan, location.page());
-            String contentType = "recognized".equals(request.choice()) && request.contentType() != null
-                    ? request.contentType() : "formula";
-            String content = switch (String.valueOf(request.choice())) {
-                case "published" -> {
-                    if (!plan.canUsePublished()) throw new IllegalArgumentException("此已发布公式不能直接采用，请对照原文重新识别");
-                    yield formulaEvidence(plan.old());
-                }
-                case "candidate" -> {
-                    if (!plan.canUseCandidate()) throw new IllegalArgumentException("新版没有可单独对应的公式，请对照原文重新识别");
-                    yield plan.candidateResolutionLatex();
-                }
-                case "recognized" -> {
+            if ("code-region".equals(request.choice()))
+                return resolvePublishedCodeRegion(info, versions, plans, plan, location.page(), request);
+            String choice = String.valueOf(request.choice());
+            String contentType = switch (choice) {
+                case "code" -> "code";
+                case "recognized" -> java.util.Objects.toString(request.contentType(), "formula");
+                default -> "formula";
+            };
+            String content = switch (choice) {
+                case "published", "candidate" -> formulaChoiceLatex(plan, choice);
+                case "recognized", "code" -> {
                     if (!plan.canRecognize()) throw new IllegalArgumentException("无法核验原文区域，请刷新清洗结果");
                     String recognized = "formula".equals(contentType) && request.content() == null
                             ? request.latex() : request.content();
                     if (!StringUtils.hasText(recognized)) throw new IllegalArgumentException("请填写要确认的识别结果");
                     yield switch (contentType) {
                         case "formula" -> DocumentBlockRecognition.inheritEquationTag(recognized, formulaEvidence(plan.old()));
-                        case "markdown" -> recognized;
-                        default -> throw new IllegalArgumentException("旧版公式核对仅支持公式或正文与公式");
+                        case "markdown", "code" -> recognized;
+                        default -> throw new IllegalArgumentException("请选择公式、正文与公式或代码");
                     };
                 }
                 default -> throw new IllegalArgumentException("请选择要采用的公式版本或确认识别结果");
             };
-            var confirmed = DocumentBlockReview.confirm(plan.old(), contentType, content, null, null);
+            var confirmed = DocumentBlockReview.confirm(plan.old(), contentType, content, request.language(), null);
             var replacement = plan.canUseCandidate() || plan.canUsePublished() || plan.canRetain() ? plan.replacement() : null;
-            var review = publishedFormulaReview(published, location.page(), location.block());
+            var evidence = publishedCropSource(info, published, location);
+            if (!hasExactRecognitionArea(location.page(), evidence.rect()))
+                throw new IllegalArgumentException("请先在原文框选并保存这条公式的截图范围");
+            var review = publishedDecisionProof(published, location, evidence);
             var pages = candidate.pages().stream().map(page -> page.page() == ref.page()
-                    ? applyPublishedFormulaDecision(page, plan.old(), replacement, confirmed, review)
+                    ? applyPublishedFormulaDecision(page, evidence, replacement, confirmed, review)
                     : page).toList();
             var result = DocumentMarkdownWriter.render(withStructuredPages(candidate, pages));
             var remaining = unpreservedFormulas(published, result);
             savePublishedFormulaDecisions(info, result, remaining, plans, List.of(plan));
             return Map.of("artifactRevision", markdownRevision(result), "remaining", remaining.size());
         } finally { lock.unlock(); }
+    }
+
+    private static String formulaChoiceLatex(FormulaRetention plan, String choice) {
+        return switch (choice) {
+            case "published" -> {
+                if (!plan.canUsePublished()) throw new IllegalArgumentException("此已发布公式不能直接采用，请对照原文重新识别");
+                yield formulaEvidence(plan.old());
+            }
+            case "candidate" -> {
+                if (!plan.canUseCandidate()) throw new IllegalArgumentException("新版没有可单独对应的公式，请对照原文重新识别");
+                yield plan.candidateResolutionLatex();
+            }
+            default -> throw new IllegalArgumentException("请选择已发布公式或当前公式");
+        };
+    }
+
+    public record SelectedFormulaDecision(String sourceRevision, String artifactRevision, String publishedArtifactRevision,
+                                          String choice, List<BlockRecognitionRef> blocks) { }
+
+    public Map<String,Object> resolveSelectedFormulas(Long id, SelectedFormulaDecision request) {
+        if (request == null || !Set.of("published", "candidate").contains(String.valueOf(request.choice())))
+            throw new IllegalArgumentException("请选择已发布公式或当前公式");
+        if (request.blocks() == null || request.blocks().isEmpty() || request.blocks().stream().anyMatch(ref -> !validBlockRecognitionRef(ref)))
+            throw new IllegalArgumentException("请先筛选要处理的公式");
+        var requested = Set.copyOf(request.blocks());
+        if (requested.size() != request.blocks().size()) throw new IllegalArgumentException("选择的公式重复，请刷新后重试");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请等待当前任务完成");
+        try {
+            var info = require(id);
+            var versions = publishedFormulaVersions(info, request.sourceRevision(), request.artifactRevision(), request.publishedArtifactRevision());
+            var published = versions.published();
+            var candidate = versions.candidate();
+            var plans = unpreservedFormulas(published, candidate);
+            var selected = plans.stream().filter(plan -> requested.contains(plan.ref())).toList();
+            if (selected.size() != requested.size() || selected.stream().map(FormulaRetention::ref).distinct().count() != requested.size())
+                throw new BlockRecognitionRevisionChanged();
+            var byPage = selected.stream().collect(Collectors.groupingBy(plan -> plan.old().page()));
+            var pages = candidate.pages().stream().map(page -> {
+                var choices = byPage.get(page.page());
+                if (choices == null) return page;
+                var blocks = new ArrayList<>(page.blocks());
+                var ids = blocks.stream().map(DocumentIngestionService.Block::id).collect(Collectors.toSet());
+                for (var plan : choices) {
+                    var location = reviewCropLocation(published, plan.ref());
+                    var evidence = publishedCropSource(info, published, location);
+                    var confirmed = DocumentBlockReview.confirm(plan.old(), "formula", formulaChoiceLatex(plan, request.choice()), null, null);
+                    if (plan.replacement() != null && !blocks.contains(plan.replacement()))
+                        throw new IllegalArgumentException("所选公式指向同一处清洗结果，请逐项核对");
+                    insertResolvedBlock(page, blocks, ids, evidence, plan.replacement(), confirmed.type(), confirmed.cleanText(),
+                            confirmed.latex(), confirmed.markdown(), publishedDecisionProof(published, location, evidence));
+                }
+                return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                        page.method(), List.copyOf(blocks), page.label());
+            }).toList();
+            var result = DocumentMarkdownWriter.render(withStructuredPages(candidate, pages));
+            var remaining = unpreservedFormulas(published, result);
+            var expected = plans.stream().filter(plan -> !requested.contains(plan.ref()))
+                    .collect(Collectors.groupingBy(FormulaRetention::ref, Collectors.counting()));
+            var actual = remaining.stream().collect(Collectors.groupingBy(FormulaRetention::ref, Collectors.counting()));
+            if (!actual.equals(expected))
+                throw new IllegalArgumentException("这些公式的处理结果相互影响，请调整筛选范围或逐项核对");
+            savePublishedFormulaDecisions(info, result, remaining, plans, selected);
+            return Map.of("artifactRevision", markdownRevision(result), "resolved", selected.size(), "remaining", remaining.size());
+        } finally { lock.unlock(); }
+    }
+
+    private Map<String, Object> resolvePublishedCodeRegion(FileInfo info, PublishedFormulaVersions versions,
+            List<FormulaRetention> plans, FormulaRetention selected, DocumentIngestionService.Page oldPage,
+            PublishedFormulaResolution request) {
+        if (!"code".equals(request.contentType()) || !StringUtils.hasText(request.content()))
+            throw new IllegalArgumentException("请填写对照原文后的代码");
+        var targetRef = new BlockRecognitionRef(request.page(), request.candidateBlockId());
+        if (!validBlockRecognitionRef(targetRef))
+            throw new IllegalArgumentException("请选择包含代码的待发布正文块");
+        var candidate = versions.candidate();
+        var target = reviewCropLocation(candidate, targetRef);
+        var page = target.page();
+        var paragraph = target.block();
+        String text = paragraph.cleanText();
+        String originalMarkdown = paragraph.markdown();
+        boolean literalMarkup = DocumentMarkdownWriter.literalText(text).equals(originalMarkdown);
+        if (!paragraph.indexed() || !Set.of("para", "paragraph", "text").contains(String.valueOf(paragraph.type()))
+                || paragraph.presentation() != null || !StringUtils.hasText(text)
+                || !literalMarkup && !DocumentMarkdownWriter.inlineText(text).equals(originalMarkdown))
+            throw new IllegalArgumentException("只能整段替换或拆分普通正文块");
+
+        var group = new ArrayList<FormulaRetention>();
+        group.add(selected);
+        var ids = new LinkedHashSet<String>();
+        ids.add(request.blockId());
+        if (request.relatedPublishedBlockIds() != null) {
+            for (String id : request.relatedPublishedBlockIds()) {
+                var related = new BlockRecognitionRef(request.page(), id);
+                if (!validBlockRecognitionRef(related) || !ids.add(id))
+                    throw new IllegalArgumentException("旧版公式标记位置无效或重复");
+                group.add(requirePublishedFormula(plans, related));
+            }
+        }
+
+        double[] original = exactRecognitionArea(page, paragraph.rect());
+        double[] codeArea = exactRecognitionArea(page, request.codeRect());
+        if (!hasPhysicalFormulaCoordinates(page))
+            throw new IllegalArgumentException("原文页缺少可核验的区域坐标");
+        double scale = "px".equals(page.coordinateUnit()) ? 96.0 / 72 : 1;
+        double tolerance = 8 * scale;
+        if (!containsCodeRegion(original, codeArea, tolerance) || regionCoverage(codeArea, original) < .8
+                || group.stream().anyMatch(plan -> !plan.canExclude()
+                || !alignedPublishedFormula(versions.published(), candidate, oldPage, page, plan.old())
+                || !containsCodeRegion(codeArea, plan.old().rect(), 2 * scale)
+                || regionCoverage(plan.old().rect(), codeArea) < .8))
+            throw new IllegalArgumentException("代码区域与所选正文或旧版公式标记不一致");
+        var code = DocumentBlockReview.confirm(paragraph, "code", request.content(), request.language(), null);
+        var blocks = new ArrayList<>(page.blocks());
+        int index = blocks.indexOf(paragraph);
+        if (request.remainderOffset() == null) {
+            if (request.remainderRect() != null || !containsCodeRegion(codeArea, original, tolerance)
+                    || !isPlainCodeRegionMarkdown(originalMarkdown))
+                throw new IllegalArgumentException("代码仅覆盖正文的一部分，请指定剩余正文起点");
+            blocks.set(index, publishedCodeRegionBlock(code, paragraph.id(), codeArea, code.cleanText(), code.markdown()));
+        } else {
+            int offset = request.remainderOffset();
+            if (offset < 1 || offset >= text.length() || text.charAt(offset - 1) != '\n'
+                    || !StringUtils.hasText(text.substring(0, offset)) || !StringUtils.hasText(text.substring(offset)))
+                throw new IllegalArgumentException("剩余正文起点必须在现有文字的换行处");
+            double[] remainder = request.remainderRect() == null
+                    ? new double[]{original[0], codeArea[3], original[2], original[3]} : request.remainderRect();
+            exactRecognitionArea(page, remainder);
+            if (Math.abs(codeArea[1] - original[1]) > 24 * scale || !containsCodeRegion(original, remainder, tolerance)
+                    || remainder[1] < codeArea[3] || remainder[0] - original[0] > tolerance
+                    || original[2] - remainder[2] > tolerance || original[3] - remainder[3] > tolerance)
+                throw new IllegalArgumentException("剩余正文必须保留在代码区域下方的原文位置");
+            String remainingText = text.substring(offset);
+            String remainingMarkdown = literalMarkup ? DocumentMarkdownWriter.literalText(remainingText)
+                    : DocumentMarkdownWriter.inlineText(remainingText);
+            String prefix = text.substring(0, offset);
+            String prefixMarkdown = literalMarkup ? DocumentMarkdownWriter.literalText(prefix)
+                    : DocumentMarkdownWriter.inlineText(prefix);
+            if (!originalMarkdown.endsWith(remainingMarkdown) || !isPlainCodeRegionMarkdown(prefixMarkdown)
+                    || !originalMarkdown.substring(0, originalMarkdown.length() - remainingMarkdown.length()).stripTrailing()
+                    .equals(prefixMarkdown.stripTrailing()))
+                throw new IllegalArgumentException("代码区域包含其他 Markdown 结构，无法安全拆分");
+            blocks.set(index, publishedCodeRegionBlock(paragraph, paragraph.id(), remainder, remainingText, remainingMarkdown));
+            blocks.add(index, publishedCodeRegionBlock(code, "reviewed-code-" + UUID.randomUUID(), codeArea, code.cleanText(), code.markdown()));
+        }
+        addPublishedFormulaExclusions(versions.published(), oldPage, page, blocks, group, "旧版公式标记已核对为代码");
+        var updatedPage = new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                page.method(), List.copyOf(blocks), page.label());
+        var pages = candidate.pages().stream().map(item -> item == page ? updatedPage : item).toList();
+        var result = DocumentMarkdownWriter.render(withStructuredPages(candidate, pages));
+        var remaining = unpreservedFormulas(versions.published(), result);
+        savePublishedFormulaDecisions(info, result, remaining, plans, group);
+        return Map.of("artifactRevision", markdownRevision(result), "remaining", remaining.size(), "resolved", group.size());
+    }
+
+    private static boolean containsCodeRegion(double[] outer, double[] inner, double tolerance) {
+        return outer[0] - tolerance <= inner[0] && outer[1] - tolerance <= inner[1]
+                && outer[2] + tolerance >= inner[2] && outer[3] + tolerance >= inner[3];
+    }
+
+    private static boolean isPlainCodeRegionMarkdown(String markdown) {
+        if (DocumentBlockReview.hasInlineMath(markdown)) return false;
+        var parsed = org.commonmark.parser.Parser.builder().build().parse(markdown);
+        for (var block = parsed.getFirstChild(); block != null; block = block.getNext()) {
+            if (!(block instanceof org.commonmark.node.Paragraph)) return false;
+            for (var child = block.getFirstChild(); child != null; child = child.getNext()) {
+                if (!(child instanceof org.commonmark.node.Text || child instanceof org.commonmark.node.SoftLineBreak
+                        || child instanceof org.commonmark.node.HardLineBreak)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static DocumentIngestionService.Block publishedCodeRegionBlock(DocumentIngestionService.Block block,
+            String id, double[] area, String text, String markdown) {
+        return new DocumentIngestionService.Block(id, block.type(), text, text, block.page(), area.clone(),
+                block.width(), block.height(), block.confidence(), block.quality(), true, -1, -1, block.level(),
+                block.src(), null, null, block.latexMessage(), markdown, -1, -1, block.presentation());
+    }
+
+    /** Connect adjacent, verified source fragments without combining their physical page coordinates. */
+    public Map<String, Object> linkCodeContinuation(Long id, CodeContinuation request) {
+        var primaryRef = request == null ? null : new BlockRecognitionRef(request.page(), request.blockId());
+        var continuationRef = request == null ? null : new BlockRecognitionRef(request.continuationPage(), request.continuationBlockId());
+        if (!validBlockRecognitionRef(primaryRef) || !validBlockRecognitionRef(continuationRef)
+                || continuationRef.page() != primaryRef.page() + 1)
+            throw new IllegalArgumentException("请选择相邻原文页中的代码和续行");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请等待当前任务完成");
+        try {
+            FileInfo info = require(id);
+            var versions = publishedFormulaVersions(info, request.sourceRevision(), request.artifactRevision(),
+                    request.publishedArtifactRevision());
+            var candidate = versions.candidate();
+            var primary = reviewCropLocation(candidate, primaryRef);
+            var continuation = reviewCropLocation(candidate, continuationRef);
+            String language = codeContinuationLanguage(primary.block());
+            validateCodeContinuation(primary, continuation);
+            if (!StringUtils.hasText(request.content())) throw new IllegalArgumentException("请填写对照原文后的代码续行");
+            var verified = DocumentBlockReview.confirm(continuation.block(), "code", request.content(), language, null);
+            var groupId = "code-continuation-" + UUID.randomUUID();
+            var group = new DocumentIngestionService.Presentation(groupId, "block", null, null, null, null);
+            var continuationPage = reviewedContinuationPage(continuation, verified, group, request);
+            var pages = candidate.pages().stream().map(page -> {
+                if (page == primary.page())
+                    return replaceCodeContinuationPart(page, primary.block(), primary.block(), group);
+                if (page == continuation.page())
+                    return continuationPage;
+                return page;
+            }).toList();
+            var result = DocumentMarkdownWriter.render(withStructuredPages(candidate, pages));
+            var plans = unpreservedFormulas(versions.published(), candidate);
+            var remaining = unpreservedFormulas(versions.published(), result);
+            if (remaining.size() != plans.size())
+                throw new IllegalStateException("跨页接续改变了其他公式核对结果，原有清洗结果已保留");
+            savePublishedFormulaDecisions(info, result, remaining, plans, List.of());
+            return Map.of("artifactRevision", markdownRevision(result), "groupId", groupId, "remaining", remaining.size());
+        } finally { lock.unlock(); }
+    }
+
+    private static String codeContinuationLanguage(DocumentIngestionService.Block block) {
+        if (!block.indexed() || !"code".equals(block.type()) || block.presentation() != null
+                || !StringUtils.hasText(block.cleanText()) || !StringUtils.hasText(block.markdown()))
+            throw new IllegalArgumentException("所选首段不是独立的已核对代码");
+        var parsed = org.commonmark.parser.Parser.builder().build().parse(block.markdown()).getFirstChild();
+        if (!(parsed instanceof org.commonmark.node.FencedCodeBlock fence) || fence.getNext() != null
+                || !block.markdown().equals(DocumentMarkdownWriter.fenced(block.cleanText(), fence.getInfo())))
+            throw new IllegalArgumentException("无法核验首段代码格式");
+        return fence.getInfo();
+    }
+
+    private static void validateCodeContinuation(ReviewCropLocation primary, ReviewCropLocation continuation) {
+        var page = primary.page();
+        var nextPage = continuation.page();
+        var target = continuation.block();
+        var text = target.cleanText();
+        var markdown = target.markdown();
+        if (!target.indexed() || !Set.of("para", "paragraph", "text").contains(String.valueOf(target.type()))
+                || target.presentation() != null || !StringUtils.hasText(text)
+                || !(DocumentMarkdownWriter.inlineText(text).equals(markdown)
+                    || DocumentMarkdownWriter.literalText(text).equals(markdown))
+                || !isPlainCodeRegionMarkdown(markdown))
+            throw new IllegalArgumentException("只有下一页开头的独立正文块可以接为代码");
+        double[] first = exactRecognitionArea(page, primary.block().rect());
+        double[] next = exactRecognitionArea(nextPage, target.rect());
+        double overlap = Math.min(first[2], next[2]) - Math.max(first[0], next[0]);
+        if (!hasPhysicalFormulaCoordinates(page) || !page.coordinateUnit().equals(nextPage.coordinateUnit())
+                || Math.abs(page.width() - nextPage.width()) > .5 || Math.abs(page.height() - nextPage.height()) > .5
+                || first[3] < page.height() * .75 || next[1] > nextPage.height() * .25
+                || overlap < .75 * Math.min(first[2] - first[0], next[2] - next[0])
+                || nextPage.blocks().stream().filter(DocumentIngestionService.Block::indexed).findFirst().orElse(null) != target
+                || page.blocks().stream().anyMatch(block -> block != primary.block() && block.indexed()
+                    && hasExactRecognitionArea(page, block.rect()) && block.rect()[1] >= first[3]
+                    && !recurringCodePageFooter(page, nextPage, block)))
+            throw new IllegalArgumentException("代码与续行不在相邻页的连续原文位置");
+    }
+
+    private static boolean recurringCodePageFooter(DocumentIngestionService.Page page,
+            DocumentIngestionService.Page nextPage, DocumentIngestionService.Block block) {
+        if (!"para".equals(block.type()) || block.rect()[1] < page.height() * .95) return false;
+        String label = block.cleanText().strip();
+        if (label.isEmpty() || label.length() > 40 || label.indexOf('\n') >= 0) return false;
+        String nextNumber = label.matches("[0-9]{1,6}") ? Integer.toString(Integer.parseInt(label) + 1) : null;
+        return nextPage.blocks().stream().filter(other -> "para".equals(other.type())
+                && (other.indexed() || "page_furniture".equals(other.quality()))
+                && hasExactRecognitionArea(nextPage, other.rect()) && other.rect()[1] >= nextPage.height() * .95
+                && (regionCoverage(block.rect(), other.rect()) >= .75 || regionCoverage(other.rect(), block.rect()) >= .75))
+                .map(other -> other.cleanText().strip()).anyMatch(text -> label.equals(text) || text.equals(nextNumber));
+    }
+
+    private static DocumentIngestionService.Page reviewedContinuationPage(ReviewCropLocation continuation,
+            DocumentIngestionService.Block verified, DocumentIngestionService.Presentation group, CodeContinuation request) {
+        var page = continuation.page();
+        var block = continuation.block();
+        if (request.remainderOffset() == null) {
+            if (request.continuationRect() != null || request.remainderRect() != null)
+                throw new IllegalArgumentException("请选择剩余正文起点");
+            return replaceCodeContinuationPart(page, block, verified, group);
+        }
+        String text = block.cleanText();
+        int split = request.remainderOffset();
+        if (split < 1 || split >= text.length() || text.charAt(split - 1) != '\n'
+                || !StringUtils.hasText(text.substring(0, split)) || !StringUtils.hasText(text.substring(split)))
+            throw new IllegalArgumentException("剩余正文起点必须在现有文字的换行处");
+        double[] code = exactRecognitionArea(page, request.continuationRect());
+        double[] remainder = exactRecognitionArea(page, request.remainderRect());
+        double[] original = exactRecognitionArea(page, block.rect());
+        double tolerance = "px".equals(page.coordinateUnit()) ? 32.0 / 3 : 8;
+        if (!containsCodeRegion(original, code, tolerance) || !containsCodeRegion(original, remainder, tolerance)
+                || Math.abs(code[1] - original[1]) > tolerance || remainder[1] < code[3]
+                || Math.abs(remainder[0] - original[0]) > tolerance || Math.abs(remainder[2] - original[2]) > tolerance
+                || Math.abs(remainder[3] - original[3]) > tolerance)
+            throw new IllegalArgumentException("请选择续行的实际范围，并保留其下方的正文");
+        String remainingText = text.substring(split);
+        boolean literal = DocumentMarkdownWriter.literalText(text).equals(block.markdown());
+        String remainingMarkup = literal ? DocumentMarkdownWriter.literalText(remainingText) : DocumentMarkdownWriter.inlineText(remainingText);
+        String precedingText = text.substring(0, split);
+        String precedingMarkup = literal ? DocumentMarkdownWriter.literalText(precedingText) : DocumentMarkdownWriter.inlineText(precedingText);
+        if (!block.markdown().endsWith(remainingMarkup)
+                || !block.markdown().substring(0, block.markdown().length() - remainingMarkup.length()).stripTrailing()
+                        .equals(precedingMarkup.stripTrailing()))
+            throw new IllegalArgumentException("续行与剩余正文的 Markdown 边界无法核验");
+        var part = publishedCodeRegionBlock(verified, block.id(), code, verified.cleanText(), verified.markdown());
+        var updated = replaceCodeContinuationPart(page, block, part, group);
+        var blocks = new ArrayList<>(updated.blocks());
+        String remainingId = "code-remainder-" + UUID.randomUUID();
+        blocks.add(page.blocks().indexOf(block) + 1,
+                publishedCodeRegionBlock(block, remainingId, remainder, remainingText, remainingMarkup));
+        return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                page.method(), List.copyOf(blocks), page.label());
+    }
+
+    private static DocumentIngestionService.Page replaceCodeContinuationPart(DocumentIngestionService.Page page,
+            DocumentIngestionService.Block previous, DocumentIngestionService.Block part, DocumentIngestionService.Presentation group) {
+        var linked = new DocumentIngestionService.Block(part.id(), part.type(), part.rawText(), part.cleanText(), part.page(),
+                part.rect(), part.width(), part.height(), part.confidence(), part.quality(), part.indexed(),
+                part.start(), part.end(), part.level(), part.src(), part.latex(), part.latexStatus(), part.latexMessage(),
+                part.markdown(), part.markdownStart(), part.markdownEnd(), group);
+        var blocks = page.blocks().stream().map(block -> block == previous ? linked : block).toList();
+        return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
+                page.method(), blocks, page.label());
     }
 
     /** Recognize the selected published crop, leaving both saved versions untouched until confirmation. */
@@ -2460,7 +3580,7 @@ public class FileStorageService {
             if (selectedPlans.isEmpty()) return Map.of("artifactRevision", artifactRevision, "retained", 0, "remaining", plans.size());
 
             var byPage = selectedPlans.stream().collect(Collectors.groupingBy(plan -> plan.old().page()));
-            var pages = candidate.pages().stream().map(page -> applyFormulaRetentions(page, byPage.get(page.page()), keepBoth)).toList();
+            var pages = candidate.pages().stream().map(page -> applyFormulaRetentions(info, published, page, byPage.get(page.page()), keepBoth)).toList();
             var result = DocumentMarkdownWriter.render(withStructuredPages(candidate, pages));
             var remaining = unpreservedFormulas(published, result);
             savePublishedFormulaDecisions(info, result, remaining, plans, selectedPlans);
@@ -2480,13 +3600,18 @@ public class FileStorageService {
     private void savePublishedFormulaDecisions(FileInfo info, DocumentIngestionService.Extraction result,
                                                 List<FormulaRetention> remaining, List<FormulaRetention> prior,
                                                 List<FormulaRetention> selected) {
+        validatePublishedFormulaDecisions(remaining, prior, selected);
+        Path path = storageDir().resolve(info.getStoreName());
+        try { extractionStore.savePendingScan(info.getId(), path, result); }
+        catch (IOException failed) { throw new IllegalStateException("公式核对结果无法保存，请重试", failed); }
+    }
+
+    private static void validatePublishedFormulaDecisions(List<FormulaRetention> remaining, List<FormulaRetention> prior,
+            List<FormulaRetention> selected) {
         var expectedPending = prior.stream().filter(plan -> !selected.contains(plan)).map(FormulaRetention::old)
                 .collect(Collectors.toSet());
         if (remaining.stream().anyMatch(plan -> !expectedPending.contains(plan.old())))
             throw new IllegalStateException("公式未能安全保存，原有清洗结果已保留，请尝试并列保留");
-        Path path = storageDir().resolve(info.getStoreName());
-        try { extractionStore.savePendingScan(info.getId(), path, result); }
-        catch (IOException failed) { throw new IllegalStateException("公式核对结果无法保存，请重试", failed); }
     }
 
     private Map<String, Object> confirmCoveringFormulaContent(FileInfo info, PublishedFormulaVersions versions,
@@ -2498,7 +3623,7 @@ public class FileStorageService {
         var pages = candidate.pages().stream().map(page -> {
             if (page.page() != selected.old().page()) return page;
             var blocks = page.blocks().stream().map(block -> block == covering.block()
-                    ? recordEmbeddedFormulaReview(block, covering.proof()) : block).toList();
+                    ? recordCodeFormulaReview(block, covering.proof()) : block).toList();
             return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
                     page.method(), blocks, page.label());
         }).toList();
@@ -2513,19 +3638,27 @@ public class FileStorageService {
         var pages = versions.candidate().pages().stream().map(page -> {
             if (page.page() != oldPage.page()) return page;
             var blocks = new ArrayList<>(page.blocks());
-            for (var plan : group) {
-                var old = plan.old();
-                String id = publishedFormulaExclusionId(versions.published(), oldPage, old);
-                if (blocks.stream().anyMatch(block -> id.equals(block.id()))) throw new BlockRecognitionRevisionChanged();
-                blocks.add(new DocumentIngestionService.Block(id, DocumentBlockReview.PUBLISHED_FORMULA_EXCLUSION,
-                        "", "", page.page(), old.rect().clone(), page.width(), page.height(), null,
-                        DocumentBlockReview.EXCLUDED, false, -1, -1, 0, null, null, null,
-                        "已排除旧版公式标记", "", -1, -1));
-            }
+            addPublishedFormulaExclusions(versions.published(), oldPage, page, blocks, group, "已排除旧版公式标记");
             return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
                     page.method(), List.copyOf(blocks), page.label());
         }).toList();
         return savePublishedFormulaMetadata(info, versions, plans, group, pages);
+    }
+
+    private static void addPublishedFormulaExclusions(DocumentIngestionService.Extraction published,
+            DocumentIngestionService.Page oldPage, DocumentIngestionService.Page page,
+            List<DocumentIngestionService.Block> blocks, List<FormulaRetention> group, String message) {
+        for (var plan : group) addPublishedFormulaExclusion(published, oldPage, page, blocks, plan.old(), message);
+    }
+
+    private static void addPublishedFormulaExclusion(DocumentIngestionService.Extraction published,
+            DocumentIngestionService.Page oldPage, DocumentIngestionService.Page page,
+            List<DocumentIngestionService.Block> blocks, DocumentIngestionService.Block old, String message) {
+        String id = publishedFormulaExclusionId(published, oldPage, old);
+        if (blocks.stream().anyMatch(block -> id.equals(block.id()))) throw new BlockRecognitionRevisionChanged();
+        blocks.add(new DocumentIngestionService.Block(id, DocumentBlockReview.PUBLISHED_FORMULA_EXCLUSION,
+                "", "", page.page(), old.rect().clone(), page.width(), page.height(), null,
+                DocumentBlockReview.EXCLUDED, false, -1, -1, 0, null, null, null, message, "", -1, -1));
     }
 
     private static List<FormulaRetention> publishedFormulaGroup(List<FormulaRetention> plans, FormulaRetention selected) {
@@ -2547,7 +3680,7 @@ public class FileStorageService {
         return Map.of("artifactRevision", markdownRevision(result), "remaining", remaining.size(), "resolved", group.size());
     }
 
-    private static DocumentIngestionService.Block recordEmbeddedFormulaReview(DocumentIngestionService.Block code, String proof) {
+    private static DocumentIngestionService.Block recordCodeFormulaReview(DocumentIngestionService.Block code, String proof) {
         String message = code.latexMessage();
         String updated = StringUtils.hasText(message) ? message + "\n" + proof : proof;
         return new DocumentIngestionService.Block(code.id(), code.type(), code.rawText(), code.cleanText(), code.page(),
@@ -2563,7 +3696,8 @@ public class FileStorageService {
     private record FormulaRetention(DocumentIngestionService.Block old, DocumentIngestionService.Block replacement,
                                     String reason, boolean canBulkRetain, boolean sourceAligned, int overlappingFormulaCount,
                                     boolean canRecognize, boolean canUsePublished, String candidateResolutionLatex,
-                                    CoveringFormulaContent coveringContent, boolean canExclude) {
+                                    CoveringFormulaContent coveringContent, boolean canExclude, String candidateLiteralText) {
+        BlockRecognitionRef ref() { return new BlockRecognitionRef(old.page(), old.id()); }
         boolean canRetain() { return reason == null; }
         boolean canRetainAlongside() { return !canRetain() && overlappingFormulaCount > 0; }
         boolean canUseCandidate() { return StringUtils.hasText(candidateResolutionLatex); }
@@ -2573,6 +3707,12 @@ public class FileStorageService {
             item.put("page", old.page());
             item.put("blockId", old.id());
             item.put("latex", formulaEvidence(old));
+            var confidenceBlock = replacement != null && (canUsePublished || canUseCandidate()) ? replacement : old;
+            Double confidence = confidenceBlock.confidence();
+            if (confidence != null && Double.isFinite(confidence) && confidence >= 0 && confidence <= 1) {
+                item.put("confidence", confidence);
+                item.put("confidenceSource", confidenceBlock == old ? "published" : "candidate");
+            }
             if (sourceAligned) item.put("rect", old.rect());
             item.put("canRetain", canRetain());
             item.put("canBulkRetain", canBulkRetain);
@@ -2585,8 +3725,9 @@ public class FileStorageService {
             if (reason != null) item.put("reason", reason);
             if (replacement != null) {
                 item.put("candidateBlockId", replacement.id());
-                item.put("candidateLatex", formulaEvidence(replacement));
+                if (candidateLiteralText == null) item.put("candidateLatex", formulaEvidence(replacement));
             }
+            if (candidateLiteralText != null) item.put("candidateLiteralText", candidateLiteralText);
             if (canUseCandidate() && !candidateResolutionLatex.equals(formulaEvidence(replacement)))
                 item.put("candidateResolutionLatex", candidateResolutionLatex);
             if (coveringContent != null)
@@ -2620,17 +3761,20 @@ public class FileStorageService {
             DocumentIngestionService.Extraction candidate, DocumentIngestionService.Page oldPage,
             DocumentIngestionService.Page newPage, DocumentIngestionService.Block old,
             List<DocumentIngestionService.Block> oldFormulas) {
-        if (!alignedPublishedFormula(published, candidate, oldPage, newPage, old))
-            return new FormulaRetention(old, null, "原文页或区域无法对齐，请先核对原件", false, false, 0, false, false, null, null, false);
+        if (!alignedPublishedFormulaPage(published, candidate, oldPage, newPage, old))
+            return new FormulaRetention(old, null, "原文页或区域无法对齐，请先核对原件", false, false, 0, false, false, null, null, false, null);
         if (!StringUtils.hasText(old.id()) || old.id().length() > 250
                 || oldPage.blocks().stream().filter(block -> old.id().equals(block.id())).count() != 1)
             return new FormulaRetention(old, null, "已发布公式的标识无法唯一定位，请先核对原件", false, true, 0,
-                    false, false, null, null, false);
+                    false, false, null, null, false, null);
+        if (!hasExactRecognitionArea(oldPage, old.rect()) || !hasExactRecognitionArea(newPage, old.rect()))
+            return new FormulaRetention(old, null, "请在原文中框选公式后核对", false, false, 0,
+                    hasPhysicalFormulaCoordinates(oldPage), false, null, null, false, null);
 
         var covering = coveringFormulaContent(published, candidate, oldPage, newPage, old);
         if (covering != null)
             return new FormulaRetention(old, null, "该符号已出现在同一区域的代码中，请对照原图确认", false, true, 0,
-                    false, false, null, covering, true);
+                    false, false, null, covering, true, null);
 
         String latex = formulaEvidence(old).strip();
         boolean oldValid = validPublishedFormulaChoice(old, latex);
@@ -2640,6 +3784,9 @@ public class FileStorageService {
 
         var near = newPage.blocks().stream().filter(block -> "formula".equals(block.type())
                 && formulaRegionsIntersect(old.rect(), block.rect())).toList();
+        var literal = oldValid && hasPhysicalFormulaCoordinates(oldPage)
+                ? planLiteralFormulaRetention(old, newPage, oldFormulas, near, latex) : null;
+        if (literal != null) return literal;
         var replacement = near.size() == 1 ? near.getFirst() : null;
         boolean uniqueReplacement = replacement != null && StringUtils.hasText(replacement.id())
                 && newPage.blocks().stream().filter(block -> replacement.id().equals(block.id())).count() == 1
@@ -2652,29 +3799,99 @@ public class FileStorageService {
         boolean canRecognize = hasPhysicalFormulaCoordinates(oldPage);
         if (!oldValid)
             return new FormulaRetention(old, replacement, "已发布公式的 LaTeX 无法直接沿用，请对照原文", false, true, 0,
-                    canRecognize, false, candidateLatex, null, true);
+                    canRecognize, false, candidateLatex, null, true, null);
         if (embedded)
             return new FormulaRetention(old, replacement, "同一区域的新版正文已含公式，请对照原文", false, true, 0,
-                    canRecognize, false, candidateLatex, null, true);
+                    canRecognize, false, candidateLatex, null, true, null);
         if (!directRetain) {
             String reason = replacement == null ? "同一区域存在多条新版公式，请对照原文重新识别"
                     : !uniqueReplacement ? "这条新版公式还与另一条已发布公式重叠，请对照原文重新识别"
                     : "新版公式区域与已发布公式有差异，请对照原文选择";
             return new FormulaRetention(old, replacement, reason, false, true, near.size(),
-                    canRecognize, canUsePublished, candidateLatex, null, true);
+                    canRecognize, canUsePublished, candidateLatex, null, true, null);
         }
         return new FormulaRetention(old, replacement, null, replacement == null || !replacement.indexed(), true, near.size(),
-                canRecognize, canUsePublished, candidateLatex, null, true);
+                canRecognize, canUsePublished, candidateLatex, null, true, null);
+    }
+
+    private static final Pattern LITERAL_FORMULA_TEXT = Pattern.compile("\\\\(?:text|operatorname)\\{[^{}]*}");
+    private static final Pattern LITERAL_FORMULA_TOKEN_SPACE = Pattern.compile("(?<=[^\\p{L}\\p{N}])\\s+|\\s+(?=[^\\p{L}\\p{N}])");
+    private static final Pattern LITERAL_FORMULA_HAN_SPACE = Pattern.compile("(?<=\\p{IsHan})\\s+|\\s+(?=\\p{IsHan})");
+    private static final Pattern LITERAL_FORMULA_SUBSCRIPT = Pattern.compile(
+            "(?<=_)[lI](?![\\p{L}\\p{N}])|(?<=_\\{)[lI](?=})");
+
+    private static FormulaRetention planLiteralFormulaRetention(DocumentIngestionService.Block old,
+            DocumentIngestionService.Page page, List<DocumentIngestionService.Block> oldFormulas,
+            List<DocumentIngestionService.Block> nearbyFormulas, String latex) {
+        if (!isBracketedLiteralFormula(latex)) return null;
+        String key = literalFormulaKey(latex);
+        var matching = page.blocks().stream().filter(block -> isStandaloneLiteralFormula(page, old, block, key))
+                .limit(2).toList();
+        if (matching.isEmpty()) return null;
+        var target = matching.getFirst();
+        if (matching.size() != 1 || !nearbyFormulas.isEmpty()
+                || page.blocks().stream().filter(block -> target.id().equals(block.id())).count() != 1
+                || oldFormulas.stream().anyMatch(other -> other != old && formulaRegionsIntersect(other.rect(), target.rect())))
+            return new FormulaRetention(old, null, "同一区域有重叠的旧公式或新版内容，请对照原文", false, true, 0,
+                    true, false, null, null, true, null);
+        return new FormulaRetention(old, target, "同一区域被识别为普通文本。可沿用已发布公式替换这段文字。", false, true, 0,
+                true, true, null, null, true, target.cleanText());
+    }
+
+    private static boolean isStandaloneLiteralFormula(DocumentIngestionService.Page page, DocumentIngestionService.Block old,
+            DocumentIngestionService.Block block, String expected) {
+        if (!block.indexed() || block.page() != page.page()
+                || !Set.of("para", "paragraph", "text").contains(String.valueOf(block.type()))
+                || block.presentation() != null || StringUtils.hasText(block.src())
+                || StringUtils.hasText(block.latex()) || StringUtils.hasText(block.latexStatus())
+                || !StringUtils.hasText(block.id()) || !hasExactRecognitionArea(page, block.rect())
+                || regionCoverage(block.rect(), old.rect()) < .98 || regionCoverage(old.rect(), block.rect()) < .35)
+            return false;
+        String text = java.util.Objects.toString(block.cleanText(), "").strip();
+        String markdown = block.markdown();
+        return isBracketedLiteralFormula(text) && text.equals(java.util.Objects.toString(block.rawText(), "").strip())
+                && expected.equals(literalFormulaKey(text)) && validPublishedFormulaChoice(old, text)
+                && (DocumentMarkdownWriter.inlineText(text).equals(markdown) || DocumentMarkdownWriter.literalText(text).equals(markdown))
+                && isPlainCodeRegionMarkdown(markdown);
+    }
+
+    private static boolean isBracketedLiteralFormula(String text) {
+        return text.length() > 2 && text.startsWith("[") && text.endsWith("]") && text.indexOf('=') >= 0
+                && (text.contains("_{") || text.contains("^{") || LITERAL_FORMULA_TEXT.matcher(text).find());
+    }
+
+    private static String literalFormulaKey(String source) {
+        var textArguments = LITERAL_FORMULA_TEXT.matcher(source);
+        var normalized = new StringBuilder();
+        int previous = 0;
+        while (textArguments.find()) {
+            normalized.append(literalFormulaTokens(source.substring(previous, textArguments.start())));
+            normalized.append(LITERAL_FORMULA_HAN_SPACE.matcher(textArguments.group().replaceAll("\\s+", " ")).replaceAll(""));
+            previous = textArguments.end();
+        }
+        return normalized.append(literalFormulaTokens(source.substring(previous))).toString();
+    }
+
+    private static String literalFormulaTokens(String source) {
+        String compact = LITERAL_FORMULA_TOKEN_SPACE.matcher(source.strip().replaceAll("\\s+", " ")).replaceAll("");
+        // This comparison only proposes a manual, same-region replacement of an unrendered paragraph.
+        return LITERAL_FORMULA_SUBSCRIPT.matcher(compact).replaceAll("l");
     }
 
     private static boolean alignedPublishedFormula(DocumentIngestionService.Extraction published,
             DocumentIngestionService.Extraction candidate, DocumentIngestionService.Page oldPage,
             DocumentIngestionService.Page newPage, DocumentIngestionService.Block old) {
+        return alignedPublishedFormulaPage(published, candidate, oldPage, newPage, old)
+                && hasExactRecognitionArea(oldPage, old.rect()) && hasExactRecognitionArea(newPage, old.rect());
+    }
+
+    private static boolean alignedPublishedFormulaPage(DocumentIngestionService.Extraction published,
+            DocumentIngestionService.Extraction candidate, DocumentIngestionService.Page oldPage,
+            DocumentIngestionService.Page newPage, DocumentIngestionService.Block old) {
         return newPage != null && old.page() == oldPage.page() && newPage.page() == oldPage.page()
                 && StringUtils.hasText(published.sourceSha256()) && published.sourceSha256().equals(candidate.sourceSha256())
                 && java.util.Objects.equals(oldPage.coordinateUnit(), newPage.coordinateUnit())
-                && Math.abs(oldPage.width() - newPage.width()) <= .5 && Math.abs(oldPage.height() - newPage.height()) <= .5
-                && hasExactRecognitionArea(oldPage, old.rect()) && hasExactRecognitionArea(newPage, old.rect());
+                && Math.abs(oldPage.width() - newPage.width()) <= .5 && Math.abs(oldPage.height() - newPage.height()) <= .5;
     }
 
     private static boolean confirmedEmbeddedFormula(DocumentIngestionService.Extraction published,
@@ -2730,9 +3947,13 @@ public class FileStorageService {
     }
 
     private static boolean formulaFigureContainsCode(double[] figure, double[] code) {
-        double overlap = Math.max(0, Math.min(figure[2], code[2]) - Math.max(figure[0], code[0]))
-                * Math.max(0, Math.min(figure[3], code[3]) - Math.max(figure[1], code[1]));
-        return overlap >= .98 * (code[2] - code[0]) * (code[3] - code[1]);
+        return regionCoverage(code, figure) >= .98;
+    }
+
+    private static double regionCoverage(double[] region, double[] other) {
+        double overlap = Math.max(0, Math.min(region[2], other[2]) - Math.max(region[0], other[0]))
+                * Math.max(0, Math.min(region[3], other[3]) - Math.max(region[1], other[1]));
+        return overlap / ((region[2] - region[0]) * (region[3] - region[1]));
     }
 
     private static boolean hasPhysicalFormulaCoordinates(DocumentIngestionService.Page page) {
@@ -2763,14 +3984,28 @@ public class FileStorageService {
         return area > 0 && intersection / area >= .2;
     }
 
-    private static DocumentIngestionService.Page applyFormulaRetentions(DocumentIngestionService.Page page,
-                                                                          List<FormulaRetention> plans, boolean keepBoth) {
+    private DocumentIngestionService.Block publishedCropSource(FileInfo info, DocumentIngestionService.Extraction published,
+                                                               ReviewCropLocation location) {
+        var manual = manualFormulaArea(info.getId(), storageDir().resolve(info.getStoreName()), published, "published",
+                location.page(), location.block());
+        return manual == null ? location.block() : withReviewSourceRectangle(location.block(), manual);
+    }
+
+    private static String publishedDecisionProof(DocumentIngestionService.Extraction published, ReviewCropLocation location,
+                                                 DocumentIngestionService.Block evidence) {
+        var proof = publishedFormulaReview(published, location.page(), location.block());
+        return evidence == location.block() ? proof : publishedCropProof(proof, evidence.rect());
+    }
+
+    private DocumentIngestionService.Page applyFormulaRetentions(FileInfo info, DocumentIngestionService.Extraction published,
+            DocumentIngestionService.Page page, List<FormulaRetention> plans, boolean keepBoth) {
         if (plans == null) return page;
         var blocks = new ArrayList<>(page.blocks());
         var ids = blocks.stream().map(DocumentIngestionService.Block::id).collect(Collectors.toSet());
         for (var plan : plans) {
             var replacement = keepBoth ? null : plan.replacement();
-            insertResolvedFormula(page, blocks, ids, plan.old(), replacement, formulaEvidence(plan.old()).strip(), "沿用已发布公式");
+            var evidence = publishedCropSource(info, published, reviewCropLocation(published, plan.ref()));
+            insertResolvedFormula(page, blocks, ids, evidence, replacement, formulaEvidence(plan.old()).strip(), "沿用已发布公式");
         }
         return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
                 page.method(), List.copyOf(blocks), page.label());
@@ -2780,8 +4015,20 @@ public class FileStorageService {
             DocumentIngestionService.Block old, DocumentIngestionService.Block replacement,
             DocumentIngestionService.Block confirmed, String review) {
         var blocks = new ArrayList<>(page.blocks());
-        var ids = blocks.stream().map(DocumentIngestionService.Block::id).collect(Collectors.toSet());
-        insertResolvedBlock(page, blocks, ids, old, replacement, confirmed.cleanText(), confirmed.latex(), confirmed.markdown(), review);
+        boolean code = "code".equals(confirmed.type());
+        var codeMatches = code ? blocks.stream().filter(block -> "code".equals(block.type()) && block.indexed()
+                && block.page() == page.page() && hasExactRecognitionArea(page, block.rect())
+                && sameFormulaRegion(old, block) && confirmed.cleanText().equals(block.cleanText())).limit(2).toList()
+                : List.<DocumentIngestionService.Block>of();
+        if (codeMatches.size() == 1) {
+            var existing = codeMatches.getFirst();
+            blocks.set(blocks.indexOf(existing), recordCodeFormulaReview(existing, review));
+        } else {
+            if (code && replacement != null && !sameFormulaRegion(old, replacement)) replacement = null;
+            var ids = blocks.stream().map(DocumentIngestionService.Block::id).collect(Collectors.toSet());
+            insertResolvedBlock(page, blocks, ids, old, replacement, confirmed.type(), confirmed.cleanText(),
+                    confirmed.latex(), confirmed.markdown(), review);
+        }
         return new DocumentIngestionService.Page(page.page(), page.width(), page.height(), page.coordinateUnit(),
                 page.method(), List.copyOf(blocks), page.label());
     }
@@ -2789,18 +4036,18 @@ public class FileStorageService {
     private static void insertResolvedFormula(DocumentIngestionService.Page page, List<DocumentIngestionService.Block> blocks,
                                               Set<String> ids, DocumentIngestionService.Block old,
                                               DocumentIngestionService.Block replacement, String latex, String review) {
-        insertResolvedBlock(page, blocks, ids, old, replacement, latex, latex, null, review);
+        insertResolvedBlock(page, blocks, ids, old, replacement, "formula", latex, latex, null, review);
     }
 
     private static void insertResolvedBlock(DocumentIngestionService.Page page, List<DocumentIngestionService.Block> blocks,
             Set<String> ids, DocumentIngestionService.Block old, DocumentIngestionService.Block replacement,
-            String text, String latex, String markdown, String review) {
+            String type, String text, String latex, String markdown, String review) {
         String id = replacement == null ? "retained-formula-" + UUID.randomUUID() : replacement.id();
         while (replacement == null && !ids.add(id)) id = "retained-formula-" + UUID.randomUUID();
-        boolean formula = latex != null;
+        boolean formula = "formula".equals(type);
         var presentation = formula && old.presentation() != null && "inline".equals(old.presentation().placement())
                 ? new DocumentIngestionService.Presentation(null, "inline", null, null, null, null) : null;
-        var resolved = new DocumentIngestionService.Block(id, formula ? "formula" : "markdown", old.rawText(), text,
+        var resolved = new DocumentIngestionService.Block(id, type, old.rawText(), text,
                 page.page(), old.rect().clone(), page.width(), page.height(), old.confidence(), "accepted", true,
                 -1, -1, 0, null, latex, formula ? "restored" : null, review, markdown, -1, -1, presentation);
         if (replacement != null) blocks.set(blocks.indexOf(replacement), resolved);
@@ -2821,8 +4068,19 @@ public class FileStorageService {
     }
 
     private void saveExtractionResult(FileInfo info, Path path, DocumentIngestionService.Extraction result,boolean replaceGeneratedProse) {
+        saveExtractionResult(info, path, result, replaceGeneratedProse, Set.of());
+    }
+
+    private void saveExtractionResult(FileInfo info, Path path, DocumentIngestionService.Extraction result,
+                                      boolean replaceGeneratedProse, Set<BlockRecognitionRef> verifiedTableSources) {
+        saveExtractionResult(info, path, result, replaceGeneratedProse, verifiedTableSources, Set.of());
+    }
+
+    private void saveExtractionResult(FileInfo info, Path path, DocumentIngestionService.Extraction result,
+                                      boolean replaceGeneratedProse, Set<BlockRecognitionRef> verifiedTableSources,
+                                      Set<BlockRecognitionRef> confirmedBatchSources) {
         var text = new DocumentTextService.Extracted(result.status(), result.text(), result.error(), result.chars());
-        String saved = persistExtraction(info, path, result, text, false,replaceGeneratedProse);
+        String saved = persistExtraction(info, path, result, text, false, replaceGeneratedProse, verifiedTableSources, confirmedBatchSources);
         if ("preserved".equals(saved))
             throw new IllegalStateException("本次处理未覆盖已有可靠正文或无法保存，已保留上次正文和定位");
         if (!result.status().equals(saved)) throw new IllegalStateException("正文抽取报告无法保存，原件已保留");
@@ -2878,6 +4136,11 @@ public class FileStorageService {
                                                           DocumentIngestionService.Block old,
                                                           DocumentIngestionService.Page newPage) {
         if (!previous.pipelineVersion().equals(next.pipelineVersion()) || !previous.sourceSha256().equals(next.sourceSha256())) return false;
+        if (DocumentMediaProcessor.localScanNeedsReview(old)) return newPage.blocks().stream().anyMatch(block ->
+                old.id().equals(block.id()) && old.page() == block.page() && Arrays.equals(old.rect(), block.rect())
+                && old.src().equals(block.src()) && java.util.Objects.equals(old.rawText(), block.rawText())
+                && java.util.Objects.equals(old.presentation(), block.presentation())
+                && DocumentBlockReview.hasManualDecision(block));
         if ("formula".equals(old.type())) return newPage.blocks().stream().anyMatch(block ->
                 block.id().equals(old.id()) && block.indexed() && (
                         "formula".equals(block.type()) && "recognized".equals(block.latexStatus()) && sameFormulaRegion(old,block)
@@ -2890,7 +4153,7 @@ public class FileStorageService {
     private static boolean reviewedCodeCovers(DocumentIngestionService.Block before, DocumentIngestionService.Block code) {
         String message = code.latexMessage();
         return code.indexed() && "code".equals(code.type()) && message != null
-                && (REVIEWED_AS_CODE.equals(message) || message.startsWith(REVIEWED_AS_CODE + "\n" + EMBEDDED_FORMULA_REVIEW))
+                && (REVIEWED_AS_CODE.equals(message) || message.startsWith(REVIEWED_AS_CODE + "\n"))
                 && (sameFormulaRegion(before, code) || overlappingFormulaRegion(before, code));
     }
 
@@ -2932,9 +4195,24 @@ public class FileStorageService {
                 return reextract(id, true,forceLocalScan,localSession); // Reentrant lock retains the same file boundary.
             }
             if (mediaProcessor == null) throw new IllegalStateException("图片处理服务尚未启用");
-            var result = renderWithOriginalImages(info, path, forceLocalScan || DocumentMediaProcessor.pendingLocalScans(current.get())>0
-                    ? mediaProcessor.process(id,path,info.getExt(),withConfirmedFormulaCache(info,current.get()),force,true,forceLocalScan,localSession)
-                    : mediaProcessor.process(id, path, info.getExt(), withConfirmedFormulaCache(info, current.get()), force));
+            var input = withConfirmedFormulaCache(info, current.get());
+            boolean reclassified = false;
+            if ("epub".equalsIgnoreCase(info.getExt())) {
+                var upgraded = DocumentMediaProcessor.upgradeEpubImageReviews(input);
+                var progress = DocumentMediaProcessor.localScanProgress(upgraded);
+                reclassified = !force && upgraded != input && progress.requested()
+                        && progress.unattempted() == 0 && progress.retryableFailures() == 0;
+                input = upgraded;
+                if (!reclassified && !mediaProcessor.epubImageOcrConfigured())
+                    throw new IllegalStateException("请先配置本地图片 OCR，再识别 EPUB 插图。");
+                forceLocalScan = true;
+            }
+            if (!reclassified) {
+                input = forceLocalScan || DocumentMediaProcessor.pendingLocalScans(input) > 0
+                        ? mediaProcessor.process(id, path, info.getExt(), input, force, true, forceLocalScan, localSession)
+                        : mediaProcessor.process(id, path, info.getExt(), input, force);
+            }
+            var result = renderWithOriginalImages(info, path, input);
             var extracted = new DocumentTextService.Extracted(result.status(), result.text(), result.error(), result.chars());
             if ("preserved".equals(persistExtraction(info, path, result, extracted, false)))
                 throw new IllegalStateException("本次处理未通过，已保留上次可用正文和定位");
@@ -3146,6 +4424,82 @@ public class FileStorageService {
         return currentExtraction(info).map(DocumentExtractionStore::summary).orElseGet(DocumentExtractionStore::notProcessed);
     }
 
+    private DocumentScanReset scanResetFiles(FileInfo info) {
+        try { return DocumentScanReset.inspect(storageDir(), info.getId()); }
+        catch (IOException failed) { throw new IllegalStateException("无法读取本资料的扫描结果", failed); }
+    }
+
+    private String scanResetRevision(FileInfo info, DocumentScanReset disk, String published, String candidate) {
+        boolean legacy = StringUtils.hasText(info.getTextContent()) || info.getExtractedAt() != null
+                || info.getTextStatus() != null && !Set.of("pending", "not_processed").contains(info.getTextStatus());
+        if (!legacy && published == null && candidate == null && disk.stamp().isEmpty()) return null;
+        Path source = storageDir().resolve(info.getStoreName());
+        String sourceStamp;
+        try {
+            var attrs = Files.readAttributes(source, java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            sourceStamp = attrs.size() + ":" + attrs.lastModifiedTime() + ":" + attrs.fileKey();
+        } catch (java.nio.file.NoSuchFileException absent) {
+            sourceStamp = "missing";
+        } catch (IOException failed) {
+            throw new IllegalStateException("无法读取原件版本", failed);
+        }
+        return sha256Hex(info.getId() + "\n" + info.getStoreName() + "\n" + sourceStamp + "\n" + info.getTextStatus() + "\n"
+                + info.getExtractedAt() + "\n" + (published == null ? sha256Hex(java.util.Objects.toString(info.getTextContent(), "")) : published)
+                + "\n" + candidate + "\n" + disk.stamp());
+    }
+
+    @Transactional
+    public Map<String,Object> resetScanResults(Long id, String expectedRevision) {
+        if (expectedRevision == null || !expectedRevision.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException("请先加载需要清除的扫描结果");
+        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请等待当前任务完成");
+        boolean releaseAfterTransaction = false;
+        try {
+            var info = require(id);
+            var disk = scanResetFiles(info);
+            var current = currentExtraction(info).map(this::markdownRevision).orElse(null);
+            var path = storageDir().resolve(info.getStoreName());
+            var pending = extractionStore.readPendingScan(id, path).map(this::markdownRevision).orElse(null);
+            if (!expectedRevision.equals(scanResetRevision(info, disk, current, pending)))
+                throw new IllegalStateException("扫描结果已变化，请刷新后重新确认清除");
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()
+                    && org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override public void afterCompletion(int status) {
+                                try { finishScanReset(disk, status == STATUS_COMMITTED, id); }
+                                finally { lock.unlock(); }
+                            }
+                        });
+                releaseAfterTransaction = true;
+            }
+            boolean success = false;
+            try {
+                disk.stage();
+                if (fileInfoMapper.resetScanResults(id) != 1) throw new IllegalStateException("资料已变化，请重新加载");
+                kbChunkMapper.deleteBySource("file", id);
+                publishChanged(info.getCategoryId());
+                success = true;
+                return Map.of("reset", true);
+            } catch (IOException failed) {
+                throw new IllegalStateException("无法清除本资料的扫描结果", failed);
+            } finally {
+                if (!releaseAfterTransaction) finishScanReset(disk, success, id);
+            }
+        } finally { if (!releaseAfterTransaction) lock.unlock(); }
+    }
+
+    private static void finishScanReset(DocumentScanReset disk, boolean committed, Long id) {
+        try {
+            if (committed) disk.discard();
+            else disk.restore();
+        } catch (IOException failed) {
+            if (!committed) throw new IllegalStateException("无法恢复清除前的扫描结果", failed);
+            log.warn("资料 #{} 扫描结果已清除，临时目录清理失败", id, failed);
+        }
+    }
+
     /** The complete report includes rejected candidates for review, while text_content contains accepted evidence only. */
     public Object extractionOf(Long id) {
         FileInfo info = require(id);
@@ -3167,8 +4521,10 @@ public class FileStorageService {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ReviewExtractionReport(@JsonUnwrapped DocumentIngestionService.Extraction extraction,
                                          String artifactRevision, List<DocumentExtractionStore.Asset> assets,
+                                         DocumentMediaProcessor.LocalScanProgress localScanProgress,
                                          Boolean pendingUpgrade, Map<String, Object> scanProgress,
-                                         ReviewExtractionReport scanCandidate, Map<String, Object> retrievalReview) { }
+                                         ReviewExtractionReport scanCandidate, Map<String, Object> retrievalReview,
+                                         String resetRevision) { }
 
     /** HTTP view adds revision pins and the source image manifest without copying the large report tree. */
     public Object extractionForReview(Long id) {
@@ -3177,12 +4533,15 @@ public class FileStorageService {
         var current = currentExtraction(info).orElse(null);
         var pending = extractionStore.readPendingScan(id, path).orElse(null);
         String pendingRevision = pending == null ? null : markdownRevision(pending);
-        var candidate = pending == null ? null : reviewReport(id, path, pending, pendingRevision, null, null, null,
+        String currentRevision = current == null ? null : markdownRevision(current);
+        String resetRevision = scanResetRevision(info, scanResetFiles(info), currentRevision, pendingRevision);
+        var candidate = pending == null ? null : reviewReport(id, path, pending, pendingRevision, null, null, null, null,
                 current == null ? null : publishedFormulaReviewItems(current, pending, pendingRevision));
         var progress = pending == null ? null : DocumentExtractionStore.summary(pending);
-        if (current != null) return reviewReport(id, path, current, markdownRevision(current), candidate == null ? null : true,
+        if (current != null) return reviewReport(id, path, current, currentRevision, resetRevision, candidate == null ? null : true,
                 progress, candidate, null);
         var result = DocumentExtractionStore.notProcessed();
+        if (resetRevision != null) result.put("resetRevision", resetRevision);
         if (candidate != null) {
             result.put("pendingUpgrade", true);
             result.put("scanProgress", progress);
@@ -3192,12 +4551,13 @@ public class FileStorageService {
     }
 
     private ReviewExtractionReport reviewReport(Long id, Path path, DocumentIngestionService.Extraction extraction,
-            String revision, Boolean pending, Map<String, Object> progress, ReviewExtractionReport candidate,
+            String revision, String resetRevision, Boolean pending, Map<String, Object> progress, ReviewExtractionReport candidate,
             Map<String, Object> retrievalReview) {
         var assets = extractionStore.assets(id, path, extraction);
         var report = DocumentCleaningStatus.currentReport(extraction, assetNames(assets)::contains);
-        return new ReviewExtractionReport(withQualityReport(extraction, report), revision, assets, pending, progress,
-                candidate, retrievalReview);
+        var localScan = DocumentMediaProcessor.localScanProgress(extraction);
+        return new ReviewExtractionReport(withQualityReport(extraction, report), revision, assets,
+                localScan.requested() ? localScan : null, pending, progress, candidate, retrievalReview, resetRevision);
     }
 
     private static DocumentIngestionService.Extraction withQualityReport(DocumentIngestionService.Extraction extraction,
@@ -3224,6 +4584,21 @@ public class FileStorageService {
     }
 
     public boolean prefersScan(Long id) { return documentTextService.prefersStructured(require(id).getExt()); }
+
+    boolean supportsEpubImageScan(Long id) {
+        return "epub".equalsIgnoreCase(require(id).getExt()) && mediaProcessor != null && mediaProcessor.epubImageOcrConfigured();
+    }
+
+    boolean supportsMigrationPageScan(Long id) {
+        return documentTextService.supportsPageExtraction(require(id).getExt());
+    }
+
+    boolean hasUnfinishedCloudMigrationScan(Long id, CleaningMethod method) {
+        FileInfo info = require(id);
+        if (method == CleaningMethod.DEEPSEEK_OCR && !"pdf".equalsIgnoreCase(info.getExt())) return false;
+        return currentExtraction(info).filter(value -> extractionMethod(value) == method
+                && value.report().totalPages() > 0 && value.completedPages() < value.report().totalPages()).isPresent();
+    }
 
     public boolean hasPendingScan(Long id) {
         FileInfo info = require(id);
@@ -3461,12 +4836,17 @@ public class FileStorageService {
         var report = blockRecognitionReport(info, request.version(), request.sourceRevision(), request.artifactRevision());
         Path source = storageDir().resolve(info.getStoreName());
         var location = editableFormulaCropLocation(info, report, ref);
+        return currentFormulaCropRegion(info, source, report, request.version(), location);
+    }
+
+    private FormulaCropRegion currentFormulaCropRegion(FileInfo info, Path source, DocumentIngestionService.Extraction report,
+                                                       String version, ReviewCropLocation location) {
         var page = location.page();
         var block = location.block();
         if (!hasExactRecognitionArea(page, block.rect())
-                && manualFormulaArea(id, source, report, request.version(), page, block) == null)
+                && manualFormulaArea(info.getId(), source, report, version, page, block) == null)
             return new FormulaCropRegion(null, page.width(), page.height(), page.coordinateUnit(), false, true, null);
-        return formulaCropRegion(page, block, reviewBlockCrop(info, source, report, request.version(), location, true));
+        return formulaCropRegion(page, block, reviewBlockCrop(info, source, report, version, location, true));
     }
 
     public FormulaCropRegion saveFormulaCropRegion(Long id, FormulaCropRequest request) {
@@ -3481,6 +4861,11 @@ public class FileStorageService {
             var page = location.page();
             if (!hasExactRecognitionArea(page, request.rect()))
                 throw new IllegalArgumentException("裁图必须是原文页内的有效区域");
+            if (request.expectedCropRevision() != null) {
+                var previous = currentFormulaCropRegion(info, source, report, request.version(), location);
+                if (!request.expectedCropRevision().equals(java.util.Objects.toString(previous.cropRevision(), "")))
+                    throw new BlockRecognitionRevisionChanged("截图范围已更新，请重新打开原文后调整");
+            }
             double[] rect = request.rect().clone();
             var crop = renderManualFormulaCrop(info, source, page, rect);
             extractionStore.saveManualFormulaCrop(id, source, request.version(), ref.page(), ref.blockId(),
@@ -3504,9 +4889,9 @@ public class FileStorageService {
         var page = location.page();
         if (!hasPhysicalBlockCrop(String.valueOf(info.getExt()).toLowerCase(Locale.ROOT), page)
                 || !Double.isFinite(page.width()) || !Double.isFinite(page.height()) || page.width() <= 0 || page.height() <= 0
-                || !formulaNeedsReview(location.block()))
+                || !"formula".equals(location.block().type()))
             throw new IllegalArgumentException("这个内容块没有可调整的原文公式裁图");
-        DocumentBlockReview.verifyReviewable(location.block());
+        DocumentBlockReview.requireContentBlock(location.block());
         return location;
     }
 
@@ -4241,7 +5626,8 @@ public class FileStorageService {
     }
     /** 下载/内联打开的结果载体 */
     public DownloadItem download(Long id) {
-        FileInfo info = require(id);
+        FileInfo info = id == null ? null : fileInfoMapper.downloadNames(id);
+        if (info == null) throw new IllegalArgumentException("资料不存在: " + id);
         Path path = storageDir().resolve(info.getStoreName());
         if (!Files.exists(path)) {
             throw new IllegalStateException("文件已丢失: " + info.getStoreName());
@@ -4371,6 +5757,7 @@ public class FileStorageService {
     private static MediaType mediaTypeOf(String name) {
         return switch (extOf(name == null ? "" : name)) {
             case "pdf" -> MediaType.APPLICATION_PDF;
+            case "epub" -> MediaType.parseMediaType("application/epub+zip");
             case "png" -> MediaType.IMAGE_PNG;
             case "jpg", "jpeg" -> MediaType.IMAGE_JPEG;
             case "gif" -> MediaType.IMAGE_GIF;

@@ -182,7 +182,6 @@ function viewOriginal() {
       <button type="button" class="reader-btn" @click="viewOriginal">查看原文</button>
     </div>
     <p v-if="region && capabilityReason && !recognitionError && !state.visual" class="formula-message" data-translation-ignore>{{ capabilityReason }}</p>
-    <p v-if="!allowRegionRecognition" class="formula-message" data-translation-ignore>此格式可使用上方「处理公式与图片」统一识别。</p>
     <p v-if="recognitionError" class="formula-error" role="alert" data-translation-ignore>{{ recognitionError }}</p>
     <div v-if="sourceOpen" class="formula-editor" data-translation-ignore>
       <label>

@@ -53,7 +53,7 @@ public final class DocumentMarkdownWriter {
         StringBuilder full = new StringBuilder(), accepted = new StringBuilder();
         List<DocumentIngestionService.Page> pages = new ArrayList<>();
         boolean rejected = false;
-        for (var page : input.pages()) {
+        for (var page : DocumentCodeContinuations.groupReflowablePages(input.pages(), input.sourceSha256())) {
             String marker = pageMarker(page);
             if (!marker.isEmpty()) { separate(full); full.append(marker); }
             DocumentIngestionService.Block previousDisplay = null, previousIndex = null;
@@ -121,6 +121,8 @@ public final class DocumentMarkdownWriter {
     }
     private static String pageMarker(DocumentIngestionService.Page page) {
         if (page.page() < 1) return "";
+        if ("chapter".equals(page.coordinateUnit()))
+            return "<a id=\"source-page-" + page.page() + "\"></a>\n\n###### 原文第 " + page.page() + " 节";
         if ("normalized".equals(page.coordinateUnit()) && DocumentIngestionService.DEEPSEEK_OCR_METHOD.equals(page.method()))
             return "###### DeepSeek 识别第 " + page.page() + " 页";
         if (!Set.of("pt", "px").contains(value(page.coordinateUnit()))) return "";
@@ -130,6 +132,7 @@ public final class DocumentMarkdownWriter {
     }
     private static String displayMarkdown(DocumentIngestionService.Block block, DocumentIngestionService.Page page) {
         if (hidden(block)) return "";
+        if (DocumentMediaProcessor.localScanBlock(block) && DocumentBlockReview.ORIGINAL.equals(block.quality())) return "";
         if (DocumentBlockReview.EXCLUDED.equals(block.quality()))
             return DocumentBlockReview.isFigure(block) && ASSET.matcher(value(block.src())).matches() ? image(block, page) : "";
         if (INTENTIONAL_EXCLUSIONS.contains(value(block.quality()))) return "";

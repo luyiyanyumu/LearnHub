@@ -108,6 +108,159 @@ class DocumentBlockReviewTest {
         verify(events).publishEvent(any(KnowledgeChangedEvent.class));
     }
 
+    @Test void selectedConfirmationsReportSkippedItemsAndCommitOnlyPinnedChoicesOnce() throws Exception {
+        var original = report(false,
+                block("saved", "para", "Original candidate", "low_confidence", null, null),
+                block("new-code", "code", "Old program", "low_confidence", null, null),
+                block("failed", "para", "Must not be adopted", "low_confidence", null, null),
+                block("bad-math", "formula", "a=?", "uncertain", "a=?", "needs_review"),
+                block("unselected", "heading", "Unselected candidate", "low_confidence", null, null));
+        publish(original);
+        String revision = store.artifactRevision(original);
+        var refs = List.of("saved", "new-code", "failed", "bad-math", "p1-native", "missing").stream()
+                .map(id -> new FileStorageService.BlockRecognitionRef(1, id)).toList();
+        java.util.function.BiFunction<FileStorageService.BlockRecognitionTarget, Boolean, DocumentBlockRecognitionJobs.Item> candidates =
+                (target, required) -> switch (target.block().blockId()) {
+                    case "failed" -> new DocumentBlockRecognitionJobs.Item(1, "failed", null, "识别失败");
+                    case "new-code" -> new DocumentBlockRecognitionJobs.Item(1, "new-code",
+                            new DocumentBlockRecognition.Preview("```java\n    return 7;\n```", "code", "ocr"), null);
+                    default -> null;
+                };
+        var dryRun = new FileStorageService.SelectedConfirmations("published", sourceRevision, revision, refs, "job", true);
+        var preview = files.confirmSelected(FILE_ID, dryRun, candidates);
+        assertEquals(revision, preview.artifactRevision());
+        assertEquals(2, preview.confirmable());
+        assertEquals(1, preview.recognized());
+        assertEquals(0, preview.confirmed());
+        assertEquals(List.of("failed", "bad-math", "p1-native", "missing"),
+                preview.skipped().stream().map(FileStorageService.ConfirmationSkip::blockId).toList());
+        assertTrue(preview.skipped().stream().allMatch(item -> item.reason() != null && !item.reason().isBlank()));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+        assertEquals(revision, store.artifactRevision(store.read(FILE_ID, source, info.getTextContent()).orElseThrow()));
+
+        var apply = new FileStorageService.SelectedConfirmations("published", sourceRevision, revision, refs, "job", false);
+        var result = files.confirmSelected(FILE_ID, apply, candidates);
+        assertEquals(2, result.confirmed());
+        assertEquals(preview.skipped(), result.skipped());
+        var saved = store.read(FILE_ID, source, info.getTextContent()).orElseThrow();
+        assertEquals(result.artifactRevision(), store.artifactRevision(saved));
+        assertNotEquals(revision, result.artifactRevision());
+        assertTrue(saved.text().contains("Existing verified text"));
+        assertTrue(saved.text().contains("Original candidate"));
+        assertFalse(saved.text().contains("Old program"));
+        assertFalse(saved.text().contains("Must not be adopted"));
+        assertFalse(saved.text().contains("Unselected candidate"));
+        var code = saved.pages().getFirst().blocks().get(2);
+        assertEquals("Old program", code.rawText());
+        assertEquals("    return 7;", code.cleanText());
+        assertEquals("```java\n    return 7;\n```", code.markdown());
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.confirmSelected(FILE_ID, apply, candidates));
+        verify(mapper).updateById(any(FileInfo.class));
+        verify(events).publishEvent(any(KnowledgeChangedEvent.class));
+    }
+
+    @Test void selectedFormulaNeedsCompleteLatexAndDoesNotChangeTypeOrUseUnverifiedPhysicalRegions() throws Exception {
+        var original = report(false, block("good", "formula", "x=2", "uncertain", "x=2", "needs_review"),
+                new Block("bad-region", "formula", "x=3", "x=3", 1, null, 120, 160, .5, "uncertain", false,
+                        -1, -1, 0, null, "x=3", "needs_review", null),
+                block("changed-type", "formula", "x=4", "uncertain", "x=4", "needs_review"));
+        publish(original);
+        var refs = List.of("good", "bad-region", "changed-type").stream()
+                .map(id -> new FileStorageService.BlockRecognitionRef(1, id)).toList();
+        var request = new FileStorageService.SelectedConfirmations("published", sourceRevision,
+                store.artifactRevision(original), refs, null, false);
+        var result = files.confirmSelected(FILE_ID, request, (target, required) ->
+                "changed-type".equals(target.block().blockId()) ? new DocumentBlockRecognitionJobs.Item(1, "changed-type",
+                        new DocumentBlockRecognition.Preview("not math", "text", "ocr"), null) : null);
+        assertEquals(1, result.confirmed());
+        assertEquals(List.of("bad-region", "changed-type"), result.skipped().stream().map(FileStorageService.ConfirmationSkip::blockId).toList());
+        assertTrue(store.read(FILE_ID, source, info.getTextContent()).orElseThrow().text().contains("x=2"));
+    }
+
+    @Test void batchContentPreviewsThenWritesRecognizedAndPendingBlocksWithoutReplacingTheOriginal() throws Exception {
+        var formula = new Block("p1-reviewed", "formula", "x=1", "x=1", 1, new double[]{10, 35, 65, 42},
+                120, 160, .96, "accepted", true, -1, -1, 0, null, "x=1", "recognized", null);
+        var original = report(false, formula, block("p1-noise", "para", "Synthetic OCR noise", "low_confidence", null, null));
+        publish(original);
+        byte[] beforeSource = Files.readAllBytes(source);
+        var snapshot = files.readBatchContent(FILE_ID, "latest", List.of(1));
+        var previewRequest = new FileStorageService.BatchContentRequest(snapshot.version(), snapshot.sourceRevision(),
+                snapshot.artifactRevision(), List.of(
+                new FileStorageService.BatchContentChange(1, "p1-native", "replace", "text", "Corrected text", null),
+                new FileStorageService.BatchContentChange(1, "p1-reviewed", "replace", "code", "x = 1", "python"),
+                new FileStorageService.BatchContentChange(1, "p1-noise", "exclude", null, null, null)));
+
+        var preview = files.previewBatchContent(FILE_ID, previewRequest);
+        assertEquals("published", snapshot.version());
+        assertEquals(List.of("p1-native", "p1-reviewed", "p1-noise"), snapshot.blocks().stream()
+                .map(FileStorageService.BatchContentBlock::blockId).toList());
+        assertEquals("Existing verified text", preview.changes().getFirst().before());
+        assertTrue(preview.changes().get(1).after().startsWith("```python\n"));
+        assertEquals("", preview.changes().getLast().after());
+        assertEquals(snapshot.artifactRevision(), files.readBatchContent(FILE_ID, "published", List.of(1)).artifactRevision());
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events, textService);
+
+        assertEquals(preview, files.applyBatchContent(FILE_ID, previewRequest));
+        var saved = store.read(FILE_ID, source, info.getTextContent()).orElseThrow();
+        var blocks = saved.pages().getFirst().blocks();
+        assertEquals("Existing verified text", blocks.getFirst().rawText());
+        assertEquals("Corrected text", blocks.getFirst().cleanText());
+        assertEquals("code", blocks.get(1).type());
+        assertEquals("x=1", blocks.get(1).rawText());
+        assertArrayEquals(formula.rect(), blocks.get(1).rect());
+        assertEquals(DocumentBlockReview.EXCLUDED, blocks.getLast().quality());
+        assertEquals(1, saved.completedPages());
+        assertEquals(preview.artifactRevision(), store.artifactRevision(saved));
+        assertArrayEquals(beforeSource, Files.readAllBytes(source));
+        verify(mapper).updateById(any(FileInfo.class));
+        verify(events).publishEvent(any(KnowledgeChangedEvent.class));
+        verifyNoInteractions(textService);
+    }
+
+    @Test void batchContentRejectsDuplicateOrInvalidItemsAndKeepsCandidateChangesUnpublished() throws Exception {
+        var published = report(false);
+        publish(published);
+        var candidate = report(false, block("p1-candidate", "heading", "A candidate heading", "low_confidence", null, null));
+        store.savePendingScan(FILE_ID, source, candidate);
+        var snapshot = files.readBatchContent(FILE_ID, "latest", List.of(1));
+        assertEquals("candidate", snapshot.version());
+        var replacement = new FileStorageService.BatchContentChange(1, "p1-candidate", "replace", "text", "New heading", null);
+        var invalid = new FileStorageService.BatchContentChange(1, "p1-native", "exclude", null, null, null);
+        assertThrows(IllegalArgumentException.class, () -> files.applyBatchContent(FILE_ID,
+                new FileStorageService.BatchContentRequest("candidate", sourceRevision, snapshot.artifactRevision(),
+                        List.of(replacement, replacement))));
+        assertThrows(IllegalArgumentException.class, () -> files.applyBatchContent(FILE_ID,
+                new FileStorageService.BatchContentRequest("candidate", sourceRevision, snapshot.artifactRevision(),
+                        List.of(replacement, invalid))));
+        assertEquals(snapshot.artifactRevision(), files.readBatchContent(FILE_ID, "candidate", List.of(1)).artifactRevision());
+
+        var request = new FileStorageService.BatchContentRequest("candidate", sourceRevision, snapshot.artifactRevision(),
+                List.of(replacement));
+        var committed = files.applyBatchContent(FILE_ID, request);
+        assertThrows(IllegalStateException.class, () -> files.applyBatchContent(FILE_ID, request));
+        assertEquals(committed.artifactRevision(), files.readBatchContent(FILE_ID, "candidate", List.of(1)).artifactRevision());
+        assertEquals(store.artifactRevision(published), files.readBatchContent(FILE_ID, "published", List.of(1)).artifactRevision());
+        assertEquals(published.text(), info.getTextContent());
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events, textService);
+    }
+
+    @Test void batchContentRefusesUnfinishedPagesAndDoesNotApplyNoOpEdits() throws Exception {
+        var unchanged = report(false);
+        publish(unchanged);
+        var request = new FileStorageService.BatchContentRequest("published", sourceRevision, store.artifactRevision(unchanged),
+                List.of(new FileStorageService.BatchContentChange(1, "p1-native", "replace", "text", "Existing verified text", null)));
+        assertTrue(files.applyBatchContent(FILE_ID, request).changes().isEmpty());
+        assertThrows(IllegalStateException.class, () -> files.readBatchContent(FILE_ID, "published", List.of(2)));
+        var incomplete = report(true, block("boundary", "markdown", "", "character_limit", null, null));
+        store.savePendingScan(FILE_ID, source, incomplete);
+        assertThrows(IllegalStateException.class, () -> files.readBatchContent(FILE_ID, "candidate", List.of(1)));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events, textService);
+    }
+
     @Test void historicalLayoutNoticesDoNotKeepCompletePublishedReportPartial() throws Exception {
         var base = report(false);
         var sourceImage = decorativeAsset();
@@ -156,6 +309,59 @@ class DocumentBlockReviewTest {
 
         var saved = review("published", revision, "p1-preview", "confirm", sourceText, "text");
         assertEquals(preview, ((Block) saved.get("block")).markdown());
+    }
+
+    @Test void reviewingOfficeImageTextKeepsTheSourceImagesAndSettlesOnlyTheChosenMarkers() throws Exception {
+        String asset = decorativeAsset();
+        double[] rect = {10, 40, 70, 60};
+        var blocks = new ArrayList<Block>(report(false).pages().getFirst().blocks());
+        var warnings = new ArrayList<>(List.of("本次要求 Office 图片使用高精度扫描：" + DocumentStructureClient.PROFILE));
+        for (String id : List.of("keep", "edit", "exclude", "blank")) {
+            blocks.add(new Block(id, "figure", "", "", 1, rect, 120, 160, null,
+                    "pending", false, -1, -1, 0, asset, null, null, null));
+            String text = "blank".equals(id) ? "" : "Synthetic OCR " + id;
+            blocks.add(new Block(id + "-local-scan", "para", text, text, 1, rect, 120, 160, .91,
+                    text.isEmpty() ? "local_scan_review" : "accepted", !text.isEmpty(), -1, -1, 0, asset, null, null,
+                    "；结果：needs_review；本任务尝试次数：1；尝试次数：1", null, -1, -1,
+                    new Presentation(null, "annotation", null, null, null, "local-scan:" + DocumentStructureClient.PROFILE + ":" + asset)));
+            warnings.add("区域 " + id + "：图片局部转写待核对");
+        }
+        var input = DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, sourceRevision, PIPELINE_VERSION,
+                List.of(new Page(1, 120, 160, "none", "text", blocks)),
+                new QualityReport(1, 1, 0, 0, null, warnings, false, true)));
+        publish(input);
+        assertEquals(4L, reviewCount("published"));
+        assertTrue(input.text().contains("Synthetic OCR keep"));
+        String revision = store.artifactRevision(input);
+        assertThrows(IllegalArgumentException.class, () -> review("published", revision, "keep-local-scan", "insert-image", null, null));
+        assertThrows(IllegalArgumentException.class, () -> review("published", revision, "edit-local-scan", "confirm", "changed", "code"));
+
+        var kept = review("published", revision, "keep-local-scan", "keep-image", null, null);
+        var savedKeep = (Block) kept.get("block");
+        assertTrue(savedKeep.indexed());
+        assertEquals("Synthetic OCR keep", savedKeep.cleanText());
+        assertEquals(asset, savedKeep.src());
+        assertEquals("annotation", savedKeep.presentation().placement());
+        assertEquals("已保留原图与已收录文字", savedKeep.latexMessage().substring(savedKeep.latexMessage().lastIndexOf('；') + 1));
+        assertEquals(3L, reviewCount("published"));
+
+        var edited = review("published", (String) kept.get("artifactRevision"), "edit-local-scan", "confirm", "Reviewed synthetic text", "text");
+        var excluded = review("published", (String) edited.get("artifactRevision"), "exclude-local-scan", "exclude", null, null);
+        assertEquals(1L, reviewCount("published"));
+        var keepBlank = review("published", (String) excluded.get("artifactRevision"), "blank-local-scan", "keep-image", null, null);
+        assertFalse(((Block) keepBlank.get("block")).indexed());
+        assertEquals(0L, reviewCount("published"));
+        var saved = store.read(FILE_ID, source, info.getTextContent()).orElseThrow();
+        assertFalse(saved.report().partial());
+        assertEquals(warnings, saved.report().warnings());
+        assertEquals(4, DocumentMediaProcessor.localScanProgress(saved).actualAttempted());
+        assertEquals(4, saved.pages().getFirst().blocks().stream().filter(DocumentBlockReview::isFigure)
+                .filter(block -> asset.equals(block.src())).count());
+        assertTrue(saved.text().contains("Synthetic OCR keep"));
+        assertTrue(saved.text().contains("Reviewed synthetic text"));
+        assertFalse(saved.text().contains("Synthetic OCR exclude"));
+        assertThrows(IllegalStateException.class, () -> review("published", (String) keepBlank.get("artifactRevision"),
+                "keep-local-scan", "exclude", null, null));
     }
 
     @Test void reviewedFormulaAndProseRenderAndIndexTogetherAtTheOriginalRegion() throws Exception {

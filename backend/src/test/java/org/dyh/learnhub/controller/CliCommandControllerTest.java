@@ -2,6 +2,7 @@ package org.dyh.learnhub.controller;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.dyh.learnhub.ai.SourceWorkspaceBridge;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.ClassPathScanningCandidateComponentProvider;
@@ -17,11 +18,15 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class CliCommandControllerTest {
+    private static final Set<String> PRIVATE_SOURCE_ROUTES = Set.of(
+            "/api/source-workspace/worker/poll", "/api/source-workspace/worker/complete");
     private static RequestMappingHandlerMapping mappings;
     private static JsonNode commands;
 
@@ -51,6 +56,7 @@ class CliCommandControllerTest {
         mappings.getHandlerMethods().forEach((mapping, handler) -> {
             if (handler.getBeanType() == CliCommandController.class) return;
             for (String path : mapping.getPatternValues()) {
+                if (PRIVATE_SOURCE_ROUTES.contains(path)) continue;
                 for (RequestMethod method : mapping.getMethodsCondition().getMethods()) {
                     expected.add(method + " " + path);
                 }
@@ -65,6 +71,27 @@ class CliCommandControllerTest {
         }
         assertEquals(expected, actual);
         assertTrue(actual.size() > 100, "Exercise the complete application mapping table, actual: " + actual.size());
+    }
+
+    @Test
+    void exposesOnlySourceStatusInTheCatalogAndRequiresCredentialsForWorkerRoutes() throws Exception {
+        var routes = new ArrayList<String>();
+        for (JsonNode command : commands) {
+            if (command.path("path").asText().startsWith("/api/source-workspace/")) {
+                routes.add(command.path("path").asText());
+                assertEquals("GET", command.path("method").asText());
+            }
+        }
+        assertEquals(java.util.List.of("/api/source-workspace/status"), routes);
+        SourceWorkspaceBridge bridge = mock(SourceWorkspaceBridge.class);
+        when(bridge.status()).thenReturn(new ObjectMapper().createObjectNode().put("configured", true).put("available", false));
+        var mvc = MockMvcBuilders.standaloneSetup(new SourceWorkspaceController(bridge)).build();
+        mvc.perform(get("/api/source-workspace/status")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.available").value(false));
+        for (String path : PRIVATE_SOURCE_ROUTES) {
+            mvc.perform(post(path).contentType("application/json").content("{}"))
+                    .andExpect(status().isUnauthorized());
+        }
     }
 
     @Test

@@ -3,16 +3,20 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import * as explorer from '../utils/folderExplorer.js'
 import * as folders from '../utils/folders.js'
 import * as kinds from '../utils/documentKind.js'
 import * as routeReader from '../utils/sourceRouteReader.js'
 import * as extractionView from '../utils/documentExtraction.js'
+import * as extractionResultFilter from '../utils/extractionResultFilter.js'
 import * as sourceLocation from '../utils/sourceLocation.js'
 import * as extractedMarkdown from '../utils/extractedMarkdown.js'
+import * as extractedMath from '../utils/extractedMath.js'
 import * as extractionTasks from '../utils/extractionTasks.js'
 import * as readerMarkdownSections from './readerMarkdownSections.js'
 import * as readerMarkdownProgress from './readerMarkdownProgress.js'
+import * as originalReadingProgress from '../utils/originalReadingProgress.js'
 
 const source = readFileSync(new URL('./FileLibrary.vue', import.meta.url), 'utf8')
 const compiled = compileScript(parse(source).descriptor, { id: 'file-explorer-behavior' }).content
@@ -50,18 +54,22 @@ async function harness(initialQuery = {}, options = {}) {
   const markdownVersionCalls = [], prompts = [], layoutCalls = []
   const downloadCalls = []
   const mediaJobCalls = [], migrationJobCalls = [], structureJobCalls = [], extractionJobCalls = []
-  const recognitionJobCalls = [], recognitionResultCalls = [], cropReads = []
+  const recognitionJobCalls = [], recognitionResultCalls = [], bulkChecks = [], cropReads = []
   const messages = []
   let uploadWait = null
   const modules = {
     vue,
     'vue-router': { useRoute: () => route, useRouter: () => ({ async replace(target) { navigation.push(target); route.query = target.query; route.hash = target.hash } }) },
     'element-plus': { ElMessage: { success() {}, error(message) { messages.push(message) } }, ElMessageBox: { confirm: async (...args) => { prompts.push(args); return options.confirm?.(...args) }, prompt: async () => ({ value: '合成示例' }) } },
+    '@element-plus/icons-vue': { Close: {} },
     '../utils/folderExplorer': explorer, '../utils/folders': folders, '../utils/documentKind': kinds, '../utils/sourceRouteReader': routeReader,
     '../utils/documentExtraction.js': extractionView, '../utils/sourceLocation.js': sourceLocation,
+    '../utils/extractionResultFilter.js': extractionResultFilter,
+    '../utils/extractedMath.js': extractedMath,
     '../utils/extractedMarkdown.js': extractedMarkdown, '../utils/extractionTasks.js': extractionTasks,
     './readerMarkdownSections.js': readerMarkdownSections,
     './readerMarkdownProgress.js': readerMarkdownProgress,
+    '../utils/originalReadingProgress.js': originalReadingProgress,
     '../api': {
       saveBlob(blob, name) { downloadCalls.push({ blob, name }) }, categoryApi: { tree: async () => [] }, folderApi: { list: async () => directory },
       fileApi: {
@@ -75,19 +83,29 @@ async function harness(initialQuery = {}, options = {}) {
         async text(id) { writes.push({ action: 'text', id }); return { text: '合成正文', textStatus: 'ok' } },
         async translateCaps() { return {} },
         async extraction(id) { extractionCalls.push(id); return extractionLoader ? extractionLoader(id) : { status: 'not_processed', pages: [], report: null } },
-        async extractionCaps() { return { configured: false, available: false, message: '合成环境未启用 OCR', structure: options.structureCapability, multimodal: options.multimodalCapability, deepseekOcr: options.deepSeekOcrCapability, cloudFormulaReview: options.cloudFormulaCapability } },
+        async resetScanResults(id, resetRevision) { writes.push({ action: 'resetScanResults', id, resetRevision }); return options.resetScanResults?.(id, resetRevision) },
+        async extractionCaps() { return { configured: false, available: !!options.basicOcrAvailable, message: '合成环境未启用 OCR', structure: options.structureCapability, multimodal: options.multimodalCapability, deepseekOcr: options.deepSeekOcrCapability, cloudFormulaReview: options.cloudFormulaCapability } },
         async layout(id) { layoutCalls.push(id); return layoutLoader ? layoutLoader(id) : { status: 'ok', pages: [] } },
         async markdown(id, version) { markdownCalls.push(id); markdownVersionCalls.push({ id, version }); return markdownLoader ? markdownLoader(id, version) : { status: 'ok', format: 'markdown', markdown: '# 合成保存正文', indexedMarkdown: '# 合成保存正文', sourceSha256: 'a'.repeat(64), assets: [] } },
         async downloadMarkdown(id, bundle, selection) { writes.push({ action: 'downloadMarkdown', id, bundle, selection }); return options.downloadMarkdown ? options.downloadMarkdown(id, bundle, selection) : { data: new Blob(['synthetic markdown']) } },
         async publishScan(id, data) { writes.push({ action: 'publishScan', id, data }); return options.publishScan?.(id, data) },
         async retainPublishedFormula(id, data) { writes.push({ action: 'retainPublishedFormula', id, data }); return options.retainPublishedFormula?.(id, data) },
         async resolvePublishedFormula(id, data) { writes.push({ action: 'resolvePublishedFormula', id, data }); return options.resolvePublishedFormula?.(id, data) },
+        async resolvePublishedFormulas(id, data) { writes.push({ action: 'resolvePublishedFormulas', id, data }); return { resolved: data.blocks.length } },
         async recognizePublishedFormula(id, data) { writes.push({ action: 'recognizePublishedFormula', id, data }); return options.recognizePublishedFormula?.(id, data) },
-        async processMedia(id, force) { writes.push({ action: 'processMedia', id, force }); return { id: 'media-job-1', status: 'queued' } },
+        async processMedia(id, force, localScan) { writes.push({ action: 'processMedia', id, force, ...(localScan && { localScan }) }); return { id: 'media-job-1', status: 'queued' } },
         async mediaJob(id) { mediaJobCalls.push(id); return mediaLoader ? mediaLoader(id) : { id, status: 'partial', done: 1, total: 1, failed: 0 } },
         async processStructure(id, { resume }) { writes.push({ action: 'processStructure', id, resume }); return { id: 'structure-job-1', status: 'queued' } },
         async structureJob(id) { structureJobCalls.push(id); return options.structureLoader ? options.structureLoader(id) : { id, status: 'completed' } },
         async reviewExtractionBlock(id, data) { writes.push({ action: 'reviewExtractionBlock', id, data }); return options.reviewExtractionBlock?.(id, data) },
+        async confirmExtractionBlocks(id, data, signal) {
+          if (data.dryRun) {
+            bulkChecks.push({ id, data, signal })
+            return options.previewBulk?.(id, data, signal) ?? { ...data, confirmable: data.blocks.length, confirmed: 0, recognized: 0, skipped: [] }
+          }
+          writes.push({ action: 'confirmExtractionBlocks', id, data })
+          return options.confirmBulk?.(id, data)
+        },
         async recognizeExtractionBlock(id, data) { writes.push({ action: 'recognizeExtractionBlock', id, data }); return options.recognizeExtractionBlock?.(id, data) },
         async startBlockRecognitionJob(id, data) { writes.push({ action: 'startBlockRecognitionJob', id, data }); return options.startBlockRecognitionJob?.(id, data) },
         async startCloudFormulaReviewJob(id, data) { writes.push({ action: 'startCloudFormulaReviewJob', id, data }); return options.startCloudFormulaReviewJob?.(id, data) },
@@ -97,7 +115,7 @@ async function harness(initialQuery = {}, options = {}) {
           recognitionResultCalls.push({ id, data })
           return options.blockRecognitionResults?.(id, data) ?? []
         },
-        async migrateMarkdown() { writes.push({ action: 'migrateMarkdown' }); return { id: 'migration-job-1', status: 'queued' } },
+        async migrateMarkdown({ method, fileIds }) { writes.push({ action: 'migrateMarkdown', method, fileIds }); return { id: 'migration-job-1', status: 'queued' } },
         async markdownMigration(id) { migrationJobCalls.push(id); return migrationLoader ? migrationLoader(id) : { id, status: 'completed', done: 1, total: 1, failed: 0 } },
         async remove(id) { writes.push({ action: 'remove', id }) },
         async rename(id) { writes.push({ action: 'rename', id }) },
@@ -112,7 +130,7 @@ async function harness(initialQuery = {}, options = {}) {
         async pauseExtractionJob(id, kind) { writes.push({ action: 'pauseExtractionJob', id, kind }); return options.pauseExtractionJob?.(id, kind) },
         async resumeExtractionJob(id, kind) { writes.push({ action: 'resumeExtractionJob', id, kind }); return options.resumeExtractionJob?.(id, kind) },
         async download(id) { writes.push({ action: 'download', id }); return { data: null } },
-        async detail(id) { return { id, ext: 'md', originName: '路由示例.md' } },
+        async detail(id) { return options.detail?.(id) ?? { id, ext: 'md', originName: '路由示例.md' } },
       },
     },
   }
@@ -125,7 +143,7 @@ async function harness(initialQuery = {}, options = {}) {
   const state = app._instance.setupState
   return {
     state, route, pageCalls, writes, navigation, extractionCalls, markdownCalls, markdownVersionCalls, prompts, layoutCalls, downloadCalls, mediaJobCalls, migrationJobCalls, structureJobCalls, extractionJobCalls, messages,
-    recognitionJobCalls, recognitionResultCalls, cropReads,
+    recognitionJobCalls, recognitionResultCalls, bulkChecks, cropReads,
     setFolders(next) { directory = next }, setResult(next) { result = next },
     setPageLoader(loader) { pageLoader = loader },
     setExtractionStartLoader(loader) { extractionStartLoader = loader },
@@ -320,7 +338,7 @@ test('extraction guidance distinguishes recoverable PDF size, persistent limits 
       limitReasons: [{ code: 'media_limit' }],
     } }
     assert.equal(h.state.canContinueExtraction(media), false)
-    assert.match(h.state.textHint(media), /本批公式与图片处理达到预算。可继续处理公式与图片/)
+    assert.match(h.state.textHint(media), /本批公式与图片处理达到预算。可在待核对列表中查看/)
     await h.state.openReader(media)
     h.setExtractionLoader(() => ({ status: 'ok', completedPages: 34,
       report: { totalPages: 262, processedPages: 262, partial: true },
@@ -466,6 +484,52 @@ test('read-only server discovery restores both file tasks and selects only the o
     assert.deepEqual(h.writes, [{ action: 'resumeExtractionJob', id: local.id, kind: 'structure' }])
     assert.equal(h.state.readerPageJob.id, cloud.id)
   } finally { await h.close() }
+})
+
+test('closing a finished cleaning task hides both notices and survives reopening its link', async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const values = new Map()
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+  } })
+  const draft = { status: 'ok', completedPages: 1, report: { totalPages: 1 }, pages: [] }
+  const job = { id: '02020202-0202-4202-8202-020202020202', kind: 'extraction', fileId: '42',
+    status: 'partial', method: 'deepseek_ocr', pendingUpgrade: true, scanProgress: draft }
+  const paused = { id: 'other-paused', kind: 'structure', fileId: '41', status: 'paused', pausable: true, canResume: true }
+  const link = { read: '42', extractionJob: job.id }
+  const options = {
+    async extractionJobLoader() { return job },
+    async structureLoader() { return paused },
+    async activeCleaningJobs() { return [paused] },
+  }
+  let h
+  try {
+    h = await harness(link, options)
+    h.setExtractionLoader(async () => ({ status: 'ok', pendingUpgrade: true, scanCandidate: draft }))
+    await h.state.ensureExtraction(true)
+    assert.equal(h.state.showReaderPageJob, true)
+    h.state.dismissDocumentTask(job)
+    h.state.dismissDocumentTask(paused)
+    assert.deepEqual(h.state.documentJobs.map(task => task.job.id), [paused.id])
+    assert.equal(h.state.showReaderPageJob, false)
+    assert.equal(h.state.readerPageJob.id, job.id)
+    assert.deepEqual(h.state.scanCandidate, draft)
+    assert.deepEqual(h.writes, [])
+    await h.close()
+    h = null
+
+    h = await harness(link, options)
+    assert.equal(h.state.readerPageJob.id, job.id)
+    assert.equal(h.state.showReaderPageJob, false)
+    assert.deepEqual(h.state.documentJobs.map(task => task.job.id), [paused.id])
+    await h.state.watchPageJob('extraction', { ...job, id: 'new-cleaning', status: 'failed' })
+    assert.equal(h.state.showReaderPageJob, true)
+    assert.deepEqual(h.state.documentJobs.map(task => task.job.id), [paused.id, 'new-cleaning'])
+  } finally {
+    await h?.close()
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else delete globalThis.localStorage
+  }
 })
 
 test('a partial PDF resumes with actual page counts, then refreshes the saved report without clearing its location', async () => {
@@ -918,6 +982,44 @@ test('published and pending report buttons open a PDF page when the region canno
   } finally { await h.close() }
 })
 
+test('table notices stay with their report version, preserve resolved pages, and open the exact original page', async () => {
+  const h = await harness()
+  const pending = page => `第 ${page} 页表格结构待核对，已保留可用文字与坐标`
+  const fixed = page => `第 ${page} 页表格结构已对照原文修正`
+  const verified = page => `第 ${page} 页表格结构已对照原文核对`
+  const published = { ...syntheticExtraction(), report: { totalPages: 8, warnings: [
+    pending(5), fixed(2), pending(5), verified(7), pending(99), '合成通用识别提示',
+  ] }, pages: [2, 5, 7].map(page => ({ page, coordinateUnit: 'pt', blocks: [] })) }
+  const candidate = { ...published, report: { totalPages: 8, warnings: [verified(8), fixed(8), pending(8)] },
+    pages: [{ page: 8, coordinateUnit: 'pt', blocks: [] }] }
+  let focused = 0
+  try {
+    h.setExtractionLoader(async () => ({ ...published, pendingUpgrade: true, scanCandidate: candidate }))
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    h.state.pdfReader = { focusSource: () => focused++ }
+    h.state.selectExtractionReport('published')
+    assert.deepEqual(h.state.reportDiagnostics.tablePages.map(({ page, label }) => [page, label]), [
+      [2, '已修正'], [5, '待核对'], [7, '已核对'],
+    ])
+    assert.equal(h.state.reportDiagnostics.pendingTablePages, 1)
+    assert.equal(h.state.pendingExtractionRows.length, 0)
+    assert.deepEqual(h.state.reportDiagnostics.warnings, [pending(99), '合成通用识别提示'])
+
+    await h.state.openOriginalPage(h.state.reportDiagnostics.tablePages[2].page)
+    assert.equal(h.state.readerTab, 'doc')
+    assert.deepEqual(h.state.readerLocation, { page: 7, rect: null })
+    assert.equal(focused, 1)
+
+    h.state.switchReaderTab('extraction')
+    h.state.selectExtractionReport('candidate')
+    assert.deepEqual(h.state.reportDiagnostics.tablePages.map(({ page, label }) => [page, label]), [[8, '待核对']])
+    assert.deepEqual(h.state.reportDiagnostics.warnings, [])
+    assert.deepEqual(h.writes, [])
+  } finally { await h.close() }
+})
+
 test('re-extracting an open source refreshes its report and clears coordinates from the old revision', async () => {
   const h = await harness()
   try {
@@ -1060,6 +1162,65 @@ function versionedMarkdown(version = 'candidate', overrides = {}) {
     ...overrides }
 }
 
+async function renderReportHelp(state) {
+  const heading = source.match(/<div class="extraction-block-title">[\s\S]*?<\/div>/)?.[0]
+  assert.ok(heading?.includes('<ImageReviewHelp'), 'the report heading owns the shared control')
+  assert.equal(source.match(/<ImageReviewHelp\b/g)?.length, 1, 'the control appears once per report')
+  const renderHeading = vue.compile(heading)
+  const helpSource = readFileSync(new URL('../components/ImageReviewHelp.vue', import.meta.url), 'utf8')
+  const help = compileScript(parse(helpSource).descriptor, { id: 'report-help-test', inlineTemplate: true })
+  const makeHelp = new Function('modules', help.content.replace(imports,
+    (_, names, from) => `const ${names.replace(/\bas\b/g, ':')} = modules[${JSON.stringify(from)}]`).replace('export default', 'return'))
+  const app = vue.createSSRApp({ setup: () => () => renderHeading(state, []) })
+  app.component('ImageReviewHelp', makeHelp({ vue, '@element-plus/icons-vue': { QuestionFilled: () => null } }))
+  app.component('ElTooltip', { inheritAttrs: false, setup: (_, { slots }) => () => [slots.default(), slots.content()] })
+  app.component('ElIcon', { inheritAttrs: false, setup: (_, { slots }) => () => slots.default() })
+  return renderToString(app)
+}
+
+test('one report help control stays available for draft and published formulas without image OCR', async () => {
+  const draft = versionedMarkdown()
+  const published = versionedMarkdown('published', { pages: [{ ...draft.pages[0], blocks: [
+    { id: 'reviewed-formula', type: 'formula', latex: 'x^2', quality: 'accepted', indexed: true },
+  ] }] })
+  const h = await harness()
+  try {
+    h.setExtractionLoader(() => ({ ...published, pendingUpgrade: true, scanCandidate: draft }))
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    for (const version of ['candidate', 'published']) {
+      h.state.selectExtractionReport(version)
+      await flush()
+      const html = await renderReportHelp(h.state)
+      assert.equal((html.match(/aria-label="结构化内容块核对说明"/g) || []).length, 1, version)
+      assert.match(html, /公式核对/)
+      assert.match(html, /截图/)
+      assert.doesNotMatch(html, /图片文字与代码|采用当前公式/)
+    }
+    const comparisonOnly = { ...draft, pages: versionedMarkdown('published').pages, retrievalReview: {
+      ...draft.retrievalReview, publishedArtifactRevision: published.artifactRevision,
+      unpreservedFormulas: [{ page: 2, blockId: 'reviewed-formula', latex: 'x^2' }],
+    } }
+    h.setExtractionLoader(() => ({ ...published, pendingUpgrade: true, scanCandidate: comparisonOnly }))
+    await h.state.ensureExtraction(true)
+    h.state.selectExtractionReport('candidate')
+    h.state.resultFilters = { ...h.state.resultFilters, keyword: '没有匹配的合成内容' }
+    await flush()
+    assert.equal(h.state.visibleExtractionRows.length, 0)
+    const comparison = await renderReportHelp(h.state)
+    assert.match(comparison, /公式核对/)
+    assert.match(comparison, /采用当前公式/)
+    assert.match(comparison, /沿用已发布公式/)
+    assert.doesNotMatch(comparison, /图片文字与代码/)
+    h.setExtractionLoader(() => versionedMarkdown('published'))
+    await h.state.ensureExtraction(true)
+    const textOnly = await renderReportHelp(h.state)
+    assert.match(textOnly, /aria-label="结构化内容块核对说明"/)
+    assert.doesNotMatch(textOnly, /公式核对|采用当前公式|图片文字与代码/)
+  } finally { await h.close() }
+})
+
 test('latest scan owns preview, layout, review metadata and both pinned exports without publishing', async () => {
   const h = await harness()
   const candidate = versionedMarkdown()
@@ -1138,7 +1299,11 @@ test('structured Markdown restores the final visible position by file, version a
     h.state.trackMarkdownReadingPosition(first)
     capture(final)
     h.state.closeReader()
-    await openPreview()
+    await h.state.openReader(row)
+    await flush()
+    assert.equal(h.state.readerTab, 'text')
+    assert.equal(h.state.originalOpened, false)
+    assert.equal(h.state.showMarkdownPreview, true)
     assert.deepEqual(h.state.initialMarkdownPosition, final)
 
     await openPreview({ ...row, id: 42 })
@@ -1235,6 +1400,64 @@ test('main Markdown review opens and submits the exact candidate snapshot, not a
   } finally { await h.close() }
 })
 
+test('review shortcuts address the same occurrence in the original EPUB and the published Markdown', async () => {
+  const src = 'assets/' + 'd'.repeat(64) + '.png'
+  const pages = Array.from({ length: 10 }, (_, i) => ({ page: i + 1, coordinateUnit: 'chapter', blocks: [] }))
+  for (const id of ['p9-b1', 'p9-b2']) {
+    pages[8].blocks.push({ id, type: 'figure', src, presentation: { sourceRef: 'epub:shared.png' } },
+      { id: id + '-local-scan', type: 'code', quality: 'local_scan_review', src })
+  }
+  const markdown = pages.map(p => `<a id="source-page-${p.page}"></a>\n\n###### 原文第 ${p.page} 节\n\n合成正文`).join('\n\n')
+  const saved = versionedMarkdown('published', { pages, markdown, report: { totalPages: 10 } })
+  const h = await harness()
+  try {
+    h.setExtractionLoader(async () => saved)
+    h.setMarkdownLoader(async () => saved)
+    await h.state.openReader({ id: 41, ext: 'epub' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    const block = h.state.extractionRows.find(item => item.id === 'p9-b2-local-scan')
+    await h.state.openReviewSource(block)
+    assert.equal(h.state.readerTab, 'doc')
+    assert.equal(h.state.readerLocation.page, 9)
+    assert.equal(h.state.readerLocation.blockId, block.id)
+    assert.equal(h.state.readerLocation.epubImageRef, 'epub:shared.png')
+    h.state.switchReaderTab('extraction')
+    const jumps = []
+    h.state.markdownPreview = { jumpToReviewBlock(index, location) { jumps.push([index, location]); return 'block' } }
+    await h.state.openReviewMarkdown(block)
+    assert.equal(h.state.readerTab, 'text')
+    assert.equal(h.state.markdownMode, 'preview')
+    assert.deepEqual(h.markdownVersionCalls.at(-1), { id: 41, version: 'published' })
+    assert.deepEqual(jumps, [[1, { page: 9, blockId: block.id, sourceRevision: saved.sourceSha256, artifactRevision: saved.artifactRevision }]])
+    assert.equal(h.writes.length, 0)
+  } finally { await h.close() }
+})
+
+test('a changed Markdown revision or a newer navigation cannot redirect a review click', async () => {
+  const report = versionedMarkdown()
+  const h = await harness()
+  try {
+    h.setExtractionLoader(async () => ({ ...versionedMarkdown('published'), pendingUpgrade: true, scanCandidate: report }))
+    h.setMarkdownLoader(async () => ({ ...report, artifactRevision: 'f'.repeat(64) }))
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    const block = h.state.extractionRows[0]
+    await h.state.openReviewMarkdown(block)
+    assert.equal(h.state.readerTab, 'extraction')
+    assert.match(h.messages.at(-1), /重新加载报告/)
+    const wait = deferred()
+    h.setMarkdownLoader(() => wait.promise)
+    const opening = h.state.openReviewMarkdown(block)
+    h.state.switchReaderTab('doc')
+    wait.resolve(report)
+    await opening
+    assert.equal(h.state.readerTab, 'doc')
+    assert.equal(h.writes.length, 0)
+  } finally { await h.close() }
+})
+
 test('the review entry opens the review queue with formulas first and leaves retained images in the full list', async () => {
   const h = await harness()
   const hash = 'd'.repeat(64), src = `assets/${hash}.png`
@@ -1298,6 +1521,54 @@ test('pending formulas prefer a revision-bound new crop and other blocks retain 
   } finally { await h.close() }
 })
 
+test('pending Word image text uses its stored original and resolves through the existing review flow', async () => {
+  const hash = 'd'.repeat(64), src = `assets/${hash}.png`
+  const marker = {
+    id: 'synthetic-figure-local-scan', page: 1, type: 'para', quality: 'accepted', indexed: true,
+    cleanText: '已收录的合成图片文字', src, presentation: { sourceRef: `local-scan:high-quality-v2:${src}` },
+    latexMessage: '本地高精度扫描：high-quality-v2；结果：needs_review；合格块：1；待核对块：1；尝试次数：1',
+  }
+  const artifact = versionedMarkdown('published', {
+    assets: [{ name: src, sha256: hash, bytes: 68, mediaType: 'image/png' }],
+    pages: [{ page: 1, coordinateUnit: 'none', method: 'text', blocks: [
+      { id: 'synthetic-figure', page: 1, type: 'figure', quality: 'pending', indexed: false, src }, marker,
+    ] }],
+  })
+  const h = await harness({}, { reviewExtractionBlock: () => {
+    marker.latexMessage += '；已保留原图与已收录文字'
+    artifact.artifactRevision = 'e'.repeat(64)
+  } })
+  try {
+    h.setExtractionLoader(async () => structuredClone(artifact))
+    await h.state.openReader({ id: 41, ext: 'docx' })
+    h.state.switchReaderTab('extraction')
+    await h.state.ensureExtraction()
+    assert.equal(h.state.blockFilter, 'rejected')
+    const [pending] = h.state.visibleExtractionRows
+    assert.equal(pending.id, marker.id)
+    assert.equal(pending.indexed, true)
+    const evidence = h.state.visibleReviewEvidence.get(pending.key)
+    assert.match(evidence.urls[0], /extracted-assets\//)
+    assert.equal(evidence.label, '内嵌原图')
+    assert.equal(evidence.keepOriginal, true)
+    assert.equal(evidence.recognitionKey, '')
+    assert.equal(evidence.insertImageUrl, '')
+    await h.state.reviewExtractionItem(pending, 'keep-image')
+    assert.deepEqual(h.writes.filter(call => call.action === 'reviewExtractionBlock'), [{
+      action: 'reviewExtractionBlock', id: 41, data: {
+        action: 'keep-image', blockId: marker.id, page: 1, version: 'published',
+        sourceRevision: artifact.sourceSha256, artifactRevision: 'c'.repeat(64),
+      },
+    }])
+    assert.equal(h.state.pendingExtractionRows.length, 0)
+    const retained = h.state.extractionRows.find(row => row.id === marker.id)
+    assert.equal(retained.indexed, true)
+    assert.equal(retained.text, marker.cleanText)
+    await h.state.reviewExtractionItem(retained, 'keep-image')
+    assert.equal(h.writes.filter(call => call.action === 'reviewExtractionBlock').length, 1)
+  } finally { await h.close() }
+})
+
 test('image insertion sends the reviewed crop revision and blocks a whole-page fallback', async () => {
   const h = await harness()
   const candidate = versionedMarkdown()
@@ -1342,11 +1613,17 @@ test('opening a formula in the original can adjust and save only that candidate 
     assert.deepEqual(h.cropReads.map(({ id, scope }) => ({ id, scope })), [{ id: 41, scope }])
     assert.deepEqual(h.state.formulaCropEditor.selection.rect, autoCrop.rect)
     assert.deepEqual(h.writes, [])
-    h.state.changeFormulaCrop([0, 0, 601, 800])
-    assert.deepEqual(h.state.formulaCropEditor.selection.rect, autoCrop.rect)
-    h.state.changeFormulaCrop(manualRect)
+    h.state.redrawFormulaCrop()
+    assert.equal(h.state.formulaCropEditor.selection.rect, null)
     await h.state.saveFormulaCrop()
-    assert.deepEqual(h.writes, [{ action: 'saveExtractionBlockCrop', id: 41, data: { ...scope, rect: manualRect } }])
+    assert.deepEqual(h.writes, [])
+    h.state.changeFormulaCrop([0, 0, 601, 800])
+    assert.equal(h.state.formulaCropEditor.selection.rect, null)
+    h.state.changeFormulaCrop(manualRect)
+    h.state.reviewOperation = { type: 'another-review' }
+    assert.equal(h.state.reviewBlocksDisabled, true)
+    await h.state.saveFormulaCrop()
+    assert.deepEqual(h.writes, [{ action: 'saveExtractionBlockCrop', id: 41, data: { ...scope, rect: manualRect, expectedCropRevision: autoCrop.cropRevision } }])
     assert.equal(h.state.readerTab, 'extraction')
     assert.equal(h.state.formulaCropEditor, null)
     const refreshed = h.state.visibleReviewEvidence.get(formula.key)
@@ -1389,6 +1666,81 @@ test('an unlocated formula can be drawn on its exact page and leaving during the
   } finally { await h.close() }
 })
 
+test('unpreserved formula crop is pinned to the published version and keeps the selected list page', async () => {
+  const basis = versionedMarkdown(), oldRevision = 'c'.repeat(64)
+  const formulas = Array.from({ length: 24 }, (_, index) => ({ page: 2, blockId: 'old-' + index, latex: 'x+' + index, canRecognize: true }))
+  const draft = { ...basis, retrievalReview: { ...basis.retrievalReview, publishedArtifactRevision: oldRevision, unpreservedFormulas: formulas } }
+  const published = versionedMarkdown('published', { pages: [{ ...basis.pages[0], blocks: formulas.map(item =>
+    ({ id: item.blockId, type: 'formula', indexed: true, latex: item.latex })) }] })
+  let crop = { page: 2, width: 600, height: 800, coordinateUnit: 'pt', rect: null }
+  const h = await harness({}, { extractionBlockCrop: () => crop, saveExtractionBlockCrop: (_, data) =>
+    (crop = { ...crop, rect: data.rect, cropRevision: 'd'.repeat(64) }) })
+  try {
+    h.setExtractionLoader(() => ({ ...published, pendingUpgrade: true, scanCandidate: draft }))
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    h.state.blockFilter = 'all'
+    await flush()
+    await h.state.changeExtractionPage(2)
+    const item = h.state.visibleExtractionRows.find(row => row.publicationFormula).publicationFormula
+    const next = formulas.find(formula => formula.blockId !== item.blockId)
+    const before = h.state.publicationEvidenceKey(item), other = h.state.publicationEvidenceKey(next)
+    assert.match(h.state.publicationFormulaCropUrl(item), /version=published/)
+    await h.state.openPublishedFormulaSource(item)
+    const scope = { version: 'published', sourceRevision: draft.sourceSha256, artifactRevision: oldRevision, page: 2, blockId: item.blockId }
+    assert.deepEqual(h.cropReads[0].scope, scope)
+    assert.equal(h.state.formulaCropEditor.selection.rect, null)
+    h.state.changeFormulaCrop([10, 20, 160, 90])
+    await h.state.saveFormulaCrop()
+    assert.deepEqual(h.writes[0].data, { ...scope, rect: crop.rect, expectedCropRevision: '' })
+    assert.notEqual(h.state.publicationEvidenceKey(item), before)
+    assert.equal(h.state.publicationEvidenceKey(next), other)
+    assert.equal(h.state.reviewVersion, 'candidate')
+    assert.equal(h.state.readerTab, 'extraction')
+    assert.equal(h.state.blockFilter, 'all')
+    assert.equal(h.state.blockPage, 2)
+    await h.state.openPublishedFormulaSource(item)
+    assert.deepEqual(h.state.formulaCropEditor.selection.rect, crop.rect)
+    h.state.redrawFormulaCrop()
+    await h.state.cancelFormulaCrop()
+    assert.equal(h.writes.length, 1)
+    assert.equal(h.state.blockPage, 2)
+  } finally { await h.close() }
+})
+
+test('a published accepted formula can redraw from its Markdown block and reopen the same crop from the original', async () => {
+  const block = { id: 'reviewed', type: 'formula', indexed: true, quality: 'accepted', latex: 'x^2' }
+  const report = versionedMarkdown('published', { pages: [{ page: 1, width: 400, height: 600, coordinateUnit: 'px', blocks: [block] }] })
+  const crop = { width: 400, height: 600, coordinateUnit: 'px', rect: [5, 5, 95, 30], cropRevision: 'f'.repeat(64) }
+  const h = await harness({}, { extractionBlockCrop: () => crop })
+  try {
+    h.setExtractionLoader(() => report)
+    h.setMarkdownLoader(() => report)
+    await h.state.openReader({ id: 41, ext: 'png' })
+    h.state.switchReaderTab('text')
+    await h.state.ensureMarkdown()
+    await h.state.openMarkdownBlockSource({ ...block, page: 1 })
+    assert.equal(h.state.formulaCropEditor.scope.version, 'published')
+    assert.deepEqual(h.state.formulaCropEditor.selection.rect, crop.rect)
+    await h.state.cancelFormulaCrop()
+    assert.equal(h.state.readerTab, 'text')
+    h.state.switchReaderTab('doc')
+    assert.equal(h.state.locatedFormulaCrop.id, block.id)
+    await h.state.reopenLocatedFormulaCrop()
+    assert.deepEqual(h.cropReads[1].scope, h.cropReads[0].scope)
+    await h.state.cancelFormulaCrop()
+    assert.equal(h.state.readerTab, 'doc')
+    h.state.switchReaderTab('extraction')
+    await flush()
+    const accepted = h.state.visibleExtractionRows.find(row => row.id === block.id)
+    assert.equal(accepted.needsReview, false)
+    await h.state.openReviewSource(accepted)
+    assert.deepEqual(h.cropReads[2].scope, h.cropReads[0].scope)
+    assert.deepEqual(h.writes, [])
+  } finally { await h.close() }
+})
+
 test('retrieval publication requires its separate confirmation and rejects version changes during review', async () => {
   const confirm = deferred()
   const h = await harness({ }, { confirm: () => confirm.promise })
@@ -1419,13 +1771,15 @@ test('unpreserved published formulas use the existing pending list and retain in
   const formula = { page: 2, blockId: 'old-formula', latex: 'x+1', rect: [10, 20, 60, 40], canUsePublished: true, canBulkRetain: true }
   const conflict = { ...formula, blockId: 'conflict', canBulkRetain: false }
   const basis = versionedMarkdown()
+  const published = versionedMarkdown('published', { pages: [{ ...basis.pages[0],
+    blocks: [formula, conflict].map(item => ({ id: item.blockId, type: 'formula', rect: item.rect, latex: item.latex })) }] })
   const draft = { ...basis, retrievalReview: { ...basis.retrievalReview, publishedArtifactRevision: 'c'.repeat(64), unpreservedFormulas: [formula, conflict] } }
   const updated = { ...draft, artifactRevision: 'd'.repeat(64), retrievalReview: { ...draft.retrievalReview,
     candidateArtifactRevision: 'd'.repeat(64), canPublish: true, unpreservedFormulas: [] } }
   let selectedDraft = draft
   try {
     h.setMarkdownLoader(async () => selectedDraft)
-    h.setExtractionLoader(async () => ({ ...versionedMarkdown('published'), pendingUpgrade: true, scanCandidate: selectedDraft }))
+    h.setExtractionLoader(async () => ({ ...published, pendingUpgrade: true, scanCandidate: selectedDraft }))
     await h.state.openReader({ id: 41, ext: 'pdf' })
     h.state.switchReaderTab('text')
     await h.state.ensureMarkdown()
@@ -1488,7 +1842,7 @@ test('formula markers already covered by the same current code are reviewed once
     assert.equal(h.state.markdownUnpreservedCount, 1)
     await h.state.openPublicationFormulaReview()
     assert.equal(h.state.candidateReviewCount, 1)
-    assert.equal(h.state.bulkPublicationFormulaCount, 0)
+    assert.deepEqual(h.state.filteredFormulaChoices, { published: [], candidate: [] })
     assert.deepEqual(h.state.visibleExtractionRows.map(row => row.publicationFormula), [markers[0]])
     await h.state.resolvePublicationFormula(markers[0], 'published')
     await h.state.recognizePublicationFormula(markers[0], 'vision')
@@ -1561,14 +1915,17 @@ test('excluding old formula markers confirms the group, pins both revisions and 
   } finally { await h.close() }
 })
 
-test('bulk retention follows only the recoverable scope and a conflicting recognized formula requires its own confirmation', async () => {
-  const h = await harness({}, { retainPublishedFormula: async () => ({ retained: 2 }) })
+test('both filtered formula choices span every page, retain only eligible matches and pin both revisions', async () => {
+  const h = await harness()
   const basis = versionedMarkdown()
-  const formulas = [
-    { page: 2, blockId: 'a', latex: 'x+1', canUsePublished: true, canBulkRetain: true },
-    { page: 2, blockId: 'b', latex: 'x+2', canUsePublished: true, canBulkRetain: true },
-    { page: 2, blockId: 'c', latex: 'x-1', candidateBlockId: 'current-c', candidateLatex: 'x+1', canUsePublished: true, canBulkRetain: false },
-  ]
+  const formulas = Array.from({ length: 26 }, (_, i) => ({
+    page: i % 2 + 1, blockId: 'old-' + i, latex: 'x+' + i, canUsePublished: true, canBulkRetain: true, confidence: 0.85,
+  }))
+  Object.assign(formulas[21], { page: 2, candidateBlockId: 'same-id', candidateLatex: 'y+2', canUseCandidate: true, canBulkRetain: false })
+  formulas[22].confidence = 0.9
+  formulas[23].latex = 'z+2'
+  formulas[24].latex = 'x+{'
+  formulas[25].coveringContent = { blockId: 'code', groupKey: 'code-cover', text: 'x+1' }
   try {
     const draft = { ...basis, retrievalReview: { ...basis.retrievalReview,
       publishedArtifactRevision: 'c'.repeat(64), unpreservedFormulas: formulas } }
@@ -1578,15 +1935,47 @@ test('bulk retention follows only the recoverable scope and a conflicting recogn
     await h.state.ensureExtraction()
     assert.equal(h.state.reviewVersion, 'candidate')
     assert.equal(h.markdownCalls.length, 0)
-    await h.state.retainPublishedFormula()
-    assert.match(h.prompts[0][0], /2 条/)
-    assert.deepEqual(h.writes, [{ action: 'retainPublishedFormula', id: 41, data: {
-      allRecoverable: true, sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64), publishedArtifactRevision: 'c'.repeat(64),
-    } }])
-    await h.state.resolvePublicationFormula(formulas[2], 'published')
-    assert.equal(h.prompts[1][1], '用已发布公式替换当前公式')
-    assert.equal(h.writes[1].data.blockId, 'c')
-    assert.equal(h.writes[1].data.allRecoverable, undefined)
+    h.state.blockFilter = 'all'
+    assert.equal(h.state.matchingExtractionRows.length, 26)
+    assert.equal(h.state.matchingExtractionRows.some(row => row.id === 'same-id'), false)
+    h.state.resultFilters = { type: 'formula', keyword: 'x+', minConfidence: 85, maxConfidence: 85 }
+    assert.equal(h.state.filteredFormulaChoices.published.length, 22)
+    assert.equal(h.state.visibleExtractionRows.length, 20)
+    const scope = { sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64), publishedArtifactRevision: 'c'.repeat(64) }
+    await h.state.resolveFilteredFormulas('published')
+    assert.match(h.prompts[0][0], /22 项.*1 项会替换当前公式或文本/)
+    assert.deepEqual(h.writes[0], { action: 'resolvePublishedFormulas', id: 41, data: {
+      ...scope, choice: 'published', blocks: formulas.slice(0, 22).map(({ page, blockId }) => ({ page, blockId })),
+    } })
+    h.state.blockFilter = 'rejected'
+    await h.state.resolveFilteredFormulas('candidate')
+    assert.deepEqual(h.writes[1], { action: 'resolvePublishedFormulas', id: 41, data: {
+      ...scope, choice: 'candidate', blocks: [{ page: 2, blockId: 'old-21' }],
+    } })
+    h.state.blockFilter = 'indexed'
+    await h.state.resolveFilteredFormulas('candidate')
+    assert.equal(h.writes.length, 2)
+  } finally { await h.close() }
+})
+
+test('changing the filter while confirming a bulk formula choice does not save the former selection', async () => {
+  const confirmation = deferred()
+  const h = await harness({}, { confirm: () => confirmation.promise })
+  try {
+    const basis = versionedMarkdown()
+    const formulas = [{ page: 2, blockId: 'old', latex: 'x+2', canUsePublished: true }]
+    const draft = { ...basis, retrievalReview: { ...basis.retrievalReview,
+      publishedArtifactRevision: 'c'.repeat(64), unpreservedFormulas: formulas } }
+    h.setExtractionLoader(async () => ({ ...versionedMarkdown('published'), pendingUpgrade: true, scanCandidate: draft }))
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    await h.state.openPublicationFormulaReview()
+    const request = h.state.resolveFilteredFormulas('published')
+    await flush()
+    assert.equal(h.prompts.length, 1)
+    h.state.resultFilters = { type: 'code' }
+    confirmation.resolve()
+    await request
+    assert.deepEqual(h.writes, [])
   } finally { await h.close() }
 })
 
@@ -1603,7 +1992,7 @@ test('keeping both formulas is a confirmed individual action pinned to both revi
     await h.state.openReader({ id: 41, ext: 'pdf' })
     await h.state.openPublicationFormulaReview()
     await h.state.resolvePublicationFormula(overlap, 'published')
-    await h.state.retainPublishedFormula()
+    await h.state.resolveFilteredFormulas('published')
     assert.deepEqual(h.prompts, [])
     const pending = h.state.retainPublishedFormula(overlap)
     await flush()
@@ -1651,6 +2040,29 @@ test('choosing the current formula and confirming mixed recognition use independ
       { action: 'resolvePublishedFormula', id: 41, data: { ...scope, choice: 'candidate' } },
     ])
     assert.equal(h.markdownCalls.length, 0)
+  } finally { await h.close() }
+})
+
+test('published formula review saves literal code and language for either manual or recognition correction', async () => {
+  const h = await harness()
+  const basis = versionedMarkdown()
+  const formula = { page: 2, blockId: 'old-code', latex: 's=1', rect: [10, 20, 60, 40], canRecognize: true }
+  const draft = { contentType: 'code', content: 'value = pattern.sub(r"\\d+", " ", value).strip()', language: 'python' }
+  try {
+    h.setExtractionLoader(async () => ({ ...versionedMarkdown('published'), pendingUpgrade: true, scanCandidate: {
+      ...basis, retrievalReview: { ...basis.retrievalReview, publishedArtifactRevision: 'c'.repeat(64), unpreservedFormulas: [formula] },
+    } }))
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    await h.state.openPublicationFormulaReview()
+    await h.state.resolvePublicationFormula(formula, 'code', { contentType: 'formula', content: 'x=1' })
+    await h.state.resolvePublicationFormula(formula, 'code', draft)
+    await h.state.resolvePublicationFormula(formula, 'recognized', draft)
+    assert.deepEqual(h.writes, ['code', 'recognized'].map(choice => ({
+      action: 'resolvePublishedFormula', id: 41, data: {
+        sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64), publishedArtifactRevision: 'c'.repeat(64),
+        page: 2, blockId: 'old-code', choice, ...draft,
+      },
+    })))
   } finally { await h.close() }
 })
 
@@ -1885,6 +2297,74 @@ test('direct review shows published pending blocks when the newer scan has no re
   } finally { await h.close() }
 })
 
+test('EPUB single-image and batch recognition share verified image evidence for pending text and code', async () => {
+  const hash = 'd'.repeat(64), src = `assets/${hash}.png`
+  const parent = id => ({ id, page: 2, type: 'figure', src, quality: 'non_text' })
+  const marker = (id, type) => ({
+    id: id + '-local-scan', page: 2, type, src, quality: type === 'code' ? 'local_scan_review' : 'accepted', indexed: type === 'para',
+    cleanText: type === 'code' ? 'run();' : '合成图片文字', presentation: { sourceRef: `local-scan:epub-image-v1:${src}` },
+    latexMessage: '合成扫描；结果：needs_review；尝试次数：1',
+  })
+  const artifact = versionedMarkdown('published', {
+    pages: [{ page: 2, coordinateUnit: 'chapter', blocks: [
+      parent('text'), marker('text', 'para'), parent('code'), marker('code', 'code'), marker('missing-parent', 'code'),
+      parent('duplicate'), marker('duplicate', 'code'), { id: 'duplicate', type: 'heading', cleanText: '重复标识' },
+      parent('done'), { ...marker('done', 'para'), latexMessage: '合成扫描；结果：needs_review；已人工核对' },
+    ] }], assets: [{ name: src, sha256: hash, bytes: 80, mediaType: 'image/png' }],
+  })
+  const h = await harness({}, {
+    basicOcrAvailable: true, multimodalCapability: { available: true },
+    recognizeExtractionBlock: (_id, request) => ({ content: '合成候选', contentType: request.blockId.startsWith('code') ? 'code' : 'text', method: request.method }),
+  })
+  try {
+    h.setExtractionLoader(async () => artifact)
+    await h.state.openReader({ id: 41, ext: 'epub', size: 125 * 1024 * 1024 })
+    h.state.switchReaderTab('extraction')
+    await h.state.ensureExtraction()
+    await flush()
+    assert.equal(h.state.batchScope.version, 'published')
+    assert.deepEqual(h.state.filteredRecognizableRows.map(row => row.id), ['text-local-scan', 'code-local-scan'])
+    const help = await renderReportHelp(h.state)
+    assert.match(help, /图片文字与代码/)
+    assert.match(help, /排除识别文字/)
+    assert.doesNotMatch(help, /公式核对|采用当前公式/)
+    const imageOcr = () => h.state.imageRecognitionMethods.find(option => option.value === 'ocr')
+    assert.equal(imageOcr().label, '文字 OCR', 'older services can omit the endpoint location')
+    const caps = h.state.extractionCaps
+    for (const localEndpoint of [true, false]) {
+      h.state.extractionCaps = { ...caps, localEndpoint }
+      assert.deepEqual(imageOcr(), { value: 'ocr', available: true, localEndpoint, label: localEndpoint ? '本地 OCR' : '文字 OCR' })
+      assert.deepEqual(h.state.imageRecognitionMethods.filter(option => option.value !== 'ocr'), h.state.reviewRecognitionMethods.filter(option => option.value !== 'ocr'))
+    }
+    for (const [name, type, method] of [['text', 'text', 'ocr'], ['code', 'code', 'vision']]) {
+      const row = h.state.visibleExtractionRows.find(block => block.id === name + '-local-scan')
+      const evidence = h.state.visibleReviewEvidence.get(row.key)
+      assert.deepEqual(evidence.urls, [`/api/files/41/extracted-assets/${hash}.png?sourceRevision=${artifact.sourceSha256}`])
+      assert.equal(evidence.formulaCrop, '')
+      assert(evidence.recognitionKey)
+      assert.equal((await h.state.recognizeExtractionItem(row, method)).contentType, type)
+      assert.deepEqual(h.writes.at(-1), { action: 'recognizeExtractionBlock', id: 41, data: {
+        page: 2, blockId: row.id, version: 'published', sourceRevision: artifact.sourceSha256, artifactRevision: artifact.artifactRevision, method,
+      } })
+      assert.equal(await h.state.recognizeExtractionItem(row, 'deepseek_ocr'), null)
+    }
+    for (const id of ['missing-parent-local-scan', 'duplicate-local-scan', 'done-local-scan']) {
+      assert.equal(await h.state.recognizeExtractionItem(h.state.extractionRows.find(row => row.id === id), 'ocr'), null)
+    }
+    assert.equal(h.writes.filter(call => call.action === 'recognizeExtractionBlock').length, 2)
+    assert.equal(h.writes.filter(call => call.action === 'reviewExtractionBlock').length, 0)
+    const chapter = artifact.pages[0]
+    h.setExtractionLoader(() => ({ ...artifact, pages: [{ ...chapter, blocks: [...chapter.blocks,
+      { id: 'formula', type: 'formula', latex: 'x^2', indexed: true, quality: 'accepted' },
+    ] }] }))
+    await h.state.ensureExtraction(true)
+    const mixedHelp = await renderReportHelp(h.state)
+    assert.match(mixedHelp, /图片文字与代码/)
+    assert.match(mixedHelp, /公式核对/)
+    assert.equal((mixedHelp.match(/aria-label="结构化内容块核对说明"/g) || []).length, 1)
+  } finally { await h.close() }
+})
+
 test('single-block recognition pins the opened artifact version and never saves the proposed content', async () => {
   const revision = 'a'.repeat(64), artifactRevision = 'b'.repeat(64)
   const candidate = { status: 'partial', sourceSha256: revision, artifactRevision, report: { totalPages: 2 },
@@ -1918,6 +2398,125 @@ test('single-block recognition pins the opened artifact version and never saves 
     assert.equal(h.state.extractionRows[0].cleanText, '合成旧识别')
     assert.equal(h.state.reviewOperation, null)
     assert.deepEqual(h.writes.filter(call => call.action === 'reviewExtractionBlock'), [])
+  } finally { await h.close() }
+})
+
+test('EPUB filtered actions span every matching page and confirm only the checked selection and current job', async () => {
+  const hash = 'd'.repeat(64), src = 'assets/' + hash + '.png'
+  const page = (page, start, end) => ({ page, coordinateUnit: 'chapter', blocks: Array.from({ length: end - start }, (_, n) => {
+    const i = n + start, id = 'sample-' + i
+    const code = i < 25
+    return [{ id, type: 'figure', src, quality: 'non_text' }, { id: id + '-local-scan', type: code ? 'code' : 'para',
+      src, cleanText: code ? 'verify(' + i + ');' : '合成段落', confidence: i === 24 ? null : .84918,
+      quality: code ? 'local_scan_review' : 'accepted', indexed: !code,
+      latexMessage: '合成扫描；结果：needs_review；尝试次数：1', presentation: { sourceRef: 'local-scan:epub-image-v1:' + src } }]
+  }).flat() })
+  let artifact = versionedMarkdown('published', { assets: [{ name: src, sha256: hash, bytes: 80, mediaType: 'image/png' }],
+    pages: [page(1, 0, 12), page(2, 12, 26)] })
+  let job = null
+  const h = await harness({}, {
+    basicOcrAvailable: true, blockRecognitionJob: () => job,
+    startBlockRecognitionJob: (_, data) => (job = { id: 'filtered-epub', method: data.method, explicitSelection: true,
+      status: 'completed', done: 24, ready: 23, failed: 1, skipped: 0, total: data.blocks.length }),
+    previewBulk: (_, data) => ({ ...data, confirmable: data.blocks.length - 1, recognized: data.recognitionJobId ? data.blocks.length - 1 : 0,
+      skipped: [{ ...data.blocks.at(-1), reason: '需单项核对' }] }),
+    confirmBulk: (_, data) => {
+      const ids = new Set(data.blocks.slice(0, -1).map(ref => ref.blockId))
+      artifact = { ...artifact, artifactRevision: 'f'.repeat(64), pages: artifact.pages.map(page => ({ ...page,
+        blocks: page.blocks.map(block => ids.has(block.id) ? { ...block, indexed: true, latexMessage: '已人工核对' } : block) })) }
+      return { confirmed: 22, recognized: 22, skipped: [{ ...data.blocks.at(-1), reason: '候选已失效' }] }
+    },
+  })
+  try {
+    h.setExtractionLoader(() => artifact)
+    await h.state.openReader({ id: 71, ext: 'epub' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    h.state.blockFilter = 'rejected'
+    h.state.resultFilters = { type: 'code', keyword: 'VERIFY', minConfidence: 85, maxConfidence: 85, unknownOnly: false }
+    await flush()
+    const refs = h.state.filteredRecognizableRows.map(row => ({ page: row.page, blockId: row.id }))
+    assert.equal(refs.length, 24)
+    assert.equal(h.state.visibleExtractionRows.length, 20)
+    await h.state.changeExtractionPage(2)
+    assert.equal(h.state.visibleExtractionRows.length, 4)
+    h.state.batchMethod = 'ocr'
+    await h.state.controlBatchRecognition('start')
+    await flush()
+    const start = h.writes.find(call => call.action === 'startBlockRecognitionJob')
+    assert.deepEqual(start.data.blocks, refs)
+    assert.equal(h.state.resultFilters.keyword, 'VERIFY')
+    assert.equal(h.state.blockPage, 2)
+    await new Promise(resolve => setTimeout(resolve, 260))
+    assert.equal(h.state.bulkCheck.recognized, 23)
+    assert.deepEqual(h.state.bulkCheck.reasons, [{ reason: '需单项核对', count: 1 }])
+    assert.equal(h.state.bulkConfirmReady, true)
+    assert.equal(h.bulkChecks.at(-1).data.recognitionJobId, 'filtered-epub')
+    assert.ok(h.recognitionResultCalls.every(call => call.data.blocks.length <= 20))
+    await h.state.confirmFilteredResults()
+    await flush()
+    const write = h.writes.find(call => call.action === 'confirmExtractionBlocks')
+    assert.deepEqual(write.data, { version: 'published', sourceRevision: start.data.sourceRevision, artifactRevision: start.data.artifactRevision,
+      recognitionJobId: 'filtered-epub', blocks: refs.slice(0, -1) })
+    assert.deepEqual(h.state.bulkNotice, { confirmed: 22, recognized: 22, skipped: 2,
+      reasons: [{ reason: '需单项核对', count: 1 }, { reason: '候选已失效', count: 1 }] })
+    assert.equal(h.state.blockPage, 1)
+    assert.deepEqual(h.state.matchingExtractionRows.map(row => row.id), ['sample-22-local-scan', 'sample-23-local-scan'])
+    h.state.resultFilters = { ...h.state.resultFilters, minConfidence: 99, maxConfidence: 1 }
+    await flush()
+    assert.equal(h.state.invalidResultRange, true)
+    assert.deepEqual(h.state.matchingExtractionRows, [])
+    assert.equal(h.state.canStartBatch, false)
+    assert.equal(h.state.bulkConfirmReady, false)
+    h.state.resultFilters = { ...h.state.resultFilters, unknownOnly: true }
+    assert.equal(h.state.invalidResultRange, false)
+    assert.deepEqual(h.state.matchingExtractionRows.map(row => row.id), ['sample-24-local-scan'])
+    await h.state.showExtractionReview('sample-24-local-scan', 2)
+    assert.equal(h.state.resultFilters.unknownOnly, true)
+    await h.state.showExtractionReview('sample-25-local-scan', 2)
+    assert.equal(h.state.hasResultFilters, false, 'an explicit link to a hidden row clears conflicting filters')
+    assert.ok(h.state.visibleExtractionRows.some(row => row.id === 'sample-25-local-scan'))
+  } finally { await h.close() }
+})
+
+test('bulk preflight ignores aborted results after a Word keyword change and blocks stale or failed verification', async () => {
+  const obsolete = deferred(), blocks = ['甲', '乙'].map((cleanText, i) => ({ id: 'word-' + i, type: 'para', indexed: false, cleanText }))
+  const artifact = versionedMarkdown('published', { pages: [{ page: 1, coordinateUnit: 'paragraph', blocks }] })
+  let fail = false
+  const h = await harness({}, { previewBulk: (_, data) => {
+    if (data.blocks.length === 2) return obsolete.promise
+    if (fail) throw Error('合成版本失效')
+    return { ...data, confirmable: 1, recognized: 0, skipped: [] }
+  } })
+  try {
+    h.setExtractionLoader(() => artifact)
+    await h.state.openReader({ id: 72, ext: 'docx' })
+    h.state.switchReaderTab('extraction')
+    await flush()
+    h.state.blockFilter = 'rejected'
+    await new Promise(resolve => setTimeout(resolve, 260))
+    assert.equal(h.bulkChecks.length, 1)
+    assert.equal(h.state.filteredRecognizableRows.length, 0)
+    h.state.resultFilters = { ...h.state.resultFilters, keyword: '甲' }
+    await flush()
+    assert.equal(h.bulkChecks[0].signal.aborted, true)
+    obsolete.resolve({ version: 'published', artifactRevision: artifact.artifactRevision, confirmable: 2 })
+    await flush()
+    assert.equal(h.state.bulkConfirmReady, false)
+    await new Promise(resolve => setTimeout(resolve, 260))
+    assert.equal(h.state.bulkCheck.confirmable, 1)
+    assert.deepEqual(h.bulkChecks.at(-1).data.blocks, [{ page: 1, blockId: 'word-0' }])
+    fail = true
+    h.state.resultFilters = { ...h.state.resultFilters, keyword: '乙' }
+    await new Promise(resolve => setTimeout(resolve, 260))
+    assert.match(h.state.bulkCheckError, /版本失效/)
+    await h.state.confirmFilteredResults()
+    assert.equal(h.state.bulkConfirmReady, false)
+    assert.equal(h.writes.some(item => item.action === 'confirmExtractionBlocks'), false)
+    for (const skipped of [[], [{ page: 99, blockId: 'foreign' }], [blocks[0], blocks[0]]]) {
+      assert.throws(() => h.state.verifiedBulkPreview('scope', h.bulkChecks[0].data,
+        { ...h.bulkChecks[0].data, confirmable: 1, recognized: 1, skipped }), /无法核实/)
+    }
   } finally { await h.close() }
 })
 
@@ -1967,7 +2566,8 @@ test('batch recognition scopes the job to the report, stages only visible result
     await flush()
     assert.equal(h.state.reviewBlocksDisabled, false)
     assert.deepEqual(h.writes.filter(call => call.action !== 'text'), [
-      { action: 'startBlockRecognitionJob', id, data: { ...scope, artifactRevision, method: 'deepseek_ocr' } },
+      { action: 'startBlockRecognitionJob', id, data: { ...scope, artifactRevision, method: 'deepseek_ocr',
+        blocks: blocks.slice(1).map(block => ({ page: 2, blockId: block.id })) } },
       { action: 'stopBlockRecognitionJob', id, data: scope },
     ])
     assert.equal(h.recognitionResultCalls.at(-1).data.blocks.length, 19)
@@ -2050,7 +2650,7 @@ test('batch formula confirmation refreshes the candidate report and keeps the cu
     await flush()
     assert.deepEqual(h.extractionCalls, [id, id], 'repeated terminal polls do not reload the report')
     assert.equal(h.writes.length, 0)
-    assert.match(source, /返回公式且两次 LaTeX 一致并通过校验时，会自动确认/)
+    assert.match(source, /每项生成候选，确认后收录/)
     assert.match(source, /自动确认 {{ batchJob\.confirmed }} 块/)
     assert.match(source, /生成待核对结果 {{ batchJob\.ready }} 块/)
   } finally { await h.close() }
@@ -2283,15 +2883,38 @@ test('a persisted review with a failed report reload does not allow a second wri
   } finally { await h.close() }
 })
 
-test('migration starts only on demand and a second click cannot create a duplicate background task', async () => {
-  const h = await harness()
+test('batch update sends only the files selected when opening the recognition options', async () => {
+  const h = await harness({}, { deepSeekOcrCapability: { available: true, official: true } })
   try {
-    assert.equal(h.writes.some(call => call.action === 'migrateMarkdown'), false)
+    await h.state.startMarkdownMigration()
+    h.state.openMarkdownMigration()
+    assert.equal(h.state.migrationOptionsOpen, false)
+    h.setResult({ list: [
+      { id: 11, originName: '合成资料一.pdf', ext: 'pdf' },
+      { id: 12, originName: '合成资料二.png', ext: 'png' },
+      { id: 13, originName: '合成未选资料.pdf', ext: 'pdf' },
+    ], total: 3 })
+    await h.state.load()
+    const rows = h.state.explorerRows
+    h.state.onSelectionChange(rows.filter(row => row.__explorerKey !== 'file:13'))
+    h.state.openMarkdownMigration()
+    await flush()
+    assert.equal(h.state.migrationOptionsOpen, true)
+    assert.equal(h.state.migrationMethod, 'ocr')
+    assert.deepEqual(h.state.migrationTargets.map(file => file.id), [11, 12])
+    assert.deepEqual(h.writes, [])
+    h.state.migrationMethod = 'vision'
+    await h.state.startMarkdownMigration()
+    assert.equal(h.state.migrationMethodAvailable, false)
+    assert.deepEqual(h.writes, [])
     const pending = deferred()
     h.setMigrationLoader(() => pending.promise)
+    h.state.onSelectionChange(rows.filter(row => row.__explorerKey === 'file:13'))
+    h.state.migrationMethod = 'deepseek_ocr'
     await h.state.startMarkdownMigration()
     await h.state.startMarkdownMigration()
-    assert.equal(h.writes.filter(call => call.action === 'migrateMarkdown').length, 1)
+    assert.deepEqual(h.writes, [{ action: 'migrateMarkdown', method: 'deepseek_ocr', fileIds: [11, 12] }])
+    assert.equal(h.state.migrationOptionsOpen, false)
     assert.equal(h.state.migrationBusy, true)
     pending.resolve({ id: 'migration-job-1', status: 'completed', done: 2, total: 2, failed: 0 })
     await flush()
@@ -2300,24 +2923,127 @@ test('migration starts only on demand and a second click cannot create a duplica
   } finally { await h.close() }
 })
 
-test('continuing media processing never forces already reliable regions to be recognized again', async () => {
-  const h = await harness()
+test('resetting a paused scan requires explicit confirmation, clears earlier results and returns to manual scanning', async () => {
+  const confirm = deferred(), token = 'b'.repeat(64), empty = { status: 'not_processed', pages: [] }
+  const file = { id: 41, originName: '合成扫描.pdf', ext: 'pdf', readPage: 6 }
+  let report = { ...syntheticExtraction(), resetRevision: token, pendingUpgrade: true, scanCandidate: versionedMarkdown() }
+  const h = await harness({}, { confirm: () => confirm.promise, detail: () => file,
+    resetScanResults: () => { report = empty; return { reset: true } } })
   try {
-    h.setExtractionLoader(async () => ({ ...syntheticExtraction(), pages: [{ page: 1, blocks: [
-      { id: 'reliable-formula', type: 'formula', quality: 'recognized', latexStatus: 'recognized', indexed: true, latex: 'x_1' },
-      { id: 'pending-region-13', type: 'figure', quality: 'pending', indexed: false },
-    ] }] }))
-    await h.state.openReader({ id: 41, ext: 'pdf' })
-    h.state.switchReaderTab('extraction')
+    h.setExtractionLoader(() => report)
+    await h.state.openReader(file, null, 'extraction')
     await flush()
-    assert.equal(h.state.mediaPreviouslyProcessed, true)
-    await h.state.processReaderMedia()
-    assert.deepEqual(h.writes.filter(call => call.action === 'processMedia'), [{ action: 'processMedia', id: 41, force: false }])
+    const job = { id: 'synthetic-scan-job', fileId: '41', kind: 'structure' }
+    h.state.pageJobs = { 41: { ...job, status: 'running' } }
+    assert.equal(h.state.canResetScan, false)
+    h.state.pageJobs = { 41: { ...job, status: 'paused' } }
+    assert.equal(h.state.canResetScan, true)
+    const resetting = h.state.resetScanResults()
+    await flush()
+    assert.match(h.prompts.at(-1)[0], /合成扫描\.pdf.*已发布正文.*待审核稿.*原文件和阅读位置保留/)
+    assert.equal(h.writes.length, 0)
+    confirm.resolve()
+    await resetting
+    await flush()
+    assert.deepEqual(h.writes, [{ action: 'resetScanResults', id: 41, resetRevision: token }])
+    assert.equal(h.state.readerTab, 'extraction')
+    assert.equal(h.state.reader.readPage, 6)
+    assert.equal(h.state.readerPageJob, null)
+    assert.equal(h.state.scanCandidate, null)
+    assert.equal(h.state.readerCleaningAction, '开始清洗')
+    assert.equal(h.state.canResetScan, false)
+    assert.doesNotMatch(source, /处理公式与图片/)
+  } finally { await h.close() }
+})
+
+test('cancelling reset or changing the displayed revision does not delete scan results', async () => {
+  const confirm = deferred()
+  let cancel = true
+  const h = await harness({}, { confirm: async () => { if (cancel) throw new Error('cancel'); await confirm.promise } })
+  try {
+    let report = { ...syntheticExtraction(), resetRevision: 'a'.repeat(64) }
+    h.setExtractionLoader(() => report)
+    await h.state.openReader({ id: 41, originName: '合成.pdf', ext: 'pdf' }, null, 'extraction')
+    await flush()
+    await h.state.resetScanResults()
+    cancel = false
+    const resetting = h.state.resetScanResults()
+    report = { ...report, resetRevision: 'b'.repeat(64) }
+    await h.state.ensureExtraction(true)
+    confirm.resolve()
+    await resetting
+    assert.equal(h.writes.length, 0)
+    assert.match(h.state.scanResetError, /已更新/)
+    assert.equal(h.state.canResetScan, true)
   } finally { await h.close() }
 })
 
 const linkedMediaId = '11111111-1111-4111-8111-111111111111'
 const linkedMigrationId = '22222222-2222-4222-8222-222222222222'
+
+test('EPUB image recognition uses its existing publication and local OCR from both reader actions', async () => {
+  const artifact = { status: 'ok', format: 'markdown', markdown: '合成插图', pages: [
+    { page: 1, coordinateUnit: 'chapter', blocks: [{ id: 'figure', type: 'figure', src: `assets/${'a'.repeat(64)}.png` }] },
+  ] }
+  for (const tab of ['text', 'extraction']) {
+    const h = await harness({}, { basicOcrAvailable: tab === 'text', structureCapability: { available: tab === 'extraction' } })
+    try {
+      h.setExtractionLoader(async () => artifact)
+      h.setMarkdownLoader(async () => artifact)
+      h.setMediaLoader(() => new Promise(() => {}))
+      await h.state.openReader({ id: 41, ext: 'epub' })
+      await flush()
+      assert.equal(h.writes.length, 0)
+      h.state.switchReaderTab(tab)
+      await flush()
+      assert.equal(h.state.epubScanUnavailable, '')
+      assert.equal(h.state.readerCleaningAction, '识别图片文字与代码')
+      if (tab === 'text') await h.state.processReaderMedia()
+      else await h.state.runReaderCleaning()
+      assert.deepEqual(h.writes, [{ action: 'processMedia', id: 41, force: false, localScan: true }])
+    } finally { await h.close() }
+  }
+})
+
+test('finished EPUB OCR stays complete while the reader reviews recognized images', async () => {
+  const h = await harness({}, { basicOcrAvailable: true })
+  const artifact = { status: 'ok', format: 'markdown', pages: [
+    { page: 1, coordinateUnit: 'chapter', blocks: [{ id: 'picture', type: 'figure', src: `assets/${'a'.repeat(64)}.png` }] },
+  ], localScanProgress: { requested: true, regions: 3, completed: 2, actualAttempted: 3, unattempted: 0, failed: 0, needsReview: 1 } }
+  try {
+    h.setExtractionLoader(async () => artifact)
+    h.setMarkdownLoader(async () => artifact)
+    await h.state.openReader({ id: 41, ext: 'epub' })
+    for (const tab of ['extraction', 'text']) {
+      h.state.switchReaderTab(tab)
+      await flush()
+      assert.equal(h.state.epubScanSummary, '插图识别完成 · 3 / 3 · 1 张待核对')
+      await h.state.processReaderMedia()
+    }
+    assert.deepEqual(h.writes, [])
+  } finally { await h.close() }
+})
+
+test('EPUB file jobs discovered together remain independent and an unavailable OCR service cannot be started', async () => {
+  const jobs = [41, 42].map(id => ({ id: `automatic-${id}`, fileId: String(id), kind: 'media', localScan: true, status: 'running' }))
+  const h = await harness({}, { activeCleaningJobs: () => jobs, mediaLoader: () => new Promise(() => {}) })
+  try {
+    await flush()
+    assert.deepEqual(h.mediaJobCalls, ['automatic-41', 'automatic-42'])
+    assert.deepEqual(h.state.documentJobs.map(item => item.title), ['图片文字与代码识别', '图片文字与代码识别'])
+    await h.state.openReader({ id: 41, ext: 'epub' })
+    assert.equal(h.state.mediaJob.id, 'automatic-41')
+    await h.state.openReader({ id: 42, ext: 'epub' })
+    assert.equal(h.state.mediaJob.id, 'automatic-42')
+    await h.state.openReader({ id: 43, ext: 'epub' })
+    h.state.switchReaderTab('text')
+    await flush()
+    assert.equal(h.state.mediaJob, null)
+    assert.match(h.state.epubScanUnavailable, /本地 OCR.*不可用/)
+    await h.state.processReaderMedia()
+    assert.equal(h.writes.length, 0)
+  } finally { await h.close() }
+})
 
 test('existing media and migration deep links only GET their jobs and never create processing tasks', async () => {
   const h = await harness({ read: '41', mediaJob: linkedMediaId, migrationJob: linkedMigrationId })

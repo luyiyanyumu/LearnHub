@@ -3,6 +3,7 @@ package org.dyh.learnhub.service;
 import org.dyh.learnhub.ai.ModelRouting;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayOutputStream;
@@ -35,8 +36,16 @@ public class DocumentStructureClient {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
             .version(HttpClient.Version.HTTP_1_1).followRedirects(HttpClient.Redirect.NEVER).build();
     private final ObjectMapper json = new ObjectMapper();
+    private final ModelUsageService usage;
+
     public DocumentStructureClient(OcrModelRouting routing) {
+        this(routing, null);
+    }
+
+    @Autowired
+    public DocumentStructureClient(OcrModelRouting routing, ModelUsageService usage) {
         this.routing = routing;
+        this.usage = usage;
     }
 
     private OcrModelRouting.Endpoint target() {
@@ -121,13 +130,27 @@ public class DocumentStructureClient {
     }
 
     public Result recognize(byte[] png, Duration remaining) {
-        var target = target();
+        return recognize(target(), png, remaining);
+    }
+
+    OcrModelRouting.Endpoint localTarget() {
+        var endpoint = target();
+        return endpoint != null && endpoint.isLocalSidecar("document-structure") ? endpoint : null;
+    }
+
+    Result recognize(OcrModelRouting.Endpoint target, byte[] png, Duration remaining) {
         if (target == null) throw new IllegalStateException(MISSING);
         if (png == null || png.length == 0 || png.length > 12 * 1024 * 1024)
             throw new IllegalArgumentException("结构化 OCR 图片为空或超过传输上限");
         if (remaining == null || remaining.isNegative() || remaining.isZero())
             throw new IllegalStateException("结构化 OCR 时间预算已耗尽");
-        JsonNode body = request(target, "ocr", png, remaining.compareTo(PAGE_TIMEOUT) > 0 ? PAGE_TIMEOUT : remaining);
+        JsonNode body = null;
+        try {
+            body = request(target, "ocr", png, remaining.compareTo(PAGE_TIMEOUT) > 0 ? PAGE_TIMEOUT : remaining);
+        } finally {
+            if (usage != null) usage.recordResponse("高精度版面 OCR", target.label(),
+                    target.model().isBlank() ? ENGINE : target.model(), body);
+        }
         if (!ENGINE.equals(text(body.get("engine"), 40, false))) throw invalid();
         text(body.get("version"), 100, false);
         if (!PROFILE.equals(body.path("profile").asText("")))

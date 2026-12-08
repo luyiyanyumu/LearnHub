@@ -83,6 +83,10 @@ class DocumentPreviewServiceTest {
         assertTrue(html.contains("text-decoration:underline"));
         assertTrue(html.contains("<table><tbody><tr><td>"), html);
         assertTrue(html.contains("data:image/png;base64,"), html);
+        var image = DocumentFormatAdapter.extract(path,"docx").pages().stream().flatMap(page->page.blocks().stream())
+                .filter(DocumentBlockReview::isFigure).findFirst().orElseThrow();
+        assertTrue(image.src().startsWith("word:word/document.xml#"));
+        assertTrue(html.contains("data-word-image=\"" + image.src() + "\""), html);
         assertTrue(html.indexOf("第二节") < html.indexOf("表格原文"));
         assertFalse(html.contains("<script>"));
         assertTrue(html.contains("&lt;script&gt;"));
@@ -172,6 +176,7 @@ class DocumentPreviewServiceTest {
         String html = (String) service.render(path, "docx").get("html");
         assertTrue(html.contains("data:image/png;base64,"), html);
         assertTrue(html.contains("width:35.0px"), html);
+        assertTrue(html.contains("data-word-image=\"word:word/header1.xml#"), html);
     }
 
     @Test

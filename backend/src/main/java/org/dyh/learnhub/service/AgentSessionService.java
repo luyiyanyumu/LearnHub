@@ -4,7 +4,9 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.JsonNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.dyh.learnhub.ai.AgentContentBatch;
 import org.dyh.learnhub.ai.AgentProgressDetails;
+import org.dyh.learnhub.ai.AgentService;
 import org.dyh.learnhub.entity.AgentEvent;
 import org.dyh.learnhub.entity.AgentPendingAction;
 import org.dyh.learnhub.entity.AgentSession;
@@ -17,6 +19,7 @@ import org.springframework.util.StringUtils;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -474,10 +477,16 @@ public class AgentSessionService {
                 case "rejected" -> "已取消，本项未执行";
                 default -> "执行失败，请根据会话中的说明重试";
             };
-            for (Map<String, Object> row : waiting.get(action.getId())) {
+            JsonNode sourceReceipt = sourceResult(action);
+            JsonNode receipt = sourceReceipt != null ? sourceReceipt : batchResult(action);
+            if (receipt != null && receipt.path("hint").isTextual()) detail = receipt.path("hint").asText();
+            List<Map<String, Object>> rows = waiting.get(action.getId());
+            for (Map<String, Object> row : rows) {
                 row.put("status", progressStatus);
                 row.put("detail", detail);
             }
+            if (receipt != null) rows.stream().filter(row -> action.getToolName().equals(row.get("toolName")))
+                    .findFirst().orElse(rows.getFirst()).put(sourceReceipt != null ? "sourceResult" : "batchResult", receipt);
         }
     }
 
@@ -609,6 +618,11 @@ public class AgentSessionService {
 
     /** A terminal transition cannot overwrite a concurrent approval, cancellation, or completed action. */
     public void resolveAction(Long id, String status) {
+        resolveAction(id, status, null);
+    }
+
+    /** Batch results and terminal status are saved by the same conditional update. */
+    public void resolveAction(Long id, String status, String argsJson) {
         String expected = switch (status) {
             case "approved", "failed" -> "executing";
             case "rejected" -> "pending";
@@ -617,6 +631,10 @@ public class AgentSessionService {
         AgentPendingAction a = new AgentPendingAction();
         a.setStatus(status);
         a.setResolvedAt(LocalDateTime.now());
+        if (argsJson != null) {
+            if ("rejected".equals(status)) throw new IllegalArgumentException("已取消的批次不能写入执行回执");
+            a.setArgsJson(argsJson);
+        }
         int changed = actionMapper.update(a, Wrappers.<AgentPendingAction>lambdaUpdate()
                 .eq(AgentPendingAction::getId, id).eq(AgentPendingAction::getStatus, expected));
         if (changed != 1) throw new IllegalStateException("该操作状态已变化，不能重复处理");
@@ -669,6 +687,33 @@ public class AgentSessionService {
         m.put("status", a.getStatus());
         m.put("toolName", a.getToolName());
         m.put("summary", a.getSummary());
+        if (AgentService.SOURCE_PATCH_TOOL.equals(a.getToolName())) {
+            try {
+                JsonNode args = DISPLAY_JSON.readTree(a.getArgsJson());
+                var preview = args.path("_source_preview");
+                var patch = args.path("_source_plan").path("patch");
+                if (preview instanceof com.fasterxml.jackson.databind.node.ObjectNode detail && patch.isTextual()) {
+                    m.put("preview", detail.deepCopy().set("patch", patch));
+                }
+            } catch (Exception ignored) { /* 不完整的确认记录仍可取消 */ }
+            return m;
+        }
+        if (AgentContentBatch.TOOL.equals(a.getToolName())) {
+            try {
+                JsonNode preview = DISPLAY_JSON.readTree(a.getArgsJson()).path("_batch_preview");
+                if (preview.isObject()) {
+                    m.put("preview", preview);
+                    var noteIds = new LinkedHashSet<Long>();
+                    for (JsonNode item : preview.path("items")) {
+                        JsonNode id = item.path("id");
+                        if ("note".equals(item.path("kind").asText()) && id.isIntegralNumber()
+                                && id.canConvertToLong() && id.longValue() > 0) noteIds.add(id.longValue());
+                    }
+                    m.put("noteIds", List.copyOf(noteIds));
+                }
+            } catch (Exception ignored) { /* 不完整的确认记录仍可取消 */ }
+            return m;
+        }
         boolean appCommand = "run_app_command".equals(a.getToolName());
         if (appCommand || (a.getToolName() != null && Set.of("edit_note", "update_note", "append_to_note").contains(a.getToolName()))) {
             try {
@@ -680,5 +725,24 @@ public class AgentSessionService {
             } catch (Exception ignored) { /* 旧操作或不完整参数仍可取消 */ }
         }
         return m;
+    }
+
+    public static JsonNode batchResult(AgentPendingAction action) {
+        return actionResult(action, AgentContentBatch.TOOL, "_batch_receipt");
+    }
+
+    public static JsonNode sourceResult(AgentPendingAction action) {
+        return actionResult(action, AgentService.SOURCE_PATCH_TOOL, "_source_receipt");
+    }
+
+    private static JsonNode actionResult(AgentPendingAction action, String toolName, String field) {
+        if (!toolName.equals(action.getToolName())
+                || !Set.of("approved", "failed").contains(String.valueOf(action.getStatus()))) return null;
+        try {
+            JsonNode result = DISPLAY_JSON.readTree(action.getArgsJson()).path(field);
+            return result.isObject() ? result : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 }

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.springframework.stereotype.Service;
 
@@ -90,7 +91,7 @@ public class DocumentFormulaComparison {
         }
 
         DeepSeekClient.ChatResult answer;
-        try {
+        try (var usage = ModelUsageContext.open("云端核对公式", target.label())) {
             var messages = List.of(Map.of("role", "system", "content", PROMPT),
                     Map.of("role", "user", "content", List.of(
                             Map.of("type", "text", "text", json.writeValueAsString(Map.of("candidateLaTeX", latex))),

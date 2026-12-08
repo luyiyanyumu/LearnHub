@@ -17,6 +17,7 @@ public final class DocumentBlockReview {
     static final String PUBLISHED_FORMULA_EXCLUSION = "published_formula_exclusion";
     static final String ORIGINAL = "review_original";
     private static final String INSERTED_IMAGE = "已按图片插入";
+    private static final String KEEP_LOCAL_SCAN_ORIGINAL = "已保留原图与已收录文字";
     static final String CONFIRMED = "已人工核对";
     static final String FORMULA_AGREEMENT = "已通过重新识别一致性核对";
     static final String CLOUD_FORMULA_REVIEW = "已由云端模型对照原图核对";
@@ -26,6 +27,7 @@ public final class DocumentBlockReview {
     private static final Set<String> PLACEHOLDERS = Set.of("[图片未能提取，请查看原文]", "[公式待核对]",
             "[公式待核对，请查看原文]", "（无可展示文字）");
     private static final Pattern DISPLAY_MATH = Pattern.compile("(?m)^\\$\\$([^$]*?)\\$\\$[ \\t]*$");
+    private static final Pattern CODE_FENCE = Pattern.compile("(`{3,}|~{3,})([A-Za-z0-9_+-]{0,32})[ \\t]*\\n([\\s\\S]*?)\\n\\1");
     private static final Pattern INLINE_MATH = Pattern.compile(
             "\\\\\\((?<round>(?:[^\\\\\\n]++|\\\\(?!\\))[^\\n])*+)\\\\\\)"
                     + "|\\$(?![\\s$])(?<dollar>(?:[^$\\\\\\n]++|\\\\[^\\n])*+)(?<!\\s)\\$(?![\\d$])"
@@ -73,7 +75,10 @@ public final class DocumentBlockReview {
     }
 
     static boolean hasManualDecision(Block block) {
-        return EXCLUDED.equals(block.quality()) || ORIGINAL.equals(block.quality()) || CONFIRMED.equals(block.latexMessage());
+        return EXCLUDED.equals(block.quality()) || ORIGINAL.equals(block.quality()) || CONFIRMED.equals(block.latexMessage())
+                || DocumentMediaProcessor.localScanBlock(block) && block.latexMessage() != null
+                && (block.latexMessage().endsWith("；" + CONFIRMED)
+                    || block.latexMessage().endsWith("；" + KEEP_LOCAL_SCAN_ORIGINAL));
     }
 
     static String automaticFormulaDecision(Block block) {
@@ -93,7 +98,8 @@ public final class DocumentBlockReview {
 
     static void verifyReviewable(Block block) {
         requireContentBlock(block);
-        if (isResolved(block) || block.indexed() && !"needs_review".equals(block.latexStatus()))
+        if (isResolved(block) || block.indexed() && !"needs_review".equals(block.latexStatus())
+                && !DocumentMediaProcessor.localScanNeedsReview(block))
             throw new IllegalStateException("该内容块已处理，请刷新清洗报告");
     }
 
@@ -111,6 +117,11 @@ public final class DocumentBlockReview {
     }
 
     static Block keepImage(Block block, String verifiedSource) {
+        if (DocumentMediaProcessor.localScanNeedsReview(block)) {
+            return replacement(block, block.type(), block.cleanText(), block.indexed() ? block.quality() : ORIGINAL,
+                    block.indexed(), verifiedSource, block.latex(), block.latexStatus(), KEEP_LOCAL_SCAN_ORIGINAL,
+                    block.markdown(), block.presentation());
+        }
         return replacement(block, block.type(), "", ORIGINAL, false, verifiedSource,
                 null, null, "已保留原图", null, withoutQuestion(block.presentation()));
     }
@@ -134,6 +145,32 @@ public final class DocumentBlockReview {
 
     static Block confirm(Block block, String contentType, String content, String language, String verifiedImage) {
         return confirm(block, contentType, content, language, verifiedImage, CONFIRMED);
+    }
+
+    static Block confirmSelection(Block block, DocumentBlockRecognition.Preview candidate, String verifiedImage) {
+        String type = candidate == null ? null : candidate.contentType();
+        String content = candidate == null ? null : candidate.content();
+        if (candidate != null && (!StringUtils.hasText(content) || content.length() > 32_000 || !StringUtils.hasText(type)))
+            throw new IllegalArgumentException("重新识别候选缺少可核对内容");
+        String language = null;
+        if ("code".equals(type)) {
+            var fence = CODE_FENCE.matcher(normalized(content).strip());
+            if (fence.matches()) {
+                if (!fence.group(2).isEmpty()) language = fence.group(2);
+                content = fence.group(3);
+            }
+        }
+        if ("formula".equals(block.type()) && candidate != null && !"formula".equals(type))
+            throw new IllegalArgumentException("重新识别改变了公式类型，请打开单项核对");
+        if ("formula".equals(type) || "formula".equals(block.type())) {
+            String latex = candidate == null ? block.latex() : content;
+            if (!StringUtils.hasText(latex) || latex.contains("?") || latex.contains("？"))
+                throw new IllegalArgumentException("公式缺少完整的 LaTeX，请打开单项核对");
+        }
+        var confirmed = confirm(block, type, content, language, verifiedImage);
+        if (!StringUtils.hasText(DocumentMarkdownWriter.indexMarkdown(confirmed, DocumentMarkdownWriter.contentMarkdown(confirmed))))
+            throw new IllegalArgumentException("核对后的内容没有可收录文字，请打开单项核对");
+        return confirmed;
     }
 
     static Block confirmMatchingFormula(Block block, String recognized) {
@@ -181,6 +218,8 @@ public final class DocumentBlockReview {
             throw new IllegalArgumentException("请填写按新类型核对后的内容");
         if (isFigure(block) && !"text".equals(type))
             throw new IllegalArgumentException("图片可核对图内文字、保留原图或排除");
+        if (DocumentMediaProcessor.localScanNeedsReview(block) && !("code".equals(block.type()) ? "code" : "text").equals(type))
+            throw new IllegalArgumentException("仅支持核对图片文字、保留原图或排除图片文字");
 
         String text = content == null ? savedContent(block, kind) : normalized(content);
         validateReviewContent(text);
@@ -208,7 +247,7 @@ public final class DocumentBlockReview {
                 String markup = content == null && language == null && isFencedCode(block.markdown())
                         ? block.markdown() : DocumentMarkdownWriter.fenced(text, language == null && kind.equals(type)
                                 ? fencedLanguage(block.markdown()) : language);
-                yield accepted(block, type, text, null, markup, null);
+                yield accepted(block, type, text, null, markup, DocumentMediaProcessor.localScanBlock(block) ? block.presentation() : null);
             }
             case "table" -> {
                 String markup;

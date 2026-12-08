@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
 import org.mybatis.spring.annotation.MapperScan;
+import org.dyh.learnhub.ai.ModelUsageRun;
 import org.dyh.learnhub.dto.FolderMoveRequest;
 import org.dyh.learnhub.dto.FolderRequest;
 import org.dyh.learnhub.mapper.ContentFolderMapper;
@@ -12,6 +13,7 @@ import org.dyh.learnhub.mapper.FileInfoMapper;
 import org.dyh.learnhub.mapper.NoteMapper;
 import org.dyh.learnhub.service.FolderService;
 import org.dyh.learnhub.service.EntityLinker;
+import org.dyh.learnhub.service.ModelUsageService;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -28,17 +30,22 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.utility.DockerImageName;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Connection;
 import java.lang.reflect.Modifier;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -171,9 +178,9 @@ class DatabaseMigrationTest {
         migrate(url);
         JdbcTemplate db = jdbc(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
-                Integer.class)).isEqualTo(31); // 30 application tables and Flyway history
+                Integer.class)).isEqualTo(33); // 32 application tables and Flyway history
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
+                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14");
         assertThat(cloudOcrRoute(db)).isEmpty();
         assertThat(db.queryForObject("SELECT DATA_TYPE FROM information_schema.COLUMNS "
                 + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'kb_chunk' AND COLUMN_NAME = 'chunk_text'", String.class))
@@ -192,7 +199,7 @@ class DatabaseMigrationTest {
         insertOcrMigrationProfile(db, "first-chat", "chat", "https://api.deepseek.com", "synthetic-key");
         migrate(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM note", Integer.class)).isZero();
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(11);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(14);
         assertThat(cloudOcrRoute(db)).isEmpty();
     }
 
@@ -207,7 +214,7 @@ class DatabaseMigrationTest {
         migrate(url);
         JdbcTemplate db = jdbc(url);
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
+                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14");
         assertThat(structure(url)).containsExactlyElementsOf(structure(freshUrl));
         assertThat(indexes(url)).containsExactlyElementsOf(indexes(freshUrl));
         assertThat(db.queryForObject("SELECT COUNT(*) FROM note", Integer.class)).isEqualTo(1);
@@ -225,7 +232,7 @@ class DatabaseMigrationTest {
                 Integer.class)).isEqualTo(2);
         migrate(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM note", Integer.class)).isEqualTo(1);
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(12);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(15);
     }
 
     @Test
@@ -247,7 +254,7 @@ class DatabaseMigrationTest {
 
         migrate(url);
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
+                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14");
         assertThat(db.queryForObject("SELECT purpose FROM model_profile WHERE id = 'old-chat'", String.class))
                 .isEqualTo("chat");
         assertThat(db.queryForObject("SELECT api_key FROM model_profile WHERE id = 'old-chat'", String.class))
@@ -269,7 +276,7 @@ class DatabaseMigrationTest {
         assertThat(db.queryForObject("SELECT content_hash FROM kb_index_state WHERE id = 'note:92001'", String.class))
                 .isEqualTo("original-content-hash");
         migrate(url);
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(11);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history", Integer.class)).isEqualTo(14);
     }
 
     @Test
@@ -310,7 +317,7 @@ class DatabaseMigrationTest {
         assertThat(db.queryForObject("SELECT folder_id FROM file_info WHERE id=96001", Long.class)).isEqualTo(96002);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM content_folder", Integer.class)).isEqualTo(2);
         assertThat(db.queryForList("SELECT version FROM flyway_schema_history ORDER BY installed_rank", String.class))
-                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11");
+                .containsExactly("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14");
         migrate(url);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM content_folder", Integer.class)).isEqualTo(2);
     }
@@ -624,11 +631,122 @@ class DatabaseMigrationTest {
     }
 
     @Test
+    void modelUsageUpgradeCountsConcurrentSamplesAndSurvivesCallerRollback() throws Exception {
+        String url = emptyDatabase();
+        application(url, "spring.flyway.target=12").run(context -> assertThat(context).hasNotFailed());
+        JdbcTemplate db = jdbc(url);
+        db.update("""
+                INSERT INTO model_usage_daily (usage_date, operation_name, profile_name, model_name,
+                    calls, reported_calls, prompt_reported_calls, completion_reported_calls,
+                    prompt_tokens, completion_tokens, total_tokens)
+                VALUES (?, '合成问答', '合成档案', 'Synthetic-Model', 1, 1, 1, 1, 10, 5, 15)
+                """, java.sql.Date.valueOf(LocalDate.now(ZoneId.of("Asia/Shanghai"))));
+        migrate(url);
+        var transactions = new DataSourceTransactionManager(db.getDataSource());
+        var usage = new ModelUsageService(db, transactions);
+        var previous = usage.summary(7).overview();
+        assertThat(previous.totalTokens()).isEqualTo(15);
+        assertThat(previous.pricedCalls()).isZero();
+        assertThat(previous.unpricedDeepSeekCalls()).isZero();
+        assertThat(usage.calls(7, null, null, null, null, null, null, 20).rows()).isEmpty();
+        assertThat(usage.operations(7, null, null, null, null, null, 20).rows()).isEmpty();
+
+        try (var workers = Executors.newFixedThreadPool(4)) {
+            var writes = new ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 12; i++) {
+                writes.add(workers.submit(() -> usage.record("合成问答", "合成档案", "Synthetic-Model",
+                        4L, 2L, null, true, new BigDecimal("0.00000002"))));
+            }
+            for (var write : writes) write.get(20, TimeUnit.SECONDS);
+        }
+        new TransactionTemplate(transactions).executeWithoutResult(transaction -> {
+            usage.record("合成问答", "合成档案", "Synthetic-Model", null, null, 12L, true, null);
+            transaction.setRollbackOnly();
+        });
+        usage.record("合成问答", "合成档案", "synthetic-model", null, null, null);
+
+        var summary = usage.summary(7);
+        assertThat(summary.overview()).isEqualTo(new ModelUsageService.Totals(15, 14, 13, 13, 58, 29, 99,
+                new BigDecimal("0.00000024"), 12, 1));
+        assertThat(summary.rows()).containsExactly(
+                new ModelUsageService.Row("合成问答", "Synthetic-Model", "合成档案", 14, 14, 13, 13, 58, 29, 99,
+                        new BigDecimal("0.00000024"), 12, 1),
+                new ModelUsageService.Row("合成问答", "synthetic-model", "合成档案", 1, 0, 0, 0, 0, 0, 0,
+                        new BigDecimal("0.00000000"), 0, 0));
+        assertThat(summary.daily().getLast().totals()).isEqualTo(summary.overview());
+        var calls = usage.calls(7, null, null, null, null, null, null, 100);
+        assertThat(calls.rows()).hasSize(14);
+        assertThat(calls.rows()).extracting(ModelUsageService.Call::operationId).doesNotHaveDuplicates();
+        assertThat(calls.rows().getFirst().promptTokens()).isNull();
+        assertThat(calls.rows().getFirst().costCny()).isNull();
+        assertThat(calls.rows().get(1).unpricedDeepSeek()).isTrue();
+        assertThat(calls.rows().get(1).totalTokens()).isEqualTo(12L);
+        assertThat(calls.rows().get(2).costCny()).isEqualByComparingTo("0.00000002");
+
+        // A rejected detail insert must roll back the daily increment in the same independent transaction.
+        db.execute("ALTER TABLE model_usage_call ADD CONSTRAINT chk_test_model CHECK (model_name <> 'rejected')");
+        usage.record("合成问答", "合成档案", "rejected", 1L, 2L, 3L);
+        assertThat(usage.summary(7).overview()).isEqualTo(summary.overview());
+        assertThat(usage.calls(7, null, null, null, null, null, null, 100).rows()).hasSize(14);
+    }
+
+    @Test
+    void usageOperationFiltersSelectWholeRunsAndPageByStableIds() {
+        String url = emptyDatabase();
+        migrate(url);
+        var db = jdbc(url);
+        var usage = new ModelUsageService(db, new DataSourceTransactionManager(db.getDataSource()));
+        var today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+        var older = today.minusDays(100);
+        var operationId = UUID.randomUUID();
+        try (var run = ModelUsageRun.resume(operationId, "合成任务")) {
+            usage.record("准备", "另一档案", "应用模型", 5L, 1L, null, true, new BigDecimal("0.10"));
+            db.update("UPDATE model_usage_call SET occurred_at = ? WHERE operation_id = ?", older.atTime(23, 59), operationId.toString());
+            db.update("UPDATE model_usage_daily SET usage_date = ? WHERE operation_name = '准备'", java.sql.Date.valueOf(older));
+            usage.record("抽取", "", "合成模型", 7L, 0L, null, true, BigDecimal.ZERO);
+        }
+        usage.record("抽取", "", "合成模型", 2L, 0L, null, true, new BigDecimal("0.01"));
+        var page = usage.operations(7, today, "抽取", "合成模型", "", null, 1);
+        assertThat(page.rows()).singleElement().satisfies(run -> {
+            assertThat(run.operationId()).isNotEqualTo(operationId.toString());
+            assertThat(run.operationLabel()).isEqualTo("抽取");
+            assertThat(run.totals().calls()).isEqualTo(1);
+        });
+        assertThat(page.nextBeforeId()).isNotNull();
+        try (var run = ModelUsageRun.resume(operationId, "合成任务")) {
+            usage.record("收尾", "另一档案", "其他模型", null, null, null, true, null);
+        }
+        var remaining = usage.operations(7, today, "抽取", "合成模型", "", page.nextBeforeId(), 1);
+        assertThat(remaining.rows()).singleElement().satisfies(run -> {
+            assertThat(run.operationId()).isEqualTo(operationId.toString());
+            assertThat(run.operationLabel()).isEqualTo("合成任务");
+            assertThat(run.startedAt().toLocalDate()).isEqualTo(older);
+            assertThat(run.endedAt().toLocalDate()).isEqualTo(today);
+            assertThat(run.endedAt().getOffset().getTotalSeconds()).isEqualTo(8 * 3600);
+            assertThat(run.totals()).isEqualTo(new ModelUsageService.Totals(3, 2, 2, 2, 12, 1, 13,
+                    new BigDecimal("0.10000000"), 2, 1));
+        });
+        assertThat(remaining.nextBeforeId()).isNull();
+        var children = usage.calls(7, null, null, null, null, operationId, null, 2);
+        assertThat(children.rows()).extracting(ModelUsageService.Call::operation).containsExactly("收尾", "抽取");
+        assertThat(children.rows().get(1).costCny()).isEqualByComparingTo("0");
+        assertThat(children.nextBeforeId()).isNotNull();
+        var last = usage.calls(7, null, null, null, null, operationId, children.nextBeforeId(), 2);
+        assertThat(last.rows()).singleElement().satisfies(call -> {
+            assertThat(call.operation()).isEqualTo("准备");
+            assertThat(call.occurredAt().toLocalDate()).isEqualTo(older);
+        });
+        assertThat(last.nextBeforeId()).isNull();
+        assertThat(usage.calls(7, today, null, null, "", null, null, 100).rows()).hasSize(2);
+        assertThat(usage.calls(7, today, null, null, null, null, null, 100).rows()).hasSize(3);
+    }
+
+    @Test
     void migrationSqlErrorsBlockStartupAndRemainRecordedAsFailures() {
         String url = emptyDatabase();
         application(url, "spring.flyway.locations=classpath:db/migration,classpath:db/intentional-failure")
                 .run(context -> assertThat(context).hasFailed());
-        assertThat(jdbc(url).queryForObject("SELECT success FROM flyway_schema_history WHERE version = '12'", Boolean.class))
+        assertThat(jdbc(url).queryForObject("SELECT success FROM flyway_schema_history WHERE version = '9999'", Boolean.class))
                 .isFalse();
     }
 }

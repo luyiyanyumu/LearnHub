@@ -103,7 +103,8 @@ public class CliCommandController {
             String controller = owner.getSimpleName().replaceFirst("Controller$", "");
             String baseId = kebab(controller) + "." + kebab(handler.getMethod().getName());
             for (String path : mapping.getPatternValues()) {
-                if (!path.startsWith("/api/") || path.startsWith("/api/cli/")) continue;
+                if (!path.startsWith("/api/") || path.startsWith("/api/cli/")
+                        || path.startsWith("/api/source-workspace/worker/")) continue;
                 for (RequestMethod method : mapping.getMethodsCondition().getMethods()) {
                     if (SUPPORTED_METHODS.contains(method)) routes.add(new Route(baseId, method, path, mapping, handler));
                 }

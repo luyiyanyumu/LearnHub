@@ -60,12 +60,12 @@ test('extraction read APIs preserve their contracts and uploads wait for OCR wit
     await fileApi.downloadMarkdown(41, true)
     await fileApi.processMedia(41, true)
     await fileApi.mediaJob('media-1')
-    await fileApi.migrateMarkdown()
+    await fileApi.migrateMarkdown({ method: 'vision', fileIds: [41, 42] })
     await fileApi.markdownMigration('migration-1')
     assert.deepEqual(calls.slice(4).map(call => call.url), ['/files/41/markdown', '/files/41/markdown/download', '/files/41/markdown/bundle', '/files/41/process-media', '/files/media-jobs/media-1', '/files/markdown-migrations', '/files/markdown-migrations/migration-1'])
     assert.equal(calls[5].responseType, 'blob')
     assert.deepEqual(JSON.parse(calls[7].data), { force: true })
-    assert.deepEqual(JSON.parse(calls[9].data), { force: false, processMedia: true })
+    assert.deepEqual(JSON.parse(calls[9].data), { force: false, processMedia: true, method: 'vision', fileIds: [41, 42] })
     await fileApi.processStructure(41, { resume: true })
     await fileApi.structureJob('structure-1')
     await fileApi.confirmStructureFormula(41, { blockId: 'formula-1', sourceRevision: 'a'.repeat(64), expectedLatex: 'x', latex: 'y' })
@@ -95,6 +95,9 @@ test('extraction read APIs preserve their contracts and uploads wait for OCR wit
       ['/files/structure-jobs/high%201/pause', 'post'], ['/files/structure-jobs/high%201/resume', 'post'],
       ['/files/active-cleaning-jobs', 'get'],
     ])
+    await fileApi.processMedia(41, false, true)
+    assert.equal(calls.at(-1).url, '/files/41/process-media')
+    assert.deepEqual(JSON.parse(calls.at(-1).data), { force: false, localScan: true })
   } finally { request.defaults.adapter = adapter }
 })
 

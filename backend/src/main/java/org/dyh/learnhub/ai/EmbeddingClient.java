@@ -5,7 +5,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.dyh.learnhub.entity.ModelProfile;
 import org.dyh.learnhub.service.ModelProfileService;
+import org.dyh.learnhub.service.ModelUsageService;
 import org.dyh.learnhub.service.SettingsService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.net.URI;
@@ -36,15 +38,17 @@ public class EmbeddingClient {
     private final SettingsService settingsService;
     private final ObjectMapper objectMapper;
     private final ModelProfileService profiles;
+    @Autowired(required = false)
+    private ModelUsageService modelUsage;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
     /** Immutable request configuration. The key is private and never included in toString. */
     public static final class Snapshot {
         private final boolean configured;
-        private final String model, baseUrl, provider, protocol, endpoint, apiKey, spaceFingerprint, reason;
+        private final String model, baseUrl, provider, protocol, endpoint, apiKey, spaceFingerprint, reason, profile;
 
         private Snapshot(boolean configured, String model, String baseUrl, String provider,
-                         String protocol, String endpoint, String apiKey, String fingerprint, String reason) {
+                         String protocol, String endpoint, String apiKey, String fingerprint, String reason, String profile) {
             this.configured = configured;
             this.model = model;
             this.baseUrl = baseUrl;
@@ -54,13 +58,18 @@ public class EmbeddingClient {
             this.apiKey = apiKey;
             this.spaceFingerprint = fingerprint;
             this.reason = reason;
+            this.profile = profile;
         }
 
         public static Snapshot disabled(String reason) {
-            return new Snapshot(false, "", "", "", "", "", null, "", reason);
+            return new Snapshot(false, "", "", "", "", "", null, "", reason, null);
         }
 
         public static Snapshot of(String model, String baseUrl, String provider, String apiKey) {
+            return of(model, baseUrl, provider, apiKey, null);
+        }
+
+        static Snapshot of(String model, String baseUrl, String provider, String apiKey, String profile) {
             if (model == null || model.isBlank()) throw new IllegalArgumentException("嵌入模型名不能为空");
             String kind = provider == null ? "custom" : provider.trim().toLowerCase(Locale.ROOT);
             String protocol = "ollama".equals(kind) ? "ollama" : "openai";
@@ -72,7 +81,7 @@ public class EmbeddingClient {
                 throw new IllegalArgumentException("嵌入认证信息含有无效字符");
             String fingerprint = sha256(protocol + "\n" + endpoint + "\n" + normalizedModel);
             return new Snapshot(true, normalizedModel, normalizedBase, kind, protocol, endpoint,
-                    apiKey == null || apiKey.isBlank() ? null : apiKey.trim(), fingerprint, "");
+                    apiKey == null || apiKey.isBlank() ? null : apiKey.trim(), fingerprint, "", profile);
         }
 
         public boolean configured() { return configured; }
@@ -113,7 +122,8 @@ public class EmbeddingClient {
     public Snapshot snapshotForProfile(String profileId) {
         ModelProfile profile = profiles.embeddingProfile(profileId);
         try {
-            return Snapshot.of(profile.getModel(), profile.getBaseUrl(), profile.getProvider(), profile.getApiKey());
+            String name = profile.getName() == null || profile.getName().isBlank() ? profileId : profile.getName();
+            return Snapshot.of(profile.getModel(), profile.getBaseUrl(), profile.getProvider(), profile.getApiKey(), name);
         } catch (IllegalArgumentException e) {
             return Snapshot.disabled(e.getMessage());
         }
@@ -182,14 +192,16 @@ public class EmbeddingClient {
                 .timeout(timeout).header("Content-Type", "application/json; charset=utf-8");
         if (snapshot.apiKey != null) builder.header("Authorization", "Bearer " + snapshot.apiKey);
         HttpRequest request = builder.POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8)).build();
-        try {
+        try (var usage = new ModelUsageCapture(modelUsage, "向量嵌入", snapshot.profile, snapshot.model())) {
             var response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() != 200)
                 // Bodies may echo credentials or user text. Never include them in errors.
                 throw new IllegalStateException("嵌入请求失败（HTTP " + response.statusCode()
                         + "），请检查嵌入模型、服务地址和认证配置");
             JsonNode root = objectMapper.readTree(response.body());
-            JsonNode entries = root.path("ollama".equals(snapshot.protocol) ? "embeddings" : "data");
+            boolean ollama = "ollama".equals(snapshot.protocol);
+            usage.acceptEmbedding(root, ollama);
+            JsonNode entries = root.path(ollama ? "embeddings" : "data");
             if (!entries.isArray() || entries.size() != batch.size())
                 throw new IllegalStateException("嵌入返回数量与输入数量不一致");
             float[][] ordered = new float[batch.size()][];
@@ -241,7 +253,7 @@ public class EmbeddingClient {
         Map<String, Object> result = new java.util.LinkedHashMap<>();
         result.put("model", snapshot.model());
         result.put("baseUrl", snapshot.baseUrl());
-        try {
+        try (var ignored = ModelUsageContext.open("测试模型连接")) {
             float[] vector = embedAll(snapshot, List.of("连接测试"), Duration.ofSeconds(20)).get(0);
             result.put("ok", true);
             result.put("dimension", vector.length);

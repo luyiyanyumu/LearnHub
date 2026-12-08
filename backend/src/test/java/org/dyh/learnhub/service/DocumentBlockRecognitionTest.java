@@ -82,6 +82,12 @@ class DocumentBlockRecognitionTest {
             assertEquals(new FileStorageService.BlockRecognitionRef(1, "block-23"), last.block());
             var missing = new FileStorageService.BlockRecognitionRef(1, "missing-crop");
             var duplicate = new FileStorageService.BlockRecognitionRef(1, "duplicate");
+            var selected = files.planSelectedBlockRecognition(id, "candidate", sourceRevision, revision,
+                    java.util.Set.of(plan.targets().getFirst().block(), last.block(), missing));
+            assertEquals(List.of(plan.targets().getFirst(), last), selected.targets());
+            assertEquals(1, selected.skipped());
+            assertThrows(IllegalArgumentException.class, () -> files.planSelectedBlockRecognition(id, "candidate",
+                    sourceRevision, revision, java.util.Set.of(duplicate)));
             assertEquals(Map.of(last.block(), last.fingerprint()), files.blockRecognitionFingerprints(id, "candidate",
                     sourceRevision, revision, List.of(last.block(), missing, duplicate)));
             assertThrows(IllegalArgumentException.class, () -> files.blockRecognitionFingerprints(id, "candidate",
@@ -584,11 +590,14 @@ class DocumentBlockRecognitionTest {
 
             double[] selected = {15, 17, 47, 35};
             var saved = files.saveFormulaCropRegion(id, new FileStorageService.FormulaCropRequest("candidate", sourceRevision,
-                    revision, 1, formula.id(), selected));
+                    revision, 1, formula.id(), selected, initial.cropRevision()));
             assertTrue(saved.manual());
             assertFalse(saved.possibleClipping());
             assertArrayEquals(selected, saved.rect());
             assertNotEquals(saved.cropRevision(), initial.cropRevision());
+            assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.saveFormulaCropRegion(id,
+                    new FileStorageService.FormulaCropRequest("candidate", sourceRevision, revision, 1, formula.id(),
+                            formula.rect(), initial.cropRevision())));
             assertEquals(revision, store.artifactRevision(store.readPendingScan(id, source).orElseThrow()));
             assertFalse(files.formulaCropRegion(id, new FileStorageService.FormulaCropRequest("published", sourceRevision,
                     revision, 1, formula.id(), null)).manual());
@@ -598,6 +607,9 @@ class DocumentBlockRecognitionTest {
             assertTrue(hasCropColor(preview.png(), Color.RED));
             assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class,
                     () -> files.cloudFormulaReviewEvidence(id, "candidate", sourceRevision, revision, initialTarget));
+            assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.recognizeSelectedExtractionBlock(id,
+                    new FileStorageService.BlockRecognitionRequest("candidate", sourceRevision, revision, 1, formula.id(), "vision"),
+                    initialTarget.fingerprint()));
             assertEquals(0, files.confirmCloudReviewedFormulas(id, "candidate", sourceRevision, revision,
                     Map.of(initialTarget, formula.latex())).confirmed());
             var target = files.planCloudFormulaReview(id, "candidate", sourceRevision, revision).targets().getFirst();
@@ -609,7 +621,10 @@ class DocumentBlockRecognitionTest {
 
             double[] recovered = {36, 56, 55, 68};
             files.saveFormulaCropRegion(id, new FileStorageService.FormulaCropRequest("candidate", sourceRevision,
-                    revision, 1, missing.id(), recovered));
+                    revision, 1, missing.id(), recovered, ""));
+            assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.saveFormulaCropRegion(id,
+                    new FileStorageService.FormulaCropRequest("candidate", sourceRevision, revision, 1, missing.id(),
+                            selected, "")));
             var recoveredTarget = files.planCloudFormulaReview(id, "candidate", sourceRevision, revision).targets().getLast();
             assertEquals(missing.id(), recoveredTarget.block().blockId());
             assertArrayEquals(files.extractionBlockImage(id, 1, missing.id(), sourceRevision, "candidate", revision),
@@ -692,6 +707,33 @@ class DocumentBlockRecognitionTest {
                 List.of(new DocumentStructureClient.Block("formula", "", new double[]{0, 0, 500, 100}, null, 0, List.of(), "x^2+1")), List.of()));
         assertEquals(new DocumentBlockRecognition.Preview("x^2+1", "formula", "vision"), recognition.recognize(png, pendingBlock(), "vision"));
         verifyNoInteractions(ocr, deepSeek);
+    }
+
+    @Test void interactiveEpubCodeSelectsOneExplicitProgramAndRejectsAmbiguousStructures() {
+        String asset="assets/"+"1".repeat(64)+".png";
+        var marker=new Block("p1-b5-local-scan","code","old","old",1,null,0,0,.6,"local_scan_review",false,-1,-1,0,
+                asset,null,null,"；结果：needs_review；尝试次数：1",null,-1,-1,
+                new Presentation(null,"block",null,null,null,"local-scan:"+EpubImageOcr.PROFILE+":"+asset));
+        byte[] png={9,8,7};
+        String code="    if (flag) {\n        update();\n    }";
+        var program=new DocumentStructureClient.Block("code",code,new double[]{5,5,50,30},.95,0,List.of(),"");
+        var label=new DocumentStructureClient.Block("para","Sample diagram label",new double[]{5,34,45,45},.93,0,List.of(),"");
+        when(vision.recognizePage(same(png),any())).thenReturn(
+                new DocumentStructureClient.Result(100,100,List.of(label,program),List.of()),
+                new DocumentStructureClient.Result(100,100,List.of(program,label,program),List.of()),
+                new DocumentStructureClient.Result(100,100,List.of(label),List.of()));
+        assertEquals(new DocumentBlockRecognition.Preview(code,"code","vision"),recognition.recognizeSingleCrop(png,marker,"vision"));
+        assertThrows(DocumentBlockRecognition.AmbiguousCrop.class,()->recognition.recognizeSingleCrop(png,marker,"vision"));
+        assertThrows(DocumentBlockRecognition.AmbiguousCrop.class,()->recognition.recognizeSingleCrop(png,marker,"vision"));
+        when(deepSeek.recognize(any(Path.class),eq("png"),any())).thenReturn(new DocumentDeepSeekOcrClient.Result(
+                List.of(new DocumentDeepSeekOcrClient.Page(0,"\u0060\u0060\u0060c\n"+code+"\n\u0060\u0060\u0060","stop"))));
+        assertEquals(new DocumentBlockRecognition.Preview(code,"code","deepseek_ocr"),recognition.recognizeSingleCrop(png,marker,"deepseek_ocr"));
+        // A user-selected external Tesseract service keeps its standard OCR protocol.
+        when(ocr.localTarget()).thenReturn(null);
+        when(ocr.recognize(same(png),any())).thenReturn(new DocumentOcrClient.Result("custom","1",100,100,List.of(
+                new DocumentOcrClient.Block("p","para",code,new double[]{1,1,99,99},.94,4)),List.of()));
+        assertEquals(new DocumentBlockRecognition.Preview(code,"code","ocr"),recognition.recognizeSingleCrop(png,marker,"ocr"));
+        verify(ocr,never()).recognize(any(),any(),any(),eq(true));
     }
 
     private static Block pendingBlock() {

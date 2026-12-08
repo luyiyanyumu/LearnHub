@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.springframework.stereotype.Service;
 
@@ -83,10 +84,13 @@ public class CodeAgenticSearchService {
                 long remaining = (deadline - System.nanoTime()) / 1_000_000;
                 if (remaining < 2) return limited(state, model, "已达到本次检索时间预算。");
                 state.rounds++;
-                DeepSeekClient.ChatResult reply = client.chatFull(messages, tools(), target.baseUrl(), target.apiKey(),
-                        target.model(), 2000, 0.1, "disabled", null,
-                        // The shared client may retry an engine restart once; reserve time for both attempts.
-                        Duration.ofMillis(Math.min(20000, remaining / 2)));
+                DeepSeekClient.ChatResult reply;
+                try (var usage = ModelUsageContext.open("代码智能检索", target.label())) {
+                    reply = client.chatFull(messages, tools(), target.baseUrl(), target.apiKey(),
+                            target.model(), 2000, 0.1, "disabled", null,
+                            // Reserve time for the shared client's engine retry.
+                            Duration.ofMillis(Math.min(20000, remaining / 2)));
+                }
                 if (System.nanoTime() >= deadline)
                     return limited(state, model, "已达到本次检索时间预算，已保留读取结果。");
                 if (reply == null || reply.message() == null || !reply.message().isObject()) return fallback(state, model);

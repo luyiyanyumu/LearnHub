@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.service.SettingsService;
 import org.springframework.stereotype.Service;
@@ -150,7 +151,7 @@ public class LlmListwiseReranker implements Reranker {
                 """;
         String user = "问题：" + question + "\n候选：\n" + list;
         ModelRouting.ModelTarget t = routing.forTask(ModelRouting.TASK_RERANK);
-        try {
+        try (var usage = ModelUsageContext.open("检索结果重排", t.label())) {
             JsonNode node = client.chat(List.of(
                             Map.of("role", "system", "content", system),
                             Map.of("role", "user", "content", user)),

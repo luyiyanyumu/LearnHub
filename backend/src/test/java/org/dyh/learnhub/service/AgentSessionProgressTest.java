@@ -6,6 +6,8 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.dyh.learnhub.ai.AgentContentBatch;
+import org.dyh.learnhub.ai.AgentService;
 import org.dyh.learnhub.entity.AgentEvent;
 import org.dyh.learnhub.entity.AgentPendingAction;
 import org.dyh.learnhub.mapper.AgentEventMapper;
@@ -183,6 +185,58 @@ class AgentSessionProgressTest {
         var steps = rows(sessions.messagesForDisplay("synthetic-session").get(1));
         assertEquals(List.of("completed", "completed", "completed", "error", "waiting"), steps.stream().map(row -> row.get("status")).toList());
         assertEquals("已取消，本项未执行", steps.get(2).get("detail"));
+    }
+
+    @Test void partialBatchReceiptReloadsOnItsToolRowWithoutExposingStoredPlan() throws Exception {
+        String payload = json.writeValueAsString(Map.of("progress", List.of(
+                waiting("outcome", 101L),
+                Map.of("id", "batch-tool", "kind", "tool", "status", "waiting", "title", "批量内容预览",
+                        "actionId", 101L, "toolName", AgentContentBatch.TOOL))));
+        when(events.selectList(any())).thenReturn(List.of(event("user", "合成问题"),
+                event("assistant", "合成回答"), event("progress", payload)));
+        var action = action(101L, "failed");
+        action.setToolName(AgentContentBatch.TOOL);
+        action.setArgsJson("""
+                {"_batch_plan":{"notes":[{"id":10,"content":"synthetic-hidden"}]},"_batch_receipt":{
+                 "ok":false,"hint":"已写入 1 个目标，其余改动已停止",
+                 "items":[{"kind":"note","id":10,"status":"applied"},{"kind":"document","id":20,"status":"failed"}]}}
+                """);
+        when(actions.selectBatchIds(any())).thenReturn(List.of(action));
+
+        var steps = rows(sessions.messagesForDisplay("synthetic-session").get(1));
+
+        assertEquals(List.of("error", "error"), steps.stream().map(row -> row.get("status")).toList());
+        assertFalse(steps.getFirst().containsKey("batchResult"));
+        assertEquals(AgentSessionService.batchResult(action), steps.getLast().get("batchResult"));
+        assertFalse(steps.toString().contains("synthetic-hidden"));
+    }
+
+    @Test void confirmedSourcePatchRestoresReceiptWithoutExposingWorktreePins() throws Exception {
+        String payload = json.writeValueAsString(Map.of("progress", List.of(
+                waiting("outcome", 101L), Map.of("id", "source-tool", "kind", "tool", "status", "waiting",
+                        "title", "源码补丁", "actionId", 101L, "toolName", AgentService.SOURCE_PATCH_TOOL))));
+        when(events.selectList(any())).thenReturn(List.of(event("user", "合成问题"), event("assistant", "合成回答"),
+                event("progress", payload)));
+        var action = action(101L, "approved");
+        action.setToolName(AgentService.SOURCE_PATCH_TOOL);
+        action.setArgsJson("""
+                {"_source_worker":"synthetic-worker-pin","_source_plan":{"patch":"synthetic-raw-diff"},
+                 "_source_preview":{"kind":"source_patch","files":["backend/Synthetic.java"]},
+                 "_source_receipt":{"ok":true,"hint":"已应用到本地源码工作副本","files":["backend/Synthetic.java"]}}
+                """);
+        when(actions.selectBatchIds(any())).thenReturn(List.of(action));
+
+        var steps = rows(sessions.messagesForDisplay("synthetic-session").get(1));
+
+        assertEquals("completed", steps.getLast().get("status"));
+        assertEquals("已应用到本地源码工作副本", steps.getLast().get("detail"));
+        assertEquals(AgentSessionService.sourceResult(action), steps.getLast().get("sourceResult"));
+        assertFalse(steps.getFirst().containsKey("sourceResult"));
+        assertFalse(steps.toString().contains("synthetic-raw-diff"));
+        assertFalse(steps.toString().contains("synthetic-worker-pin"));
+        var preview = json.valueToTree(AgentSessionService.actionBrief(action).get("preview"));
+        assertEquals("synthetic-raw-diff", preview.path("patch").asText());
+        assertFalse(preview.toString().contains("synthetic-worker-pin"));
     }
 
     @Test void executingAndPendingActionsRecoverAuthoritativeStatesWithoutWritingHistory() throws Exception {

@@ -147,8 +147,9 @@ async function mergeLocate(data) {
  *
  * @param {{title?:string,outline?:string,heading:string,section:string,question?:string,answer:string,mode?:'rewrite'|'insert'}} data
  */
-async function mergeSectionStream(data, onEvent, signal) {
-  return streamPost('/api/ai/note-merge-section-stream', data, onEvent, signal, true)
+async function mergeSectionStream(data, onEvent, signal, usageOperationId) {
+  return streamPost('/api/ai/note-merge-section-stream', data, onEvent, signal, true,
+    usageOperationId ? { 'X-LearnHub-Note-Merge': usageOperationId } : {})
 }
 
 /**
@@ -161,12 +162,12 @@ async function mergeSectionStream(data, onEvent, signal) {
  * @param {boolean} [wantPayload] true = 返回 `done` 事件的**整个负载**（分节融入要拿 heading/mode），
  *                               默认只返回 content 字符串（润色/整体融入只要正文）
  */
-async function streamPost(path, data, onEvent, signal, wantPayload = false) {
+async function streamPost(path, data, onEvent, signal, wantPayload = false, headers = {}) {
   let resp
   try {
     resp = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(data),
       signal,
     })
@@ -240,7 +241,7 @@ export const aiApi = {
   /** 分节融入第一步：只喂大纲，拿回目标小节编号（长笔记用；输出极小） */
   mergeLocate: (data) => mergeLocate(data),
   /** 分节融入第二步：只改写那一节（SSE；返回 {content, heading, mode}） */
-  mergeSectionStream: (data, onEvent, signal) => mergeSectionStream(data, onEvent, signal),
+  mergeSectionStream,
   /** 智能体对话：多轮工具调用与大资料分批处理，共用独立的聊天等待时间。 */
   chat: (data, signal) => request.post('/ai/chat', data, { timeout: CHAT_TIMEOUT, signal, silentError: true }),
   chatStream: (data, onEvent, signal) => postChatStream('/api/ai/chat-stream', data, onEvent, signal),
@@ -303,6 +304,9 @@ export const modelApi = {
   discoverModels: (body) => request.post('/model/discover', body, { timeout: 60000, silentError: true }),
   migrate: () => request.post('/model/profiles/migrate', {}),
   routing: () => request.get('/model/routing'),
+  usage: (days, signal) => request.get('/model/usage', { params: { days }, signal, silentError: true }),
+  usageOperations: (params, signal) => request.get('/model/usage/operations', { params, signal, silentError: true }),
+  usageCalls: (params, signal) => request.get('/model/usage/calls', { params, signal, silentError: true }),
 
   // ---- 会话（右边栏"新开/切换/删除"用）----
   sessions: (limit) => request.get('/model/sessions', { params: { limit } }),
@@ -424,13 +428,17 @@ export const fileApi = {
   text: (id) => request.get(`/files/${id}/text`),
   /** Persisted extraction evidence; fetching this report never runs OCR. */
   extraction: (id) => request.get(`/files/${id}/extraction`, { silentError: true }),
+  resetScanResults: (id, resetRevision) => request.post(`/files/${id}/reset-scan-results`, { resetRevision }, { silentError: true, timeout: 0 }),
   markdown: (id, version = 'latest') => request.get(`/files/${id}/markdown`, { params: { version }, silentError: true }),
   downloadMarkdown: (id, bundle = false, { version = 'latest', sourceRevision, artifactRevision } = {}) => request.get(`/files/${id}/markdown/${bundle ? 'bundle' : 'download'}`, { params: { version, sourceRevision, artifactRevision }, responseType: 'blob', timeout: 0 }),
   publishScan: (id, { sourceRevision, artifactRevision }) => request.post(`/files/${id}/publish-scan`, { sourceRevision, artifactRevision }, { silentError: true }),
   retainPublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/retain-published-formula`, data, { silentError: true }),
   resolvePublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/resolve-published-formula`, data, { silentError: true }),
+  resolvePublishedFormulas: (id, data) => request.post(`/files/${encodeURIComponent(id)}/resolve-published-formulas`, data, { silentError: true, timeout: 0 }),
   recognizePublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/recognize-published-formula`, data, { timeout: AI_TIMEOUT, silentError: true }),
-  processMedia: (id, force = false) => request.post(`/files/${id}/process-media`, { force }, { silentError: true, timeout: 30000 }),
+  processMedia: (id, force = false, localScan = false) => request.post(`/files/${id}/process-media`, {
+    force, ...(localScan && { localScan: true }),
+  }, { silentError: true, timeout: 30000 }),
   mediaJob: (id) => request.get(`/files/media-jobs/${encodeURIComponent(id)}`, { silentError: true }),
   processStructure: (id, { resume = false } = {}) => request.post(`/files/${encodeURIComponent(id)}/process-structure`, { resume }, { silentError: true }),
   structureJob: (id) => request.get(`/files/structure-jobs/${encodeURIComponent(id)}`, { silentError: true }),
@@ -441,6 +449,7 @@ export const fileApi = {
   resumeExtractionJob: (id, kind) => request.post(`/files/${kind === 'structure' ? 'structure' : 'extraction'}-jobs/${encodeURIComponent(id)}/resume`, null, { silentError: true }),
   confirmStructureFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/confirm-structure-formula`, data, { silentError: true }),
   reviewExtractionBlock: (id, data) => request.post(`/files/${encodeURIComponent(id)}/review-extraction-block`, data, { silentError: true }),
+  confirmExtractionBlocks: (id, data, signal) => request.post(`/files/${encodeURIComponent(id)}/confirm-extraction-blocks`, data, { signal, timeout: 0, silentError: true }),
   previewExtractionReview: (data, signal) => request.post('/files/document-extraction/review-preview', data, { signal, silentError: true }),
   recognizeExtractionBlock: (id, data) => request.post(`/files/${encodeURIComponent(id)}/recognize-extraction-block`, data, { timeout: AI_TIMEOUT, silentError: true }),
   startBlockRecognitionJob: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-jobs`, data, { silentError: true }),
@@ -448,7 +457,7 @@ export const fileApi = {
   blockRecognitionJob: (id, params) => request.get(`/files/${encodeURIComponent(id)}/block-recognition-job`, { params, silentError: true }),
   stopBlockRecognitionJob: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-job/stop`, data, { silentError: true }),
   blockRecognitionResults: (id, data) => request.post(`/files/${encodeURIComponent(id)}/block-recognition-results`, data, { silentError: true }),
-  migrateMarkdown: () => request.post('/files/markdown-migrations', { force: false, processMedia: true }, { silentError: true, timeout: 30000 }),
+  migrateMarkdown: ({ method, fileIds }) => request.post('/files/markdown-migrations', { force: false, processMedia: true, method, fileIds }, { silentError: true, timeout: 30000 }),
   markdownMigration: (id) => request.get(`/files/markdown-migrations/${encodeURIComponent(id)}`, { silentError: true }),
   extractionCaps: () => request.get('/files/document-extraction/capabilities', { silentError: true }),
   extractionPageImageUrl: (id, page = 1, sourceRevision = '') => `/api/files/${id}/extraction-page-image?page=${encodeURIComponent(page)}${sourceRevision ? `&sourceRevision=${encodeURIComponent(sourceRevision)}` : ''}`,
@@ -467,8 +476,10 @@ export const fileApi = {
     return { blob: data, status: headers['x-learnhub-formula-crop'], ...(revision ? { revision } : {}) }
   },
   sourceLocations: (id, text) => request.post(`/files/${id}/source-locations`, { text }, { silentError: true }),
-  /** 原文件阅读预览：Word 保留文档结构，Markdown 返回上传的原始源码。 */
-  originalPreview: (id) => request.get(`/files/${id}/original-preview`, { timeout: 120000 }),
+  /** EPUB 按书节取原文，首次打开时同时取目录。 */
+  originalPreview: (id, { chapter, outline, imageAnchors, signal } = {}) => request.get(`/files/${id}/original-preview`, {
+    params: { chapter, outline, imageAnchors }, signal, timeout: 120000, silentError: true,
+  }),
   /**
    * **排版还原**后的正文（阅读器「结构化 MD」页用）。
    *

@@ -3,7 +3,9 @@ import mdMath from './mdMath.js'
 import mdAnchor from './mdAnchor.js'
 import footnote from 'markdown-it-footnote'
 import { renderExtractedMath } from './extractedMath.js'
-import { approvedAssetHash, isImageWithoutRecognizedContent } from './documentExtraction.js'
+import { approvedAssetHash, isImageWithoutRecognizedContent, isLocalImageScanReviewEntry, localImageScanReviewParents, localImageScanSourceParent } from './documentExtraction.js'
+import { readerCodeContinuations } from './readerCodeContinuations.js'
+import { highlightTerminalCode } from './terminalCodeHighlight.js'
 
 const SHA = /^[a-f\d]{64}$/i
 const ASSET = /^assets\/([a-f\d]{64})\.png$/i
@@ -24,7 +26,7 @@ export function verifiedSourcePage(page, artifact = {}) {
   const number = Number(page)
   if (!Number.isSafeInteger(number) || number < 1 || !SHA.test(String(artifact.sourceSha256))) return false
   const found = Array.isArray(artifact.pages) ? artifact.pages.find(item => Number(item.page) === number) : null
-  return !!found && ['pt', 'px'].includes(found.coordinateUnit)
+  return !!found && ['pt', 'px', 'chapter'].includes(found.coordinateUnit)
     && (!artifact.report?.totalPages || number <= artifact.report.totalPages)
 }
 
@@ -41,13 +43,17 @@ function assetUrl(fileId, revision, hash) {
   return `/api/files/${fileId}/extracted-assets/${hash}.png?sourceRevision=${String(revision).toLowerCase()}`
 }
 
+function renderAssetManifest(env) {
+  const { assets } = env.artifact
+  return env.approvedAssets ??= new Set((Array.isArray(assets) ? assets : []).map(approvedAssetHash).filter(Boolean))
+}
+
 function renderAssetUrl(source, env) {
   const match = typeof source === 'string' && source.match(ASSET)
-  const { fileId, sourceSha256, assets } = env.artifact
+  const { fileId, sourceSha256 } = env.artifact
   if (!match || !/^[1-9]\d*$/.test(String(fileId)) || !SHA.test(String(sourceSha256))) return ''
-  env.approvedAssets ??= new Set((Array.isArray(assets) ? assets : []).map(approvedAssetHash).filter(Boolean))
   const hash = match[1].toLowerCase()
-  return env.approvedAssets.has(hash) ? assetUrl(fileId, sourceSha256, hash) : ''
+  return renderAssetManifest(env).has(hash) ? assetUrl(fileId, sourceSha256, hash) : ''
 }
 
 export function extractedBlockAssetUrl(block, artifact) {
@@ -70,7 +76,15 @@ function safeLink(value) {
   } catch { return '' }
 }
 
-const md = new MarkdownIt({ html: false, linkify: false, breaks: false }).use(mdMath).use(mdAnchor).use(footnote)
+const md = new MarkdownIt({
+  html: false, linkify: false, breaks: false,
+  highlight(code, language) {
+    const highlighted = highlightTerminalCode(code, language)
+    if (!highlighted) return ''
+    const label = md.utils.escapeHtml(language || highlighted.language)
+    return `<pre class="structured-terminal-code"><code class="language-${label}">${highlighted.html}</code></pre>`
+  },
+}).use(mdMath).use(mdAnchor).use(footnote)
 function math(tokens, index, options, env, display, inline = false) {
   const source = tokens[index].content
   env.formulas ??= new Map()
@@ -89,6 +103,10 @@ function math(tokens, index, options, env, display, inline = false) {
 }
 md.renderer.rules.math_inline = (tokens, index, options, env) => math(tokens, index, options, env, false)
 md.renderer.rules.math_block = (tokens, index, options, env) => math(tokens, index, options, env, true)
+const PYTHON_GENERIC_PREFIX = /(?:^|[^\w.])(?:typing\.)?(?:list|dict|tuple|set|frozenset|type|List|Dict|Tuple|Set|FrozenSet|Type|Optional|Union|Sequence|Mapping|Iterable|Iterator|Collection)$/
+const SIMPLE_PYTHON_TYPE = '(?:int|str|float|bool|bytes|bytearray|complex|object|None|Any|Self|Never|NoReturn)'
+const SIMPLE_PYTHON_TYPE_ARGS = new RegExp(`^[ \\t]*${SIMPLE_PYTHON_TYPE}(?:[ \\t]*[,|][ \\t]*${SIMPLE_PYTHON_TYPE})*[ \\t]*$`)
+
 md.inline.ruler.before('math_inline', 'structured_display_math', (state, silent) => {
   const opening = state.src.slice(state.pos, state.pos + 2)
   if (!['$$', '\\['].includes(opening)) return false
@@ -96,9 +114,14 @@ md.inline.ruler.before('math_inline', 'structured_display_math', (state, silent)
   const start = state.pos + 2
   const end = state.src.indexOf(closing, start)
   if (end <= start || end >= state.posMax) return false
+  const content = state.src.slice(start, end)
+  // Saved OCR prose may escape brackets in Python types. Let Markdown's normal
+  // escape rule consume them only for a tightly matched generic annotation.
+  if (opening === '\\[' && content.length <= 160 && SIMPLE_PYTHON_TYPE_ARGS.test(content)
+      && PYTHON_GENERIC_PREFIX.test(state.src.slice(Math.max(0, state.pos - 40), state.pos))) return false
   if (!silent) {
     const token = state.push('structured_display_math', '', 0)
-    token.content = state.src.slice(start, end)
+    token.content = content
   }
   state.pos = end + 2
   return true
@@ -283,7 +306,7 @@ md.renderer.rules.footnote_open = (tokens, index, options, env) => `<li id="lh-f
 md.renderer.rules.footnote_anchor = (tokens, index, options, env) => ` <a href="#lh-fnref-${footnoteKey(tokens, index, env, true)}" class="footnote-backref" aria-label="返回脚注引用">↩</a>`
 
 md.core.ruler.after('inline', 'structured_source_pages', state => {
-  let physicalPages
+  let sourcePages
   for (let index = 3; index < state.tokens.length - 1; index++) {
     const heading = state.tokens[index], inline = state.tokens[index + 1]
     if (heading.type !== 'heading_open' || heading.tag !== 'h6' || inline.type !== 'inline') continue
@@ -291,8 +314,8 @@ md.core.ruler.after('inline', 'structured_source_pages', state => {
     const anchor = previous?.type === 'inline' && previous.children?.flatMap(token => token.type === 'structured_inline_html' ? token.meta?.anchors || [] : []).find(id => PAGE_ANCHOR.test(id))
     const page = anchor ? anchor.slice('source-page-'.length) : ''
     if (!page) continue
-    if (!physicalPages) {
-      physicalPages = new Set()
+    if (!sourcePages) {
+      sourcePages = new Set()
       const artifact = state.env.artifact
       if (SHA.test(String(artifact.sourceSha256)) && Array.isArray(artifact.pages)) {
         const seen = new Set()
@@ -300,12 +323,12 @@ md.core.ruler.after('inline', 'structured_source_pages', state => {
           const n = Number(item.page)
           if (seen.has(n)) continue
           seen.add(n)
-          if (Number.isSafeInteger(n) && n > 0 && ['pt', 'px'].includes(item.coordinateUnit)
-              && (!artifact.report?.totalPages || n <= artifact.report.totalPages)) physicalPages.add(n)
+          if (Number.isSafeInteger(n) && n > 0 && ['pt', 'px', 'chapter'].includes(item.coordinateUnit)
+              && (!artifact.report?.totalPages || n <= artifact.report.totalPages)) sourcePages.add(n)
         }
       }
     }
-    if (!physicalPages.has(Number(page))) continue
+    if (!sourcePages.has(Number(page))) continue
     heading.attrJoin('class', 'structured-page-marker')
     const open = new state.Token('structured_page_button_open', '', 1)
     open.meta = { page, revision: state.env.artifact.sourceSha256 }
@@ -343,9 +366,20 @@ function reviewRanges(source, env) {
   if (!SHA.test(String(artifact.sourceSha256))) return []
   const imageRanges = new Map()
   const ranges = []
+  const manifest = renderAssetManifest(env)
   for (const page of Array.isArray(artifact.pages) ? artifact.pages : []) {
+    const localScanParents = localImageScanReviewParents(page, manifest)
     for (const block of Array.isArray(page.blocks) ? page.blocks : []) {
       const number = block.page || page.page
+      if (isLocalImageScanReviewEntry(block)) {
+        const parent = localScanParents.get(block)
+        if (parent && block.id.length <= 250 && renderAssetUrl(parent.src, env) && currentMarkdownRange(source, parent)
+            && parent.markdown.includes(parent.src)) {
+          const target = block.type === 'code' && currentMarkdownRange(source, block) ? block : parent
+          ranges.push({ start: target.markdownStart, end: target.markdownEnd, blockId: block.id, page: number, label: block.type === 'code' ? '图片代码' : '图片文字' })
+        }
+        continue
+      }
       const imageOnly = isImageWithoutRecognizedContent(block)
       const retained = imageOnly && renderAssetUrl(block.src, env)
       const label = retained ? '' : reviewLabel(block) || (imageOnly && ASSET.test(block.src || '') ? '原图不可用' : '')
@@ -355,7 +389,8 @@ function reviewRanges(source, env) {
       if (currentMarkdownRange(source, block)) {
         if (hasImage) for (const match of block.markdown.matchAll(/assets\/[a-f\d]{64}\.png/gi)) {
           const key = `${number}:${match[0].toLowerCase()}`
-          if (!imageRanges.has(key)) imageRanges.set(key, block)
+          // A legacy annotation with just a PNG name cannot distinguish two occurrences on one page.
+          imageRanges.set(key, imageRanges.has(key) ? null : block)
         }
         if (marksReview) ranges.push({ start: block.markdownStart, end: block.markdownEnd, blockId: block.id, page: number, label })
       } else if (marksReview && ASSET.test(block.src || '')) {
@@ -409,6 +444,99 @@ md.renderer.rules.structured_review_notice = (tokens, index, options, env) => {
   const escape = md.utils.escapeHtml
   return `<div class="structured-review-notice" data-translation-ignore>${tokens[index].meta.map(item =>
     `<button type="button" class="structured-review-button" data-review-block="${escape(item.blockId)}" data-review-page="${escape(String(item.page))}" data-source-revision="${escape(env.artifact.sourceSha256)}">待核对：${escape(item.label)}</button>`).join('')}</div>\n`
+}
+
+// At a bounded virtual-section break, parse just the saved fence across the break.
+// Its UTF-16 range is still checked against the original, unsliced Markdown.
+function remoteCodeFence(part, source) {
+  const { block } = part
+  if (block.markdownStart && source[block.markdownStart - 1] !== '\n') return null
+  const nextLine = source.indexOf('\n', block.markdownEnd)
+  if (source.slice(block.markdownEnd, nextLine < 0 ? source.length : nextLine).trim()) return null
+  const tokens = []
+  md.block.parse(block.markdown, md, {}, tokens)
+  return tokens.length === 1 && tokens[0].type === 'fence' && tokens[0].map[0] === 0 ? tokens[0] : null
+}
+
+md.core.ruler.after('structured_review_marks', 'structured_code_continuations', state => {
+  if (state.inlineMode || !state.env.codeContinuations) return
+  const { artifact } = state.env
+  const crossing = artifact.crossingCode
+  const crossingIds = new Set(crossing?.groups.map(parts => parts[0].block.presentation.groupId))
+  const groups = readerCodeContinuations(artifact.pages).filter(parts => !crossingIds.has(parts[0].block.presentation.groupId))
+  if (crossing) groups.push(...crossing.groups)
+  if (!groups.length) return
+  const lines = sourceLineOffsets(state)
+  const fences = new Map()
+  for (const token of state.tokens) {
+    if (token.type === 'fence' && token.level === 0 && token.map) fences.set(lines[token.map[0]], token)
+  }
+  const replacements = new Map()
+  const groupedReviewKeys = new Set()
+  const parentReviews = new Map()
+  for (const parts of groups) {
+    const groupId = parts[0].block.presentation.groupId
+    if (artifact.codeContinuationIds instanceof Set && !artifact.codeContinuationIds.has(groupId)) continue
+    const across = crossingIds.has(groupId)
+    const original = across ? crossing.artifact : artifact
+    const source = across ? original.markdown : state.src
+    const offset = across ? crossing.offset : 0
+    if (!parts.every(({ page, block }, index) => verifiedSourcePage(page, original) && currentMarkdownRange(source, block)
+      && (!index || block.markdownStart > parts[index - 1].block.markdownEnd))) continue
+    const local = parts.map(({ block }) => block.markdownStart >= offset && block.markdownStart < offset + state.src.length)
+    const tokens = parts.map((part, index) => local[index] ? fences.get(part.block.markdownStart - offset) : remoteCodeFence(part, source))
+    if (!tokens.every((token, index) => {
+      if (!token || !local[index]) return !!token
+      const end = parts[index].block.markdownEnd - offset
+      const fenceEnd = lines[token.map[1]] ?? state.src.length
+      return end <= fenceEnd && !state.src.slice(end, fenceEnd).trim()
+    })) continue
+    const languages = new Set(tokens.map(token => token.info.trim()).filter(Boolean))
+    if (languages.size > 1) continue
+    const merged = new state.Token('fence', tokens[0].tag, 0)
+    merged.content = tokens.map(token => token.content).join('')
+    merged.info = languages.values().next().value || ''
+    const firstLocal = local.indexOf(true)
+    const wrapper = new state.Token(firstLocal === 0 ? 'structured_continued_code' : 'structured_continued_reference', '', 0)
+    const sources = parts.map(({ page, unit, block }) => {
+      const image = unit === 'chapter' && renderAssetUrl(block.src, state.env)
+      let review = false
+      if (image && isLocalImageScanReviewEntry(block)) {
+        const originalPage = original.pages.find(item => Number(item.page) === page)
+        if (!parentReviews.has(originalPage)) parentReviews.set(originalPage, localImageScanReviewParents(originalPage, renderAssetManifest(state.env)))
+        review = parentReviews.get(originalPage).has(block)
+      }
+      if (review && firstLocal === 0) groupedReviewKeys.add(`${page}:${block.id}`)
+      return { page, unit, blockId: block.id, image, review }
+    })
+    wrapper.meta = { fence: merged, sources, groupId }
+    tokens.forEach((token, index) => { if (local[index]) replacements.set(token, index === firstLocal ? wrapper : null) })
+  }
+  if (replacements.size) state.tokens = state.tokens.flatMap(token => {
+    if (replacements.has(token)) return replacements.get(token) || []
+    if (token.type === 'structured_review_notice') {
+      token.meta = token.meta.filter(item => !groupedReviewKeys.has(`${item.page}:${item.blockId}`))
+      if (!token.meta.length) return []
+    }
+    return token
+  })
+})
+md.renderer.rules.structured_continued_reference = (tokens, index) => {
+  const { groupId, sources } = tokens[index].meta
+  return `<button type="button" class="structured-page-button" data-continued-group="${groupId}" data-continued-start="${sources[0].page}">查看完整代码</button>\n`
+}
+md.renderer.rules.structured_continued_code = (tokens, index, options, env, renderer) => {
+  const { fence, sources, groupId } = tokens[index].meta
+  const escape = md.utils.escapeHtml
+  const revision = escape(env.artifact.sourceSha256)
+  const links = sources.map(({ page, unit, blockId, image, review }, i) => {
+    const block = escape(blockId)
+    const original = sources[i - 1]?.page === page ? '' : `<button type="button" class="structured-page-button" data-code-source-page="${page}" data-code-source-block="${block}" data-source-revision="${revision}">原文第 ${page} ${unit === 'chapter' ? '节' : '页'}</button>`
+    const picture = image ? `<a href="${escape(image)}" target="_blank" rel="noopener noreferrer">第 ${i + 1} 片原图</a>` : ''
+    const check = review ? `<button type="button" class="structured-review-button" data-review-block="${block}" data-review-page="${page}" data-source-revision="${revision}">核对第 ${i + 1} 片代码</button>` : ''
+    return original + picture + check
+  }).join('')
+  return `<div id="${groupId}" tabindex="-1" class="structured-continued-code"><div class="structured-code-actions" data-translation-ignore>${links}<button type="button" class="structured-page-button" data-copy-continued-code>复制代码</button></div>${renderer.rules.fence([fence], 0, options, env, renderer)}</div>\n`
 }
 
 function standaloneImageSource(token) {
@@ -475,9 +603,44 @@ md.renderer.rules.structured_figure_open = () => '<figure class="structured-figu
 md.renderer.rules.structured_figure_question_open = () => '<figcaption class="structured-figure-question">\n'
 md.renderer.rules.structured_figure_close = () => '</figcaption>\n</figure>\n'
 
-export function renderExtractedMarkdown(markdown, artifact = {}, document = globalThis.document, { inline = false, figureQuestions = false } = {}) {
+md.core.ruler.after('structured_code_continuations', 'structured_requested_location', state => {
+  const { reviewLocation: location, artifact } = state.env
+  if (!location || state.inlineMode || !SHA.test(String(location.sourceRevision)) || !SHA.test(String(location.artifactRevision))
+    || location.sourceRevision !== artifact.sourceSha256 || location.artifactRevision !== artifact.artifactRevision
+    || !Number.isSafeInteger(location.page) || location.page < 1 || typeof location.blockId !== 'string' || !location.blockId) return
+
+  // Merged fences carry the verified identities of remote parts even at a virtual section boundary.
+  let index = state.tokens.findIndex(token => token.type === 'structured_continued_code'
+    && token.meta.sources.some(part => part.blockId === location.blockId && part.page === location.page))
+  if (index < 0) {
+    const pages = artifact.pages?.filter(page => Number(page.page) === location.page) || []
+    if (pages.length !== 1) return
+    const blocks = pages[0].blocks?.filter(block => block.id === location.blockId && Number(block.page ?? location.page) === location.page) || []
+    if (blocks.length !== 1) return
+    let block = blocks[0]
+    if (!currentMarkdownRange(state.src, block)) {
+      const parent = localImageScanSourceParent(pages[0], block, renderAssetManifest(state.env))
+      if (!parent || !currentMarkdownRange(state.src, parent) || !parent.markdown.includes(parent.src)) return
+      block = parent
+    }
+    const lines = sourceLineOffsets(state)
+    index = state.tokens.findIndex(token => {
+      if (token.level !== 0 || !token.map || token.nesting === -1 || token.hidden) return false
+      const start = lines[token.map[0]], end = lines[token.map[1]] ?? state.src.length
+      return start < block.markdownEnd && end > block.markdownStart
+        && !state.src.slice(Math.min(start, block.markdownStart), Math.max(start, block.markdownStart)).trim()
+    })
+  }
+  if (index >= 0) state.tokens.splice(index, 0, new state.Token('structured_range_marker', '', 0))
+})
+md.renderer.rules.structured_range_marker = (tokens, index, options, env) => {
+  const { sourceRevision, page, blockId } = env.reviewLocation
+  return `<span hidden data-md-range-block="${md.utils.escapeHtml(blockId)}" data-md-range-page="${page}" data-source-revision="${md.utils.escapeHtml(sourceRevision)}"></span>`
+}
+
+export function renderExtractedMarkdown(markdown, artifact = {}, document = globalThis.document, { inline = false, figureQuestions = false, codeContinuations = false, reviewLocation = null } = {}) {
   const scope = /^[A-Za-z0-9_-]{1,100}$/.test(String(artifact.renderScope || '')) ? artifact.renderScope : String(artifact.fileId || 'document').replace(/[^\w-]/g, '') || 'document'
-  const env = { artifact, document, figureQuestions, errors: new Set(), blockedImages: 0, links: [], anchorScope: scope, reviewItems: [] }
+  const env = { artifact, document, figureQuestions, codeContinuations, reviewLocation, errors: new Set(), blockedImages: 0, links: [], anchorScope: scope, reviewItems: [] }
   const html = inline ? md.renderInline(String(markdown ?? ''), env) : md.render(String(markdown ?? ''), env)
   return { html, errors: [...env.errors], blockedImages: env.blockedImages, reviewCount: env.reviewItems.length, reviewItems: env.reviewItems }
 }

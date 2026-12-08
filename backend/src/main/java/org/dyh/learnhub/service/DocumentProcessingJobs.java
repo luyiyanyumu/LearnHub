@@ -1,19 +1,26 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.dyh.learnhub.service.FileStorageService.CleaningMethod;
 import org.dyh.learnhub.service.FileStorageService.CloudFormulaReviewScan;
 import org.dyh.learnhub.service.FileStorageService.PauseAwareProgress;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.event.TransactionalEventListener;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -65,6 +72,8 @@ public class DocumentProcessingJobs {
         Map<String,Object> scanProgress;
         boolean pendingUpgrade, scanMode;
         boolean resumeAfterPause, finishing;
+        Set<Long> migrationFileIds;
+        Set<Long> remainingMigrationFiles;
         long scheduledRun;
         Runnable queuedBody;
         long pageRound;
@@ -83,6 +92,7 @@ public class DocumentProcessingJobs {
             Map<String,Object> result=new LinkedHashMap<>();
             result.put("id",id); result.put("kind",kind); result.put("status",status); result.put("done",done); result.put("total",total);
             if (fileId!=null) result.put("fileId",String.valueOf(fileId));
+            if (migrationFileIds!=null) result.put("fileIds",List.copyOf(migrationFileIds));
             if (resume!=null) result.put("resume",resume);
             if (method == CleaningMethod.VISION) result.put("method","vision");
             if (method == CleaningMethod.OCR) result.put("method","ocr");
@@ -97,6 +107,7 @@ public class DocumentProcessingJobs {
             if (pageProgress!=null) result.put("pageProgress",Map.of("stage",pageProgress.stage(),
                     "completedPages",pageProgress.completedPages(),"totalPages",pageProgress.totalPages(),
                     "currentPage",pageProgress.currentPage()));
+            if ("media".equals(kind) && key.endsWith(":local-scan")) result.put("localScan",true);
             if (scanMode) result.put("scanMode", true);
             if (formulaReview!=null) result.put("formulaReview",formulaReview);
             result.put("scanProgress", scanProgress);
@@ -108,12 +119,23 @@ public class DocumentProcessingJobs {
             return "queued".equals(status) || "running".equals(status) || "pausing".equals(status);
         }
         synchronized boolean holdsFile() { return active() || "paused".equals(status); }
+        synchronized boolean willProcess(Long id) {
+            if (!active()) return false;
+            if (!"migration".equals(kind)) return Objects.equals(fileId, id);
+            var scope = remainingMigrationFiles == null ? migrationFileIds : remainingMigrationFiles;
+            return scope == null || scope.contains(id);
+        }
         synchronized boolean canPause() { return !finishing && ("queued".equals(status) || "running".equals(status)); }
         synchronized boolean pauseRequested() { return "pausing".equals(status); }
     }
 
     public synchronized Map<String,Object> startMedia(Long id,boolean force) {
         return startMedia(id,force,false);
+    }
+
+    @TransactionalEventListener(fallbackExecution = true)
+    public void recognizeImportedIllustrations(FileStorageService.EpubIllustrationsImported event) {
+        startMedia(event.fileId(), false, true);
     }
 
     /** Local image scanning is independent from the paid visual-model force flag. */
@@ -126,12 +148,28 @@ public class DocumentProcessingJobs {
         submit(job,() -> run(job,List.of(id),force,true,true,localScan)); return job.view();
     }
 
-    public synchronized Map<String,Object> startMigration(boolean force,boolean processMedia) {
+    public Map<String,Object> startMigration(boolean force,boolean processMedia) {
+        return startMigration(force,processMedia,CleaningMethod.DEFAULT,null);
+    }
+
+    public synchronized Map<String,Object> startMigration(boolean force,boolean processMedia,CleaningMethod method,List<Long> fileIds) {
+        if (fileIds == null ? method != CleaningMethod.DEFAULT : fileIds.isEmpty() || fileIds.stream().anyMatch(id -> id == null || id <= 0))
+            throw new IllegalArgumentException("请选择要更新的资料");
+        Set<Long> selected = fileIds == null ? null : Collections.unmodifiableSet(new LinkedHashSet<>(fileIds));
         Job prior=jobs.values().stream().filter(job -> job.key.equals("migration") && job.active()).findFirst().orElse(null);
-        if (prior!=null) return prior.view();
-        Job job=new Job("migration","migration");
+        if (prior!=null) {
+            if (!Objects.equals(prior.migrationFileIds,selected) || !prior.method.pageMethod().equals(method.pageMethod()))
+                throw new IllegalStateException("已有不同资料范围或识别方式的批量更新，请等待当前任务结束");
+            return prior.view();
+        }
+        Job job=new Job(UUID.randomUUID().toString(),"migration","migration",null,null,method,force);
+        job.migrationFileIds=selected;
+        if (selected!=null) job.total=selected.size();
         submit(job,() -> {
-            try { run(job,files.markdownCandidates(force,processMedia),force,processMedia,false); }
+            try {
+                var candidates = selected == null ? files.markdownCandidates(force,processMedia) : List.copyOf(selected);
+                run(job,candidates,force,processMedia,false);
+            }
             catch (Exception failed) { fail(job,"无法读取待转换资料，请稍后重试"); }
         }); return job.view();
     }
@@ -225,10 +263,41 @@ public class DocumentProcessingJobs {
 
     public synchronized List<Map<String,Object>> activeCleaningJobs() {
         recoverPausedJobs();
-        return jobs.values().stream().filter(job -> pausableKind(job.kind) && job.holdsFile()).map(Job::view)
+        return jobs.values().stream().filter(job -> (pausableKind(job.kind) || "media".equals(job.kind)) && job.holdsFile()).map(Job::view)
                 .filter(view -> List.of("queued","running","pausing","paused").contains(view.get("status")))
                 .sorted(java.util.Comparator.comparingLong((Map<String,Object> view) -> ((Number)view.get("updatedAt")).longValue()).reversed())
                 .toList();
+    }
+
+    public synchronized Map<String,Object> resetScanResults(Long id, String resetRevision) {
+        recoverPausedJobs();
+        if (jobs.values().stream().anyMatch(job -> job.willProcess(id)))
+            throw new IllegalStateException("该资料仍在处理，请暂停扫描或等待任务结束后重置");
+        var paused = jobs.values().stream().filter(job -> Objects.equals(job.fileId, id) && job.holdsFile()).toList();
+        boolean reset = false;
+        try {
+            // Retire resumable checkpoints on disk first so a restart cannot replay a cleared scan.
+            for (Job job : paused) {
+                var terminal = job.view();
+                terminal.put("status", "cancelled");
+                terminal.put("stage", "扫描结果已重置");
+                terminal.put("canResume", false);
+                terminal.put("updatedAt", System.currentTimeMillis());
+                writeJobRecord(job.id, terminal);
+            }
+            var result = files.resetScanResults(id, resetRevision);
+            reset = true;
+            for (Job job : paused) synchronized (job) {
+                job.status = "cancelled";
+                job.stage = "扫描结果已重置";
+                job.updatedAt = System.currentTimeMillis();
+            }
+            return result;
+        } catch (IOException ex) {
+            throw new IllegalStateException("无法清除暂停任务的断点，请重试", ex);
+        } finally {
+            if (!reset) paused.forEach(this::persist);
+        }
     }
 
     private void scheduleBody(Job job,boolean resuming) {
@@ -238,7 +307,7 @@ public class DocumentProcessingJobs {
             job.stage=resuming?"等待继续清洗":"等待处理";
             job.error=null;
             job.finishing=false;
-            Runnable task=() -> runBody(job,run);
+            Runnable task=ModelUsageRun.wrap("资料数据清洗", () -> runBody(job,run));
             job.queuedBody=task;
             jobs.put(job.id,job);
             persist(job);
@@ -377,6 +446,11 @@ public class DocumentProcessingJobs {
 
     /** A background request can span bounded page batches; failed or capacity-limited pages never spin forever. */
     private Map<String,Object> runPageBatches(Job job,Long id,boolean structured,boolean resume,boolean replaceGeneratedProse) {
+        if (!structured && !job.method.cloud() && files.supportsEpubImageScan(id)) {
+            var session = new DocumentMediaProcessor.LocalScanSession();
+            var detail = files.processMedia(id, false, true, session);
+            return finishMediaRounds(job, id, detail, true, session).detail();
+        }
         Map<String,Object> detail=Map.of();
         int priorCompleted=-1,priorProcessed=-1;
         boolean resumeBatch=resume;
@@ -391,6 +465,7 @@ public class DocumentProcessingJobs {
                     return paused;
                 }
                 revision=++job.pageRound;
+                if (priorProcessed<0 && "migration".equals(job.kind)) job.deepSeekRetryAttempts.clear();
                 job.pageProgress=null;
                 job.scanMode=structured || files.prefersScan(id);
             }
@@ -490,7 +565,8 @@ public class DocumentProcessingJobs {
 
     private void submit(Job job,Runnable task) {
         jobs.put(job.id,job); persist(job);
-        try { worker.execute(task); }
+        String operation = "migration".equals(job.kind) ? "批量更新资料" : "资料图片处理";
+        try { worker.execute(ModelUsageRun.wrap(operation, task)); }
         catch (RuntimeException busy) { fail(job,"文档处理队列已满，请稍后重试"); }
     }
 
@@ -499,7 +575,10 @@ public class DocumentProcessingJobs {
     }
 
     private void run(Job job,List<Long> ids,boolean force,boolean processMedia,boolean mediaOnly,boolean forceLocalScan) {
-        synchronized(job) { job.status="running"; job.total=ids.size(); job.stage="转换 Markdown 与处理媒体"; }
+        synchronized(job) {
+            job.status="running"; job.total=ids.size(); job.stage="转换 Markdown 与处理媒体";
+            if ("migration".equals(job.kind)) job.remainingMigrationFiles = new LinkedHashSet<>(ids);
+        }
         persist(job);
         for (Long id:ids) {
             if (Thread.currentThread().isInterrupted()) { fail(job,"任务已中断，已完成的资料保留；重试会跳过已转换版本"); return; }
@@ -510,46 +589,41 @@ public class DocumentProcessingJobs {
             }
             Map<String,Object> item=new LinkedHashMap<>(); item.put("id",id);
             try {
-                boolean scan=!mediaOnly && files.prefersScan(id);
+                boolean selected = job.migrationFileIds != null;
+                boolean scan = !mediaOnly && (selected ? files.supportsMigrationPageScan(id) : files.prefersScan(id));
+                if (selected && files.hasPendingScan(id) && (!scan || job.method.cloud() || !files.hasPendingLocalScan(id))) {
+                    synchronized(job) { job.partial++; }
+                    finishFileItem(job,Map.of("id",id,"status","partial","error","已有待审核清洗结果，请在资料内核对"));
+                    continue;
+                }
                 boolean localScan=forceLocalScan || !mediaOnly && force && processMedia;
                 var localSession=new DocumentMediaProcessor.LocalScanSession();
-                Map<String,Object> detail=scan ? runPageBatches(job,id,true,files.hasPendingLocalScan(id) || files.hasUnfinishedScan(id),force)
+                boolean resumeScan = scan && (job.method.cloud() ? files.hasUnfinishedCloudMigrationScan(id, job.method)
+                        : files.hasPendingLocalScan(id) || files.hasUnfinishedScan(id));
+                boolean structured = scan && (!selected || job.method.cloud() || files.prefersScan(id));
+                Map<String,Object> detail=scan ? runPageBatches(job,id,structured,resumeScan,force)
                         : (mediaOnly || !force && files.isCurrentMarkdown(id) && processMedia)
                         ? files.processMedia(id,force,localScan,localSession)
                         : localScan ? files.reextract(id,processMedia,true,localSession) : files.reextract(id,processMedia);
-                // Explicit background work continues bounded rounds; successful regions stay cached.
-                // Do not repeatedly guess uncertain/failed results, or loop when a round makes no progress.
-                int pending=processMedia && !scan?files.pendingMediaRegions(id):0;
-                var localProgress=json.valueToTree(scanSummary(detail)).path("localScanProgress");
-                for(int round=0; pending>0 && round<100 && !Thread.currentThread().isInterrupted(); round++) {
-                    if (localProgress.path("requested").asBoolean() && localProgress.path("unattempted").asInt()==0
-                            && localProgress.path("retryableFailures").asInt()==0) break;
-                    synchronized(job) { job.stage="继续处理公式与图片，剩余 "+pending+" 个区域"; }
-                    persist(job);
-                    int actualCalls=localSession.totalCalls();
-                    detail=files.processMedia(id,false,localScan,localSession);
-                    int remaining=files.pendingMediaRegions(id);
-                    var nextLocal=json.valueToTree(scanSummary(detail)).path("localScanProgress");
-                    boolean attemptedMore=localProgress.path("requested").asBoolean() && nextLocal.path("requested").asBoolean()
-                            && (nextLocal.path("unattempted").asInt()<localProgress.path("unattempted").asInt()
-                                || nextLocal.path("retryableFailures").asInt()<localProgress.path("retryableFailures").asInt());
-                    boolean progressed=remaining<pending || attemptedMore || localSession.totalCalls()>actualCalls;
-                    pending=remaining;
-                    localProgress=nextLocal;
-                    if(!progressed) break;
-                }
+                var media = processMedia && !scan ? finishMediaRounds(job, id, detail, localScan, localSession) : new MediaRound(detail, 0);
+                detail = media.detail();
                 var summary=json.valueToTree(scanSummary(detail));
+                var localProgress=summary.path("localScanProgress");
                 long candidates=detail.get("pendingFormulas") instanceof Number count ? count.longValue() : 0;
-                boolean incomplete=pending>0 || summary.path("report").path("partial").asBoolean() || summary.path("report").path("truncated").asBoolean()
+                boolean incomplete=media.pending()>0 || summary.path("report").path("partial").asBoolean() || summary.path("report").path("truncated").asBoolean()
                         || candidates>0 || Boolean.TRUE.equals(detail.get("pendingUpgrade")) || Boolean.TRUE.equals(detail.get("noProgress"));
-                boolean empty=!"ok".equals(String.valueOf(detail.get("textStatus")));
+                boolean staged=Boolean.TRUE.equals(detail.get("pendingUpgrade"));
+                String publishedStatus=String.valueOf(detail.get("textStatus"));
+                String textStatus=staged ? summary.path("status").asText(publishedStatus) : publishedStatus;
+                boolean empty=staged ? DocumentTextService.STATUS_FAILED.equals(textStatus) : !DocumentTextService.STATUS_OK.equals(textStatus);
                 item.put("status",empty?"failed":incomplete?"partial":"completed");
                 item.put("pendingFormulas",candidates);
                 if (localProgress.path("requested").asBoolean()) item.put("localScanProgress",json.convertValue(localProgress,Map.class));
                 if (detail.containsKey("scanProgress")) item.put("scanProgress",detail.get("scanProgress"));
                 if (Boolean.TRUE.equals(detail.get("pendingUpgrade"))) item.put("pendingUpgrade",true);
                 if (detail.get("resumeMessage") instanceof String message) item.put("message",message);
-                if (empty) item.put("error","尚无通过质量检查的检索正文，原件和 Markdown 候选已保留");
+                if (empty) item.put("error",detail.get("textError") instanceof String error && !error.isBlank() ? error
+                        : "尚无通过质量检查的检索正文，原件和 Markdown 候选已保留");
                 synchronized(job) { if (empty) job.failed++; else if (incomplete) job.partial++; }
             } catch (Exception failed) {
                 item.put("status","failed"); item.put("error",safe(failed));
@@ -567,6 +641,45 @@ public class DocumentProcessingJobs {
         persist(job);
     }
 
+    private record MediaRound(Map<String,Object> detail, int pending) { }
+
+    private MediaRound finishMediaRounds(Job job, Long id, Map<String,Object> detail, boolean localScan,
+                                        DocumentMediaProcessor.LocalScanSession session) {
+        int pending = files.pendingMediaRegions(id);
+        for (int round = 0; pending > 0 && round < 100 && !Thread.currentThread().isInterrupted(); round++) {
+            var progress = json.valueToTree(scanSummary(detail)).path("localScanProgress");
+            synchronized (job) {
+                if (job.pauseRequested()) {
+                    var paused = new LinkedHashMap<>(detail);
+                    paused.put("paused", true);
+                    paused.put("resumeAfterPause", true);
+                    return new MediaRound(paused, pending);
+                }
+                if (progress.path("requested").asBoolean()) {
+                    job.scanProgress = Map.of("localScanProgress", json.convertValue(progress, Map.class));
+                    if (progress.path("unattempted").asInt() == 0 && progress.path("retryableFailures").asInt() == 0) break;
+                }
+                job.stage = "继续处理公式与图片，剩余 " + pending + " 个区域";
+            }
+            persist(job);
+            int calls = session.totalCalls();
+            detail = files.processMedia(id, false, localScan, session);
+            int remaining = files.pendingMediaRegions(id);
+            var next = json.valueToTree(scanSummary(detail)).path("localScanProgress");
+            boolean advanced = next.path("requested").asBoolean() && progress.path("requested").asBoolean()
+                    && (next.path("unattempted").asInt() < progress.path("unattempted").asInt()
+                    || next.path("retryableFailures").asInt() < progress.path("retryableFailures").asInt());
+            boolean stalled = remaining >= pending && !advanced && session.totalCalls() == calls;
+            pending = remaining;
+            if (stalled) break;
+        }
+        var result = json.valueToTree(scanSummary(detail)).path("localScanProgress");
+        if (result.path("requested").asBoolean()) synchronized (job) {
+            job.scanProgress = Map.of("localScanProgress", json.convertValue(result, Map.class));
+        }
+        return new MediaRound(detail, pending);
+    }
+
     private synchronized boolean claimMigrationFile(Job job,Long id) {
         if (!"migration".equals(job.kind)) return true;
         recoverPausedJobs();
@@ -577,6 +690,7 @@ public class DocumentProcessingJobs {
     private void finishFileItem(Job job,Map<String,Object> item) {
         synchronized(job) {
             job.items.add(Map.copyOf(item));
+            if (job.remainingMigrationFiles != null) job.remainingMigrationFiles.remove(item.get("id"));
             job.done++;
             job.stage="已处理 "+job.done+" / "+job.total+" 份资料";
         }
@@ -612,18 +726,23 @@ public class DocumentProcessingJobs {
         synchronized(job) {
             job.updatedAt=System.currentTimeMillis();
             try {
-                Path dir=directory(); Files.createDirectories(dir);
-                Path temporary=Files.createTempFile(dir,"job-",".tmp");
-                try {
-                    var checkpoint = job.view();
-                    if (!job.deepSeekRetryAttempts.isEmpty())
-                        checkpoint.put(DEEPSEEK_RETRY_CHECKPOINT, job.deepSeekRetryAttempts);
-                    json.writeValue(temporary.toFile(),checkpoint);
-                    try { Files.move(temporary,dir.resolve(job.id+".json"),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING); }
-                    catch(java.nio.file.AtomicMoveNotSupportedException unsupported) { Files.move(temporary,dir.resolve(job.id+".json"),StandardCopyOption.REPLACE_EXISTING); }
-                } finally { Files.deleteIfExists(temporary); }
+                var checkpoint = job.view();
+                if (!job.deepSeekRetryAttempts.isEmpty())
+                    checkpoint.put(DEEPSEEK_RETRY_CHECKPOINT, job.deepSeekRetryAttempts);
+                writeJobRecord(job.id, checkpoint);
             } catch(Exception ignored) { /* Processing results themselves are versioned independently of progress. */ }
         }
+    }
+    private void writeJobRecord(String id, Map<String,Object> snapshot) throws IOException {
+        Path dir = directory();
+        Files.createDirectories(dir);
+        Path target = dir.resolve(id + ".json");
+        Path temporary = Files.createTempFile(dir, "job-", ".tmp");
+        try {
+            json.writeValue(temporary.toFile(), snapshot);
+            try { Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+            catch (java.nio.file.AtomicMoveNotSupportedException unsupported) { Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING); }
+        } finally { Files.deleteIfExists(temporary); }
     }
     private static void validateJobId(String id) {
         if (id==null || !id.matches("[a-f0-9-]{36}")) throw new IllegalArgumentException("任务不存在");

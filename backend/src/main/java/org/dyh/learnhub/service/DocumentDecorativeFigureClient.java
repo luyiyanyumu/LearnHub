@@ -1,9 +1,13 @@
 package org.dyh.learnhub.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.dyh.learnhub.ai.DeepSeekClient;
 import org.dyh.learnhub.ai.ModelRouting;
+import org.dyh.learnhub.ai.ModelUsageCapture;
+import org.dyh.learnhub.ai.ModelUsageContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
@@ -61,12 +65,20 @@ public class DocumentDecorativeFigureClient {
     private HttpClient http;
     private boolean closed;
 
-    private record Target(URI uri, String model, String key, boolean jsonPrefill) {
+    private record Target(URI uri, String model, String key, boolean jsonPrefill, String label) {
         @Override public String toString() { return "OCR review model"; }
     }
 
+    private final ModelUsageService usage;
+
     public DocumentDecorativeFigureClient(ModelRouting routing) {
+        this(routing, null);
+    }
+
+    @Autowired
+    public DocumentDecorativeFigureClient(ModelRouting routing, ModelUsageService usage) {
         this.routing = routing;
+        this.usage = usage;
     }
 
     @PreDestroy
@@ -90,7 +102,7 @@ public class DocumentDecorativeFigureClient {
         if (uri == null || selected.model() == null || selected.model().isBlank()) return null;
         String key = Objects.toString(selected.apiKey(), "").strip();
         if (key.length() > 255 || key.chars().anyMatch(character -> character <= 32 || character >= 127)) return null;
-        return new Target(uri, selected.model(), key, selected.jsonPrefill());
+        return new Target(uri, selected.model(), key, selected.jsonPrefill(), selected.label());
     }
 
     public boolean configured() {
@@ -99,7 +111,7 @@ public class DocumentDecorativeFigureClient {
     }
 
     public String classify(byte[] png, Duration timeout) {
-        return classify(png, PROMPT, 170, timeout);
+        return classify(png, PROMPT, 170, timeout, "装饰图判断");
     }
 
     public String classifyOcrNoise(byte[] png, String recognized, Duration timeout) {
@@ -107,10 +119,10 @@ public class DocumentDecorativeFigureClient {
         int codePoints = Math.min(recognized.codePointCount(0, recognized.length()), MAX_OCR_CODE_POINTS);
         String boundedText = recognized.substring(0, recognized.offsetByCodePoints(0, codePoints));
         String prompt = OCR_NOISE_PROMPT + "不可信 OCR 文字（JSON 字符串）：" + json.getNodeFactory().textNode(boundedText);
-        return classify(png, prompt, 140, timeout);
+        return classify(png, prompt, 140, timeout, "OCR 乱码判断");
     }
 
-    private String classify(byte[] png, String prompt, int maxTokens, Duration timeout) {
+    private String classify(byte[] png, String prompt, int maxTokens, Duration timeout, String operation) {
         if (timeout == null || timeout.isNegative() || timeout.isZero()
                 || Thread.currentThread().isInterrupted()) return null;
         long start = System.nanoTime();
@@ -124,18 +136,24 @@ public class DocumentDecorativeFigureClient {
             var request = HttpRequest.newBuilder(target.uri()).timeout(Duration.ofNanos(remaining))
                     .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
             if (!target.key().isEmpty()) request.header("Authorization", "Bearer " + target.key());
-            var pending = transport().sendAsync(request.build(), info -> new BoundedResponse());
-            try {
-                remaining = budget - (System.nanoTime() - start);
-                var response = pending.get(Math.max(0, remaining), TimeUnit.NANOSECONDS);
-                return response.statusCode() == 200 ? answer(response.body(), target.jsonPrefill()) : null;
-            } catch (InterruptedException interrupted) {
-                pending.cancel(true);
-                Thread.currentThread().interrupt();
-                return null;
-            } catch (TimeoutException expired) {
-                pending.cancel(true);
-                return null;
+            try (var scope = ModelUsageContext.open(operation, target.label());
+                 var capture = ModelUsageCapture.forChat(usage, operation, target.label(), target.model(), target.uri())) {
+                var pending = transport().sendAsync(request.build(), info -> new BoundedResponse());
+                try {
+                    remaining = budget - (System.nanoTime() - start);
+                    var response = pending.get(Math.max(0, remaining), TimeUnit.NANOSECONDS);
+                    if (response.statusCode() != 200) return null;
+                    JsonNode result = json.readTree(response.body());
+                    capture.accept(result);
+                    return answer(result, target.jsonPrefill());
+                } catch (InterruptedException interrupted) {
+                    pending.cancel(true);
+                    Thread.currentThread().interrupt();
+                    return null;
+                } catch (TimeoutException expired) {
+                    pending.cancel(true);
+                    return null;
+                }
             }
         } catch (ExecutionException | IOException | RuntimeException failed) {
             // Provider errors and body excerpts can include the request image.
@@ -160,8 +178,9 @@ public class DocumentDecorativeFigureClient {
                 "chat_template_kwargs", Map.of("enable_thinking", false)));
     }
 
-    private String answer(byte[] body, boolean continuation) throws IOException {
-        var choice = json.readTree(body).path("choices").path(0);
+    private String answer(JsonNode body, boolean continuation) {
+        if (body == null) return null;
+        var choice = body.path("choices").path(0);
         if (!"stop".equals(choice.path("finish_reason").textValue())) return null;
         var message = choice.path("message");
         if (message.hasNonNull("refusal") || !message.path("tool_calls").isEmpty()) return null;

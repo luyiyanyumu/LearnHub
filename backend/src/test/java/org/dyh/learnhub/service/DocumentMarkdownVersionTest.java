@@ -74,6 +74,95 @@ class DocumentMarkdownVersionTest {
         store.save(93L,source,value); info.setTextContent(value.text()); info.setTextChars(value.chars());
     }
 
+    @Test void scanResetClearsPublishedDraftHistoryAndRecognitionButKeepsOriginalReaderAndOtherFiles() throws Exception {
+        var chunks = mock(org.dyh.learnhub.mapper.KbChunkMapper.class);
+        files = new FileStorageService(mapper, null, null, null, null, null, events, null, chunks, null);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        String original = Files.readString(source);
+        Path directory = source.getParent().resolve(".derived/93");
+        publish(extraction("Synthetic old text", STRUCTURED_PIPELINE_VERSION, image(Color.WHITE), false));
+        store.savePendingScan(93L, source, extraction("Synthetic pending", STRUCTURED_PIPELINE_VERSION, null, true));
+        Files.writeString(Files.createDirectories(directory.resolve("translate")).resolve("keep.json"), "translation");
+        Files.writeString(Files.createDirectories(directory.resolve("block-recognition")).resolve("status.json"), "old OCR");
+        Files.writeString(Files.createDirectories(directory.resolve("formula-crops")).resolve("box.json"), "old crop");
+        Files.writeString(directory.resolve("history-" + "a".repeat(64) + ".json"), "old history");
+        Files.writeString(directory.resolve("paused-extraction.json"), "old checkpoint");
+        Path neighbor = Files.createDirectories(directory.resolveSibling("94")).resolve("ingestion.json");
+        Files.writeString(neighbor, "unrelated scan");
+        String previous = json.valueToTree(files.extractionForReview(93L)).path("resetRevision").asText();
+        store.savePendingScan(93L, source, extraction("Another pending version", STRUCTURED_PIPELINE_VERSION, null, true));
+        assertThrows(IllegalStateException.class, () -> files.resetScanResults(93L, previous));
+        verifyNoInteractions(chunks);
+        assertTrue(store.readPendingScan(93L, source).isPresent());
+        String latest = json.valueToTree(files.extractionForReview(93L)).path("resetRevision").asText();
+        when(mapper.resetScanResults(93L)).thenAnswer(call -> {
+            info.setTextStatus("not_processed");
+            info.setTextContent(null);
+            info.setTextChars(0);
+            return 1;
+        });
+        assertEquals(Map.of("reset", true), files.resetScanResults(93L, latest));
+        verify(chunks).deleteBySource("file", 93L);
+        verify(events).publishEvent(any(KnowledgeChangedEvent.class));
+        assertEquals(original, Files.readString(source));
+        assertEquals("unrelated scan", Files.readString(neighbor));
+        try (var entries = Files.list(directory)) {
+            assertEquals(List.of("translate"), entries.map(path -> path.getFileName().toString()).toList());
+        }
+        var empty = json.valueToTree(files.extractionForReview(93L));
+        assertEquals("not_processed", empty.path("status").asText());
+        assertFalse(empty.hasNonNull("resetRevision"));
+        assertFalse(empty.has("scanCandidate"));
+        assertThrows(IllegalStateException.class, () -> files.resetScanResults(93L, latest));
+        var newScan = extraction("Fresh synthetic scan", STRUCTURED_PIPELINE_VERSION, null, false);
+        store.savePendingScan(93L, source, newScan);
+        var fresh = json.valueToTree(files.markdownOf(93L, "candidate", null, null));
+        assertFalse(fresh.path("publishedAvailable").asBoolean());
+        assertFalse(fresh.path("retrievalReview").has("unpreservedFormulas"));
+    }
+
+    @Test void legacyTextAndCheckpointWithoutAReportCanBeResetAndFailedDatabaseWriteRestoresDisk() throws Exception {
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        info.setTextContent("Synthetic pre-migration text");
+        var legacy = json.valueToTree(files.extractionForReview(93L));
+        assertTrue(legacy.path("resetRevision").asText().matches("[a-f0-9]{64}"));
+        Files.writeString(source, "Synthetic original replaced since the dialog opened");
+        assertThrows(IllegalStateException.class, () -> files.resetScanResults(93L, legacy.path("resetRevision").asText()));
+        info.setTextContent(null);
+        info.setTextStatus("pending");
+        Path checkpoint = Files.createDirectories(source.getParent().resolve(".derived/93")).resolve("paused-extraction.json");
+        Files.writeString(checkpoint, "Synthetic checkpoint");
+        String revision = json.valueToTree(files.extractionForReview(93L)).path("resetRevision").asText();
+        assertFalse(revision.isBlank());
+        when(mapper.resetScanResults(93L)).thenThrow(new IllegalStateException("simulated database error"));
+        assertThrows(IllegalStateException.class, () -> files.resetScanResults(93L, revision));
+        assertEquals("Synthetic checkpoint", Files.readString(checkpoint));
+        assertEquals(revision, json.valueToTree(files.extractionForReview(93L)).path("resetRevision").asText());
+        verifyNoInteractions(events);
+    }
+
+    @Test void outerTransactionRollbackRestoresStagedReportEvenAfterServiceReturns() throws Exception {
+        var chunks = mock(org.dyh.learnhub.mapper.KbChunkMapper.class);
+        files = new FileStorageService(mapper, null, null, null, null, null, events, null, chunks, null);
+        var current = extraction("Synthetic published report", STRUCTURED_PIPELINE_VERSION, null, false);
+        publish(current);
+        var report = (FileStorageService.ReviewExtractionReport) files.extractionForReview(93L);
+        when(mapper.resetScanResults(93L)).thenReturn(1);
+        var originalPath = DocumentExtractionStore.reportPath(source, 93L, current.text());
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertEquals(Map.of("reset", true), files.resetScanResults(93L, report.resetRevision()));
+            assertFalse(Files.exists(originalPath));
+        } finally {
+            var hooks = org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations();
+            org.springframework.transaction.support.TransactionSynchronizationManager.clear();
+            hooks.forEach(hook -> hook.afterCompletion(org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK));
+        }
+        assertTrue(Files.isRegularFile(originalPath));
+        assertEquals(report.resetRevision(), ((FileStorageService.ReviewExtractionReport) files.extractionForReview(93L)).resetRevision());
+    }
+
     private String image(Color color) throws Exception {
         var bitmap=new BufferedImage(20,20,BufferedImage.TYPE_INT_RGB);
         var graphics=bitmap.createGraphics(); graphics.setColor(color); graphics.fillRect(0,0,20,20); graphics.dispose();
@@ -432,6 +521,11 @@ class DocumentMarkdownVersionTest {
         assertEquals(false, first.get("canRetain"));
         assertEquals(true, first.get("canUsePublished"));
         assertEquals(true, first.get("canUseCandidate"));
+        assertEquals(.99, first.get("confidence"));
+        assertEquals("candidate", first.get("confidenceSource"));
+        var other = (Map<?, ?>) ((List<?>) retrieval.get("unpreservedFormulas")).getLast();
+        assertEquals(.99, other.get("confidence"));
+        assertEquals("published", other.get("confidenceSource"));
         assertEquals("x=3", first.get("candidateLatex"));
         assertEquals("x=3\n\\tag{3-1}", first.get("candidateResolutionLatex"));
 
@@ -456,6 +550,84 @@ class DocumentMarkdownVersionTest {
         assertEquals(true, ((Map<?, ?>) files.markdownOf(93L).get("retrievalReview")).get("canPublish"));
         assertEquals(old.text(), info.getTextContent());
         verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    @Test void selectedVersionsAcrossPagesChangeOnlyTheRequestedFormulasInTheDraft() throws Exception {
+        writeFormulaCropPdf(3);
+        var old = formulaPages(PIPELINE_VERSION, List.of("x=1", "y=2", "z=3"));
+        var candidate = formulaPages(STRUCTURED_PIPELINE_VERSION, List.of("x=10", "y=20", "z=30"));
+        publish(old);
+        var publishedPin = store.artifactRevision(old);
+        var candidatePin = store.artifactRevision(candidate);
+        var selected = List.of(new FileStorageService.BlockRecognitionRef(1, "eq"),
+                new FileStorageService.BlockRecognitionRef(3, "eq"));
+        double[] selectedRect = {10, 80, 50, 102};
+        files.saveFormulaCropRegion(93L, new FileStorageService.FormulaCropRequest("published", sourceRevision,
+                publishedPin, 1, "eq", selectedRect));
+        for (String choice : List.of("published", "candidate")) {
+            store.savePendingScan(93L, source, candidate);
+            var request = new FileStorageService.SelectedFormulaDecision(sourceRevision, candidatePin, publishedPin, choice, selected);
+            var result = files.resolveSelectedFormulas(93L, request);
+            assertEquals(2, result.get("resolved"));
+            assertEquals(1, result.get("remaining"));
+            var saved = store.readPendingScan(93L, source).orElseThrow();
+            assertEquals(store.artifactRevision(saved), result.get("artifactRevision"));
+            for (int i : List.of(0, 2)) {
+                var block = saved.pages().get(i).blocks().getFirst();
+                assertEquals(("published".equals(choice) ? old : candidate).pages().get(i).blocks().getFirst().latex(), block.latex());
+                assertArrayEquals(i == 0 ? selectedRect : old.pages().get(i).blocks().getFirst().rect(), block.rect());
+                assertTrue(block.indexed());
+                assertNotNull(block.latexMessage());
+            }
+            var untouched = saved.pages().get(1).blocks().getFirst();
+            assertEquals("y=20", untouched.latex());
+            assertEquals(candidate.pages().get(1).blocks().getFirst().latexMessage(), untouched.latexMessage());
+            assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.resolveSelectedFormulas(93L, request));
+            assertEquals(publishedPin, store.artifactRevision(store.read(93L, source, info.getTextContent()).orElseThrow()));
+        }
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    private Extraction formulaPages(String pipeline, List<String> latex) {
+        var pages = new ArrayList<Page>();
+        for (int i = 0; i < latex.size(); i++) {
+            int page = i + 1;
+            String content = latex.get(i);
+            var formula = new Block("eq", "formula", content, content, page, new double[]{10, 80, 100, 100}, 120, 160,
+                    .93, "accepted", true, -1, -1, 0, null, content, "recognized", null);
+            pages.add(new Page(page, 120, 160, "pt", "ocr", List.of(formula)));
+        }
+        return DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, sourceRevision, pipeline, pages,
+                new QualityReport(pages.size(), pages.size(), 0, 0, .93, List.of(), false, false)));
+    }
+
+    @Test void selectedFormulaVersionsNeverFallBackToTheEntireReportOrSettleAnUnselectedDuplicate() throws Exception {
+        var old = withIndexedFormula(extraction("Old heading", PIPELINE_VERSION, null, false), "selected", "a=5", new double[]{5, 65, 50, 75});
+        old = withIndexedFormula(old, "unselected", "a=5", new double[]{15, 120, 90, 140});
+        var candidate = extraction("Draft heading", STRUCTURED_PIPELINE_VERSION, null, false);
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String draftPin = store.artifactRevision(candidate), publishedPin = store.artifactRevision(old);
+        var selected = new FileStorageService.BlockRecognitionRef(1, "selected");
+        var unknown = new FileStorageService.BlockRecognitionRef(1, "outdated");
+        for (var refs : List.of(List.<FileStorageService.BlockRecognitionRef>of(), List.of(selected, selected), List.of(selected))) {
+            var request = new FileStorageService.SelectedFormulaDecision(sourceRevision, draftPin, publishedPin, "published", refs);
+            assertThrows(IllegalArgumentException.class, () -> files.resolveSelectedFormulas(93L, request));
+        }
+        var absent = new FileStorageService.SelectedFormulaDecision(sourceRevision, draftPin, publishedPin, "published", List.of(selected, unknown));
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.resolveSelectedFormulas(93L, absent));
+        var badChoice = new FileStorageService.SelectedFormulaDecision(sourceRevision, draftPin, publishedPin, "candidate", List.of(selected));
+        assertThrows(IllegalArgumentException.class, () -> files.resolveSelectedFormulas(93L, badChoice));
+        var stale = new FileStorageService.SelectedFormulaDecision(sourceRevision, draftPin, "a".repeat(64), "published", List.of(selected));
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.resolveSelectedFormulas(93L, stale));
+        assertEquals(draftPin, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+        var both = new FileStorageService.SelectedFormulaDecision(sourceRevision, draftPin, publishedPin, "published",
+                List.of(selected, new FileStorageService.BlockRecognitionRef(1, "unselected")));
+        assertEquals(2, files.resolveSelectedFormulas(93L, both).get("resolved"));
+        assertEquals(2, store.readPendingScan(93L, source).orElseThrow().pages().getFirst().blocks().stream()
+                .filter(block -> "formula".equals(block.type()) && "a=5".equals(block.latex())).count());
         verifyNoInteractions(events);
     }
 
@@ -614,7 +786,7 @@ class DocumentMarkdownVersionTest {
                 base.report()));
     }
 
-    @Test void rerecognizingASharedAreaPreviewsOnePublishedCropAndStoresOnlyTheConfirmedFormula() throws Exception {
+    private void writeFormulaCropPdf(int pageCount) throws Exception {
         try (var pdf = new PDDocument()) {
             var page = new PDPage(new PDRectangle(120, 160));
             pdf.addPage(page);
@@ -626,10 +798,85 @@ class DocumentMarkdownVersionTest {
                 content.addRect(98, 66, 12, 6);
                 content.fill();
             }
+            for (int number = 2; number <= pageCount; number++) pdf.addPage(new PDPage(new PDRectangle(120, 160)));
             pdf.save(source.toFile());
         }
         sourceRevision = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(source)));
         info.setSize(Files.size(source));
+    }
+
+    @Test void confirmedRasterFormulaKeepsTheSelectedPixelsAndCanBeRedrawnAgain() throws Exception {
+        source = source.resolveSibling("synthetic.png");
+        var bitmap = new BufferedImage(120, 160, BufferedImage.TYPE_INT_RGB);
+        var graphics = bitmap.createGraphics();
+        graphics.setColor(Color.WHITE);
+        graphics.fillRect(0, 0, 120, 160);
+        graphics.setColor(Color.RED);
+        graphics.fillRect(25, 90, 8, 5);
+        graphics.dispose();
+        ImageIO.write(bitmap, "png", source.toFile());
+        sourceRevision = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(source)));
+        info.setExt("png");
+        info.setStoreName("synthetic.png");
+        info.setSize(Files.size(source));
+        var input = extraction("Raster heading", STRUCTURED_PIPELINE_VERSION, null, true);
+        var page = input.pages().getFirst();
+        input = DocumentMarkdownWriter.render(new Extraction(input.status(), input.text(), input.chars(), null,
+                sourceRevision, input.pipelineVersion(), List.of(new Page(1, 120, 160, "px", page.method(),
+                page.blocks())), input.report()));
+        store.savePendingScan(93L, source, input);
+        String revision = store.artifactRevision(input);
+        var selected = new double[]{18, 84, 42, 102};
+        files.saveFormulaCropRegion(93L, new FileStorageService.FormulaCropRequest("candidate", sourceRevision, revision,
+                1, "p1-formula", selected));
+        var confirmed = files.reviewExtractionBlock(93L, new FileStorageService.BlockReview("candidate", sourceRevision,
+                revision, 1, "p1-formula", "confirm", "x=9", "formula", null));
+        assertArrayEquals(selected, ((Block) confirmed.get("block")).rect());
+        String approvedRevision = (String) confirmed.get("artifactRevision");
+        var area = files.formulaCropRegion(93L, new FileStorageService.FormulaCropRequest("candidate", sourceRevision,
+                approvedRevision, 1, "p1-formula", null));
+        assertTrue(area.manual());
+        var redrawn = new double[]{14, 80, 50, 110};
+        files.saveFormulaCropRegion(93L, new FileStorageService.FormulaCropRequest("candidate", sourceRevision,
+                approvedRevision, 1, "p1-formula", redrawn, area.cropRevision()));
+        var crop = files.extractionBlockCrop(93L, 1, "p1-formula", sourceRevision, "candidate", approvedRevision);
+        assertArrayEquals(redrawn, crop.rect());
+        assertTrue(hasColor(ImageIO.read(new ByteArrayInputStream(crop.png())), Color.RED));
+    }
+
+    @Test void publishedFormulaWithoutCoordinatesCanBeRedrawnRecognizedAndConfirmed() throws Exception {
+        writeFormulaCropPdf(1);
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "missing", "x=6", null);
+        var candidate = extraction("Candidate heading", STRUCTURED_PIPELINE_VERSION, null, false);
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String publishedRevision = store.artifactRevision(old);
+        String revision = store.artifactRevision(candidate);
+        var before = files.formulaCropRegion(93L, new FileStorageService.FormulaCropRequest("published",
+                sourceRevision, publishedRevision, 1, "missing", null));
+        assertNull(before.rect());
+        assertEquals(120, before.width());
+        assertEquals(160, before.height());
+        double[] drawn = {10, 80, 60, 102};
+        files.saveFormulaCropRegion(93L, new FileStorageService.FormulaCropRequest("published", sourceRevision,
+                publishedRevision, 1, "missing", drawn, ""));
+        var recognizer = mock(DocumentBlockRecognition.class);
+        files.setBlockRecognition(recognizer);
+        when(recognizer.recognizeSingleCrop(any(byte[].class), any(Block.class), eq("vision")))
+                .thenReturn(new DocumentBlockRecognition.Preview("x=9", "formula", "vision"));
+        var preview = files.recognizePublishedFormula(93L, new FileStorageService.PublishedFormulaRecognition(
+                sourceRevision, revision, publishedRevision, 1, "missing", "vision"));
+        var confirmed = files.resolvePublishedFormula(93L, new FileStorageService.PublishedFormulaResolution(
+                sourceRevision, revision, publishedRevision, 1, "missing", "recognized", preview.content()));
+        assertEquals(0, confirmed.get("remaining"));
+        var saved = store.readPendingScan(93L, source).orElseThrow().pages().getFirst().blocks().stream()
+                .filter(block -> "x=9".equals(block.latex())).findFirst().orElseThrow();
+        assertArrayEquals(drawn, saved.rect());
+    }
+
+    @Test void rerecognizingASharedAreaPreviewsOnePublishedCropAndStoresOnlyTheConfirmedFormula() throws Exception {
+        writeFormulaCropPdf(1);
         double[] firstRect = {10, 80, 65, 100};
         var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
                 "old-first", "x=5\\tag{2}", firstRect);
@@ -668,14 +915,29 @@ class DocumentMarkdownVersionTest {
         assertFalse(hasColor(image, Color.BLUE));
         assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
 
+        var publishedArea = files.formulaCropRegion(93L, new FileStorageService.FormulaCropRequest("published",
+                sourceRevision, publishedRevision, 1, "old-first", null));
+        assertArrayEquals(firstRect, publishedArea.rect());
+        double[] correctedRect = {86, 80, 115, 102};
+        files.saveFormulaCropRegion(93L, new FileStorageService.FormulaCropRequest("published", sourceRevision,
+                publishedRevision, 1, "old-first", correctedRect, publishedArea.cropRevision()));
+        assertEquals(preview, files.recognizePublishedFormula(93L, request));
+        verify(recognizer, times(2)).recognizeSingleCrop(crop.capture(), argThat(block -> "old-first".equals(block.id())), eq("vision"));
+        var corrected = ImageIO.read(new ByteArrayInputStream(crop.getValue()));
+        assertTrue(hasColor(corrected, Color.BLUE));
+        assertFalse(hasColor(corrected, Color.RED));
+
         var result = files.resolvePublishedFormula(93L, new FileStorageService.PublishedFormulaResolution(sourceRevision,
                 revision, publishedRevision, 1, "old-first", "recognized", preview.content()));
         assertEquals(1, result.get("remaining"));
         var savedBlocks = store.readPendingScan(93L, source).orElseThrow().pages().getFirst().blocks();
         assertTrue(savedBlocks.stream().anyMatch(block -> "shared-candidate".equals(block.id()) && "x+y=9".equals(block.latex())));
         var resolved = savedBlocks.stream().filter(block -> preview.content().equals(block.latex())).findFirst().orElseThrow();
-        assertArrayEquals(firstRect, resolved.rect());
+        assertArrayEquals(correctedRect, resolved.rect());
         assertTrue(resolved.indexed());
+        var approvedArea = files.formulaCropRegion(93L, new FileStorageService.FormulaCropRequest("candidate",
+                sourceRevision, (String) result.get("artifactRevision"), 1, resolved.id(), null));
+        assertArrayEquals(correctedRect, approvedArea.rect());
         assertEquals(old.text(), info.getTextContent());
         verify(mapper, never()).updateById(any(FileInfo.class));
         verifyNoInteractions(events);
@@ -730,6 +992,399 @@ class DocumentMarkdownVersionTest {
         assertEquals(old.text(), info.getTextContent());
         verify(mapper, never()).updateById(any(FileInfo.class));
         verifyNoInteractions(events);
+    }
+
+    @Test void manuallyCorrectingAPublishedFormulaAsCodeUpdatesOnlyThePendingScan() throws Exception {
+        double[] rect = {10, 80, 100, 100};
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "old-formula", "s=f(s)\\tag{1}", rect);
+        var candidate = withIndexedFormula(extraction("Candidate heading", STRUCTURED_PIPELINE_VERSION, null, false),
+                "nearby-formula", "y=2", new double[]{10, 85, 100, 106});
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String publishedRevision = store.artifactRevision(old);
+        String revision = store.artifactRevision(candidate);
+        String code = "line = re.sub(r\"\\s+\", \" \", line).strip()";
+        var invalid = new FileStorageService.PublishedFormulaResolution(sourceRevision, revision, publishedRevision,
+                1, "old-formula", "code", null, "code", code, "bad language");
+        assertThrows(IllegalArgumentException.class, () -> files.resolvePublishedFormula(93L, invalid));
+        assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+
+        var decision = new FileStorageService.PublishedFormulaResolution(sourceRevision, revision, publishedRevision,
+                1, "old-formula", "code", null, "code", code, "python");
+        var result = files.resolvePublishedFormula(93L, decision);
+        assertEquals(0, result.get("remaining"));
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var savedBlocks = saved.pages().getFirst().blocks();
+        assertEquals("y=2", savedBlocks.stream().filter(block -> "nearby-formula".equals(block.id())).findFirst().orElseThrow().latex());
+        var resolved = savedBlocks.stream().filter(block -> "code".equals(block.type())).findFirst().orElseThrow();
+        assertTrue(resolved.indexed());
+        assertArrayEquals(rect, resolved.rect());
+        assertNull(resolved.latex());
+        assertEquals(code, resolved.cleanText());
+        assertEquals(DocumentMarkdownWriter.fenced(code, "python"), resolved.markdown());
+        assertTrue(saved.markdown().contains(resolved.markdown()));
+        var review = (Map<?, ?>) files.markdownOf(93L).get("retrievalReview");
+        assertEquals(true, review.get("canPublish"));
+        assertEquals(old.text(), info.getTextContent());
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.resolvePublishedFormula(93L, decision));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    @Test void confirmingRecognizedCodeAtTheSameLocationReusesTheExistingCodeBlock() throws Exception {
+        double[] rect = {10, 80, 100, 100};
+        String code = "if first_id == second_id:";
+        var old = withIndexedFormula(extraction("Published heading", STRUCTURED_PIPELINE_VERSION, null, false),
+                "existing-code", "f=1", rect);
+        old = withIndexedFormula(old, "old-formula", "f=2", rect);
+        old = withIndexedFormula(old, "old-duplicate", "f=3", rect);
+        var candidate = extraction("Candidate heading", STRUCTURED_PIPELINE_VERSION, null, false);
+        var page = candidate.pages().getFirst();
+        var blocks = new ArrayList<>(page.blocks());
+        blocks.add(new Block("existing-code", "code", code, code, 1, rect, page.width(), page.height(), .99,
+                "accepted", true, -1, -1, 0, null, null, null, "已按原文更正为代码",
+                DocumentMarkdownWriter.fenced(code, "python"), -1, -1, null));
+        candidate = DocumentMarkdownWriter.render(new Extraction(candidate.status(), candidate.text(), candidate.chars(),
+                candidate.error(), sourceRevision, candidate.pipelineVersion(), List.of(new Page(1, page.width(), page.height(),
+                page.coordinateUnit(), page.method(), blocks)), candidate.report()));
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+
+        var decision = new FileStorageService.PublishedFormulaResolution(sourceRevision, store.artifactRevision(candidate),
+                store.artifactRevision(old), 1, "old-formula", "recognized", null, "code", code, "python");
+        var result = files.resolvePublishedFormula(93L, decision);
+        assertEquals(1, result.get("remaining"));
+        var duplicateDecision = new FileStorageService.PublishedFormulaResolution(sourceRevision, (String) result.get("artifactRevision"),
+                store.artifactRevision(old), 1, "old-duplicate", "code", null, "code", code, "python");
+        result = files.resolvePublishedFormula(93L, duplicateDecision);
+        assertEquals(0, result.get("remaining"));
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var codeBlocks = saved.pages().getFirst().blocks().stream().filter(block -> "code".equals(block.type())).toList();
+        assertEquals(1, codeBlocks.size());
+        assertEquals("existing-code", codeBlocks.getFirst().id());
+        assertEquals(DocumentMarkdownWriter.fenced(code, "python"), codeBlocks.getFirst().markdown());
+        assertEquals(old.text(), info.getTextContent());
+        verify(mapper, never()).updateById(any(FileInfo.class));
+    }
+
+    @Test void correctingCodeAtTheStartOfAParagraphKeepsItsOriginalTextBelowTheCode() throws Exception {
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "legacy-code-marker", "m=4", new double[]{23, 88, 85, 99});
+        String prefix = "python\nsource_value = choose(input_value)\nreturn source_value\n";
+        String tail = "Next example is a plain paragraph.\nKeep [label] and <angle> literally.\n\nFollow-up\n---------";
+        var candidate = withPlainParagraph(prefix + tail, new double[]{10, 73, 110, 145});
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String revision = store.artifactRevision(candidate);
+        String publishedRevision = store.artifactRevision(old);
+        double[] codeArea = {20, 78, 95, 105};
+        double[] tailArea = {10, 114, 110, 145};
+        String code = "source_value = choose(input_value)\nreturn source_value";
+        var invalidOffset = new FileStorageService.PublishedFormulaResolution(sourceRevision, revision, publishedRevision,
+                1, "legacy-code-marker", "code-region", null, "code", code, "python", "target-paragraph",
+                List.of(), codeArea, prefix.length() + 1, tailArea);
+        assertThrows(IllegalArgumentException.class, () -> files.resolvePublishedFormula(93L, invalidOffset));
+        assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+
+        var decision = new FileStorageService.PublishedFormulaResolution(sourceRevision, revision, publishedRevision,
+                1, "legacy-code-marker", "code-region", null, "code", code, "python", "target-paragraph",
+                List.of(), codeArea, prefix.length(), tailArea);
+        var result = files.resolvePublishedFormula(93L, decision);
+        assertEquals(1, result.get("resolved"));
+        assertEquals(0, result.get("remaining"));
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var blocks = saved.pages().getFirst().blocks();
+        assertEquals("Candidate heading", blocks.getFirst().cleanText());
+        var first = blocks.get(1);
+        assertEquals("code", first.type());
+        assertEquals(DocumentMarkdownWriter.fenced(code, "python"), first.markdown());
+        assertArrayEquals(codeArea, first.rect());
+        var rest = blocks.get(2);
+        assertEquals("target-paragraph", rest.id());
+        assertEquals(tail, rest.cleanText());
+        assertEquals(DocumentMarkdownWriter.inlineText(tail), rest.markdown());
+        assertArrayEquals(tailArea, rest.rect());
+        assertEquals(1, saved.text().split("return source_value", -1).length - 1);
+        assertTrue(saved.text().contains("Next example is a plain paragraph."));
+        assertEquals(true, ((Map<?, ?>) files.markdownOf(93L).get("retrievalReview")).get("canPublish"));
+        assertEquals(old.text(), info.getTextContent());
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.resolvePublishedFormula(93L, decision));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    @Test void correctingAnEntireCodeParagraphResolvesOnlyTheOldMarkersCoveredByTheRegion() throws Exception {
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "first-marker", "f=1", new double[]{22, 92, 85, 102});
+        old = withIndexedFormula(old, "second-marker", "g=2", new double[]{30, 127, 93, 138});
+        old = withIndexedFormula(old, "unrelated-marker", "h=3", new double[]{28, 145, 95, 154});
+        String code = "if first_id == second_id:\n    return True";
+        var candidate = withPlainParagraph("if first_id == second_id:\nreturn True", new double[]{10, 85, 110, 133});
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String revision = store.artifactRevision(candidate);
+        String publishedRevision = store.artifactRevision(old);
+        double[] area = {10, 85, 112, 140};
+        var unrelated = new FileStorageService.PublishedFormulaResolution(sourceRevision, revision, publishedRevision,
+                1, "first-marker", "code-region", null, "code", code, "python", "target-paragraph",
+                List.of("second-marker", "unrelated-marker"), area, null, null);
+        assertThrows(IllegalArgumentException.class, () -> files.resolvePublishedFormula(93L, unrelated));
+        assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+
+        var decision = new FileStorageService.PublishedFormulaResolution(sourceRevision, revision, publishedRevision,
+                1, "first-marker", "code-region", null, "code", code, "python", "target-paragraph",
+                List.of("second-marker"), area, null, null);
+        var result = files.resolvePublishedFormula(93L, decision);
+        assertEquals(2, result.get("resolved"));
+        assertEquals(1, result.get("remaining"));
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var blocks = saved.pages().getFirst().blocks();
+        var codeBlock = blocks.get(1);
+        assertEquals("target-paragraph", codeBlock.id());
+        assertEquals("code", codeBlock.type());
+        assertEquals(DocumentMarkdownWriter.fenced(code, "python"), codeBlock.markdown());
+        assertArrayEquals(area, codeBlock.rect());
+        assertEquals(2, blocks.stream().filter(DocumentBlockReview::isPublishedFormulaExclusion).count());
+        var review = (Map<?, ?>) files.markdownOf(93L).get("retrievalReview");
+        assertEquals(List.of("unrelated-marker"), ((List<?>) review.get("unpreservedFormulas")).stream()
+                .map(item -> ((Map<?, ?>) item).get("blockId")).toList());
+        assertEquals(old.text(), info.getTextContent());
+        verify(mapper, never()).updateById(any(FileInfo.class));
+    }
+
+    private Extraction withPlainParagraph(String text, double[] area) {
+        var base = extraction("Candidate heading", STRUCTURED_PIPELINE_VERSION, null, false);
+        var page = base.pages().getFirst();
+        var blocks = new ArrayList<>(page.blocks());
+        blocks.add(new Block("target-paragraph", "para", text, text, page.page(), area,
+                page.width(), page.height(), .99, "accepted", true, -1, -1, 0, null, null, null, null,
+                DocumentMarkdownWriter.inlineText(text), -1, -1, null));
+        return DocumentMarkdownWriter.render(new Extraction(base.status(), base.text(), base.chars(),
+                base.error(), sourceRevision, base.pipelineVersion(), List.of(new Page(1, page.width(), page.height(),
+                page.coordinateUnit(), page.method(), blocks)), base.report()));
+    }
+
+    @Test void linkingCodeAcrossPagesKeepsBothSourceAreasAndTheExactVerifiedIndentation() throws Exception {
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "unrelated-formula", "z=4", new double[]{15, 57, 95, 66});
+        String firstCode = "def normalize(values):\n    total = len(values)";
+        String verified = "    count = max(total, 1)\n    return [value / count for value in values]";
+        double[] firstArea = {10, 102, 97, 146};
+        double[] continuationArea = {16, 10, 107, 29};
+        var candidate = codeContinuationCandidate(firstCode, firstArea, continuationArea);
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String revision = store.artifactRevision(candidate);
+        String publishedRevision = store.artifactRevision(old);
+        var wrongPage = new FileStorageService.CodeContinuation(sourceRevision, revision, publishedRevision,
+                1, "code-start", 3, "code-next", verified);
+        assertThrows(IllegalArgumentException.class, () -> files.linkCodeContinuation(93L, wrongPage));
+        var wrongBlock = new FileStorageService.CodeContinuation(sourceRevision, revision, publishedRevision,
+                1, "code-start", 2, "next-text", verified);
+        assertThrows(IllegalArgumentException.class, () -> files.linkCodeContinuation(93L, wrongBlock));
+        assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+
+        var request = new FileStorageService.CodeContinuation(sourceRevision, revision, publishedRevision,
+                1, "code-start", 2, "code-next", verified);
+        var result = files.linkCodeContinuation(93L, request);
+        assertEquals(1, result.get("remaining"));
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var start = saved.pages().getFirst().blocks().getFirst();
+        var tail = saved.pages().getLast().blocks().getFirst();
+        assertEquals("code-start", start.id());
+        assertEquals("code-next", tail.id());
+        assertEquals("code", start.type());
+        assertEquals("code", tail.type());
+        assertEquals(1, start.page());
+        assertEquals(2, tail.page());
+        assertArrayEquals(firstArea, start.rect());
+        assertArrayEquals(continuationArea, tail.rect());
+        assertEquals(result.get("groupId"), start.presentation().groupId());
+        assertEquals(start.presentation(), tail.presentation());
+        assertEquals("block", tail.presentation().placement());
+        assertEquals(firstCode, start.cleanText());
+        assertEquals(verified, tail.cleanText());
+        assertEquals(DocumentMarkdownWriter.fenced(firstCode, "python"), start.markdown());
+        assertEquals(DocumentMarkdownWriter.fenced(verified, "python"), tail.markdown());
+        assertTrue(saved.markdown().contains(tail.markdown()));
+        assertTrue(start.indexed() && tail.indexed() && start.end() < tail.start());
+        assertEquals("Language tag", saved.pages().getFirst().blocks().getLast().cleanText());
+        assertEquals("Following text", saved.pages().getLast().blocks().getLast().cleanText());
+        assertEquals(old.text(), info.getTextContent());
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.linkCodeContinuation(93L, request));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    @Test void linkingCodeRejectsAnAlignedLookingParagraphOutsideTheTopOfTheNextPage() throws Exception {
+        var old = extraction("Published heading", PIPELINE_VERSION, null, false);
+        var candidate = codeContinuationCandidate("def calculate():", new double[]{10, 102, 97, 146},
+                new double[]{16, 49, 107, 65});
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String revision = store.artifactRevision(candidate);
+        var request = new FileStorageService.CodeContinuation(sourceRevision, revision, store.artifactRevision(old),
+                1, "code-start", 2, "code-next", "    return 10");
+        assertThrows(IllegalArgumentException.class, () -> files.linkCodeContinuation(93L, request));
+        assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+    }
+
+    @Test void linkingTheBeginningOfAMixedParagraphPreservesTheNextExampleAndRecurringFooters() throws Exception {
+        var old = extraction("Published heading", PIPELINE_VERSION, null, false);
+        var base = codeContinuationCandidate("def total(values):\n    result = sum(values)", new double[]{10, 102, 97, 146},
+                new double[]{16, 10, 107, 65});
+        var first = base.pages().getFirst();
+        var next = base.pages().getLast();
+        var nextBlocks = new ArrayList<>(next.blocks());
+        var firstBlocks = new ArrayList<>(first.blocks());
+        String suffix = "Another example\nprint(values[0])";
+        String prefix = "return resu1t\n";
+        var mixed = new Block("code-next", "para", prefix + suffix, prefix + suffix, 2, new double[]{16, 10, 107, 65},
+                120, 160, .99, "accepted", true, -1, -1);
+        firstBlocks.add(new Block("page-number-a", "para", "34", "34", 1, new double[]{57, 153, 62, 157},
+                120, 160, .99, "accepted", true, -1, -1));
+        nextBlocks.set(0, mixed);
+        nextBlocks.add(new Block("page-number-b", "para", "35", "35", 2, new double[]{57, 153, 62, 157},
+                120, 160, .99, "accepted", true, -1, -1));
+        var candidate = DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, sourceRevision, STRUCTURED_PIPELINE_VERSION,
+                List.of(new Page(1, 120, 160, "pt", "ocr", firstBlocks), new Page(2, 120, 160, "pt", "ocr", nextBlocks)),
+                base.report()));
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+        String revision = store.artifactRevision(candidate);
+        String publishedRevision = store.artifactRevision(old);
+        double[] codeArea = {16, 10, 103, 21};
+        double[] remainderArea = {16, 31, 107, 65};
+        var unsafe = new FileStorageService.CodeContinuation(sourceRevision, revision, publishedRevision,
+                1, "code-start", 2, "code-next", "    return result", prefix.length() - 2, codeArea, remainderArea);
+        assertThrows(IllegalArgumentException.class, () -> files.linkCodeContinuation(93L, unsafe));
+        assertEquals(revision, store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+        var repair = new FileStorageService.CodeContinuation(sourceRevision, revision, publishedRevision,
+                1, "code-start", 2, "code-next", "    return result", prefix.length(), codeArea, remainderArea);
+        files.linkCodeContinuation(93L, repair);
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var blocks = saved.pages().getLast().blocks();
+        assertEquals("    return result", blocks.get(0).cleanText());
+        assertArrayEquals(codeArea, blocks.get(0).rect());
+        assertEquals(saved.pages().getFirst().blocks().getFirst().presentation(), blocks.get(0).presentation());
+        assertEquals(suffix, blocks.get(1).cleanText());
+        assertArrayEquals(remainderArea, blocks.get(1).rect());
+        assertEquals("34", saved.pages().getFirst().blocks().getLast().cleanText());
+        assertEquals("35", blocks.getLast().cleanText());
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    private Extraction codeContinuationCandidate(String firstCode, double[] firstArea, double[] continuationArea) {
+        String sourceTail = "count = max(total, 1)\nreturn [value / count for value in values]";
+        var first = new Block("code-start", "code", firstCode, firstCode, 1, firstArea,
+                120, 160, .99, "accepted", true, -1, -1, 0, null, null, null, null,
+                DocumentMarkdownWriter.fenced(firstCode, "python"), -1, -1, null);
+        var badge = new Block("code-label", "para", "Language tag", "Language tag", 1,
+                new double[]{99, 95, 117, 103}, 120, 160, .99, "accepted", true, -1, -1);
+        var next = new Block("code-next", "para", sourceTail, sourceTail, 2, continuationArea,
+                120, 160, .99, "accepted", true, -1, -1);
+        var following = new Block("next-text", "para", "Following text", "Following text", 2,
+                new double[]{16, 72, 107, 86}, 120, 160, .99, "accepted", true, -1, -1);
+        return DocumentMarkdownWriter.render(new Extraction("ok", "", 0, null, sourceRevision, STRUCTURED_PIPELINE_VERSION,
+                List.of(new Page(1, 120, 160, "pt", "ocr", List.of(first, badge)),
+                        new Page(2, 120, 160, "pt", "ocr", List.of(next, following))),
+                new QualityReport(2, 2, 0, 0, .99, List.of(), false, false)));
+    }
+
+    @Test void keepingAnOldBracketedFormulaReplacesTheAlignedLiteralParagraphInPlace() throws Exception {
+        double[] oldRect = {10, 80, 110, 115};
+        String latex = "[ h_{l+1} = h_l + \\text{Layer}(h_l) \\quad (\\text{或 Post-Norm 形式}) ]";
+        String literal = "[h_{l+1} =h_I + \\text{Layer}(h_I) \\quad(\\text{或Post-Norm形式})]";
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "old-equation", latex, oldRect);
+        var candidate = withLiteralFormulaBlock(extraction("Candidate heading", STRUCTURED_PIPELINE_VERSION, null, false),
+                "misread-para", "para", literal, new double[]{14, 82, 106, 100});
+        candidate = withLiteralFormulaBlock(candidate, "elsewhere-example", "code", literal, new double[]{14, 128, 106, 144});
+        publish(old);
+        store.savePendingScan(93L, source, candidate);
+
+        var item = literalFormulaReviewItem();
+        assertEquals(literal, item.get("candidateLiteralText"));
+        assertEquals("misread-para", item.get("candidateBlockId"));
+        assertFalse(item.containsKey("candidateLatex"));
+        assertEquals(true, item.get("canUsePublished"));
+        assertEquals(false, item.get("canUseCandidate"));
+        assertEquals(false, item.get("canBulkRetain"));
+        var request = new FileStorageService.PublishedFormulaResolution(sourceRevision, store.artifactRevision(candidate),
+                store.artifactRevision(old), 1, "old-equation", "published", null);
+        assertEquals(0, files.resolvePublishedFormula(93L, request).get("remaining"));
+
+        var saved = store.readPendingScan(93L, source).orElseThrow();
+        var blocks = saved.pages().getFirst().blocks();
+        assertEquals(3, blocks.size());
+        var formula = blocks.get(1);
+        assertEquals("misread-para", formula.id());
+        assertEquals("formula", formula.type());
+        assertEquals(latex, formula.latex());
+        assertArrayEquals(oldRect, formula.rect());
+        assertTrue(formula.indexed());
+        assertEquals("elsewhere-example", blocks.get(2).id());
+        assertEquals("code", blocks.get(2).type());
+        assertEquals(DocumentMarkdownWriter.fenced(literal, "latex"), blocks.get(2).markdown());
+        assertEquals(true, ((Map<?, ?>) files.markdownOf(93L).get("retrievalReview")).get("canPublish"));
+        assertEquals(old.text(), info.getTextContent());
+        assertThrows(FileStorageService.BlockRecognitionRevisionChanged.class, () -> files.resolvePublishedFormula(93L, request));
+        verify(mapper, never()).updateById(any(FileInfo.class));
+    }
+
+    @Test void literalFormulaReplacementRequiresOneWholeUniqueParagraphWithoutConflictingFormulas() throws Exception {
+        double[] oldRect = {10, 76, 110, 111};
+        double[] nearRect = {14, 81, 106, 99};
+        String latex = "[ f_{l+1}=f_l + \\text{Scale Up}(f_l) ]";
+        var old = withIndexedFormula(extraction("Published heading", PIPELINE_VERSION, null, false),
+                "old-equation", latex, oldRect);
+        var base = extraction("Candidate heading", STRUCTURED_PIPELINE_VERSION, null, false);
+        publish(old);
+        var match = withLiteralFormulaBlock(base, "literal", "para", latex, nearRect);
+        var duplicate = withLiteralFormulaBlock(match, "duplicate", "para", latex, nearRect);
+        var overlapping = withIndexedFormula(match, "overlap", "x=7", nearRect);
+        for (var ambiguous : List.of(duplicate, overlapping)) {
+            store.savePendingScan(93L, source, ambiguous);
+            var item = literalFormulaReviewItem();
+            assertFalse(item.containsKey("candidateLiteralText"));
+            assertEquals(false, item.get("canUsePublished"));
+            assertEquals(false, item.get("canBulkRetain"));
+            var request = new FileStorageService.PublishedFormulaResolution(sourceRevision, store.artifactRevision(ambiguous),
+                    store.artifactRevision(old), 1, "old-equation", "published", null);
+            assertThrows(IllegalArgumentException.class, () -> files.resolvePublishedFormula(93L, request));
+            assertEquals(store.artifactRevision(ambiguous), store.artifactRevision(store.readPendingScan(93L, source).orElseThrow()));
+        }
+        var mismatches = List.of(
+                withLiteralFormulaBlock(base, "fenced", "code", latex, nearRect),
+                withLiteralFormulaBlock(base, "neighbor", "para", latex, new double[]{14, 118, 106, 136}),
+                withLiteralFormulaBlock(base, "larger", "para", "Example: " + latex, nearRect),
+                withLiteralFormulaBlock(base, "changed-op", "para", latex.replace('+', '-'), nearRect),
+                withLiteralFormulaBlock(base, "changed-label", "para", latex.replace("Scale Up", "ScaleUp"), nearRect));
+        for (var mismatch : mismatches) {
+            store.savePendingScan(93L, source, mismatch);
+            assertFalse(literalFormulaReviewItem().containsKey("candidateLiteralText"));
+        }
+        verifyNoInteractions(events);
+    }
+
+    private Map<?, ?> literalFormulaReviewItem() {
+        var review = (Map<?, ?>) files.markdownOf(93L).get("retrievalReview");
+        return (Map<?, ?>) ((List<?>) review.get("unpreservedFormulas")).getFirst();
+    }
+
+    private Extraction withLiteralFormulaBlock(Extraction input, String id, String type, String text, double[] rect) {
+        var page = input.pages().getFirst();
+        var blocks = new ArrayList<>(page.blocks());
+        String markdown = "code".equals(type) ? DocumentMarkdownWriter.fenced(text, "latex")
+                : DocumentMarkdownWriter.inlineText(text);
+        blocks.add(new Block(id, type, text, text, page.page(), rect, page.width(), page.height(), .99,
+                "accepted", true, -1, -1, 0, null, null, null, null, markdown, -1, -1, null));
+        return DocumentMarkdownWriter.render(new Extraction(input.status(), input.text(), input.chars(), input.error(),
+                input.sourceSha256(), input.pipelineVersion(), List.of(new Page(page.page(), page.width(), page.height(),
+                page.coordinateUnit(), page.method(), blocks)), input.report()));
     }
 
     private static boolean hasColor(BufferedImage image, Color color) {

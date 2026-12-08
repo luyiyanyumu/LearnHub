@@ -31,6 +31,7 @@ import java.util.Set;
 /** Local format adapters only. No document can select a model, network endpoint, or output filesystem path. */
 public final class DocumentFormatAdapter {
     private DocumentFormatAdapter() { }
+    static final long MAX_STRUCTURED_SOURCE_BYTES = 64L * 1024 * 1024;
     private static final int MAX_SPREADSHEET_COLUMNS = 1000;
     private static final int MAX_SPREADSHEET_PADDING_CELLS = 100_000;
     private static final int MAX_DELIMITED_COLUMNS = 100_000;
@@ -49,10 +50,11 @@ public final class DocumentFormatAdapter {
             Map.entry("scala", "scala"), Map.entry("dart", "dart"), Map.entry("tex", "latex"), Map.entry("toml", "toml"),
             Map.entry("ini", "ini"), Map.entry("properties", "properties"), Map.entry("conf", "text"), Map.entry("env", "dotenv"));
 
-    public static boolean structured(String ext) { return Set.of("docx", "docm", "xlsx", "xlsm", "xls", "pptx", "pptm", "ppt").contains(ext); }
+    public static boolean structured(String ext) { return Set.of("docx", "docm", "xlsx", "xlsm", "xls", "pptx", "pptm", "ppt", "epub").contains(ext); }
 
     public static DocumentIngestionService.Extraction extract(Path path, String ext) throws IOException {
-        if (Files.size(path) > 64L * 1024 * 1024) throw new IOException("文档超过 64 MiB 转换上限，原件已保留");
+        if (Files.size(path) > MAX_STRUCTURED_SOURCE_BYTES) throw new IOException("文档超过 64 MiB 转换上限，原件已保留");
+        if ("epub".equals(ext)) return EpubDocumentReader.extract(path);
         if (Set.of("docx", "docm").contains(ext)) return new WordLayoutExtractor().extractForIngestion(path);
         if (Set.of("xlsx", "xlsm", "xls").contains(ext)) return spreadsheet(path);
         if (Set.of("pptx", "pptm", "ppt").contains(ext)) return slides(path, ext);

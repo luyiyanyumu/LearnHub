@@ -1,5 +1,6 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
 import org.dyh.learnhub.service.FileStorageService.BlockRecognitionPlan;
 import org.dyh.learnhub.service.FileStorageService.BlockRecognitionRef;
 import org.dyh.learnhub.service.FileStorageService.BlockRecognitionRequest;
@@ -46,12 +47,39 @@ class DocumentBlockRecognitionJobsTest {
         vision = mock(DocumentVisionClient.class);
         comparison = mock(DocumentFormulaComparison.class);
         when(ocrRouting.pinBatch()).thenReturn(() -> { });
+        when(vision.pinRecognitionTarget()).thenReturn(() -> { });
         jobs = new DocumentBlockRecognitionJobs(files, ocrRouting, vision, comparison);
     }
 
     @AfterEach void cleanup() {
         jobs.close();
         System.setProperty("user.dir", priorDirectory);
+    }
+
+    @Test void allBlocksShareTheirSubmittingOperationAndTheNextJobGetsItsOwnRun() throws Exception {
+        var targets = List.of(target(1), target(2));
+        when(files.planBlockRecognition(eq(FILE), anyString(), eq(SOURCE), eq(REPORT)))
+                .thenReturn(new BlockRecognitionPlan(targets, 0));
+        var observed = new java.util.concurrent.CopyOnWriteArrayList<ModelUsageRun.Run>();
+        when(files.recognizeExtractionBlock(eq(FILE), any())).thenAnswer(call -> {
+            observed.add(ModelUsageRun.currentOrNew("单块识别"));
+            return new DocumentBlockRecognition.Preview("合成正文", "text", "ocr");
+        });
+
+        ModelUsageRun.Run request;
+        try (var scope = ModelUsageRun.start("合成资料清洗")) {
+            request = ModelUsageRun.currentOrNew("资料清洗");
+            jobs.start(FILE, "published", SOURCE, REPORT, "ocr");
+        }
+        assertEquals(2, completed("published").ready());
+        assertEquals(List.of(request, request), observed);
+
+        jobs.start(FILE, "candidate", SOURCE, REPORT, "ocr");
+        assertEquals(2, completed("candidate").ready());
+        assertEquals(4, observed.size());
+        assertEquals(observed.get(2), observed.get(3));
+        assertNotEquals(request.id(), observed.get(2).id());
+        assertEquals("批量重新识别", observed.get(2).label());
     }
 
     @Test void handlesEveryBlockAndReturnsOnlyMatchingDraftsAfterAReportUpdateAndRestart() throws Exception {
@@ -350,6 +378,70 @@ class DocumentBlockRecognitionJobsTest {
             Thread.sleep(10);
         } while (System.nanoTime() < deadline);
         throw new AssertionError("synthetic job did not finish");
+    }
+
+    @Test void explicitSelectionKeepsFormulaDraftsAndRequiresTheRightJobForEverySelectedRef() throws Exception {
+        var first = target(1);
+        var skipped = target(2);
+        var outside = target(3);
+        var last = target(28);
+        var refs = List.of(skipped.block(), first.block(), last.block());
+        var candidate = new DocumentBlockRecognition.Preview("x + y", "formula", "vision");
+        when(files.planBlockRecognition(FILE, "candidate", SOURCE, REPORT))
+                .thenReturn(new BlockRecognitionPlan(List.of(skipped, outside), 0));
+        when(files.recognizeExtractionBlock(eq(FILE), any()))
+                .thenReturn(new DocumentBlockRecognition.Preview("合成旧候选", "text", "ocr"));
+        jobs.start(FILE, "candidate", SOURCE, REPORT, "ocr");
+        assertEquals(2, completed("candidate").ready());
+        when(files.planSelectedBlockRecognition(FILE, "candidate", SOURCE, REPORT, Set.copyOf(refs)))
+                .thenReturn(new BlockRecognitionPlan(List.of(first, last), 1));
+        var entered = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        when(files.recognizeSelectedExtractionBlock(eq(FILE), any(), anyString())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(finish.await(5, TimeUnit.SECONDS));
+            return candidate;
+        });
+        try (var saving = jobs.beginIndividualReview(FILE)) {
+            assertThrows(IllegalArgumentException.class, () -> jobs.start(FILE, "candidate", SOURCE, REPORT, "vision", refs));
+        }
+        assertThrows(IllegalArgumentException.class, () -> jobs.start(FILE, "candidate", SOURCE, REPORT, "vision", List.of()));
+        assertThrows(IllegalArgumentException.class, () -> jobs.start(FILE, "candidate", SOURCE, REPORT, "vision", List.of(first.block(), first.block())));
+        var started = jobs.start(FILE, "candidate", SOURCE, REPORT, "vision", refs);
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertTrue(started.explicitSelection());
+            assertEquals(started.id(), jobs.start(FILE, "candidate", SOURCE, REPORT, "vision", refs.reversed()).id());
+            assertThrows(IllegalArgumentException.class, () -> jobs.start(FILE, "candidate", SOURCE, REPORT, "vision", List.of(first.block())));
+            assertThrows(IllegalArgumentException.class, () -> jobs.beginIndividualReview(FILE));
+            assertThrows(BlockRecognitionRevisionChanged.class, () ->
+                    jobs.withConfirmationCandidates(FILE, "candidate", SOURCE, started.id(), reader -> null));
+        } finally { finish.countDown(); }
+        var done = completed("candidate");
+        assertEquals(3, done.total());
+        assertEquals(2, done.ready());
+        assertEquals(1, done.skipped());
+        assertEquals(0, done.confirmed());
+        verify(files, never()).confirmMatchingBlockFormulas(anyLong(), anyString(), anyString(), anyString(), anyMap());
+        jobs.close();
+        jobs = new DocumentBlockRecognitionJobs(files, ocrRouting, vision, comparison);
+        when(files.blockRecognitionFingerprints(FILE, "candidate", SOURCE, REPORT, refs))
+                .thenReturn(Map.of(first.block(), first.fingerprint(), skipped.block(), skipped.fingerprint(), last.block(), last.fingerprint()));
+        var available = jobs.results(FILE, "candidate", SOURCE, REPORT, refs);
+        assertEquals(List.of(1,28), available.stream().map(DocumentBlockRecognitionJobs.Item::page).toList());
+        assertEquals(List.of(candidate, candidate), available.stream().map(DocumentBlockRecognitionJobs.Item::preview).toList());
+        jobs.withConfirmationCandidates(FILE, "candidate", SOURCE, started.id(), reader -> {
+            assertEquals(candidate, reader.apply(first, false).preview());
+            assertNotNull(reader.apply(skipped, false).error());
+            assertNull(reader.apply(skipped, false).preview());
+            assertEquals("合成旧候选", reader.apply(outside, false).preview().content());
+            assertNull(reader.apply(target(4), false));
+            assertNotNull(reader.apply(new BlockRecognitionTarget(first.block(), "changed"), false).error());
+            assertThrows(IllegalArgumentException.class, () -> jobs.beginIndividualReview(FILE));
+            return null;
+        });
+        assertThrows(BlockRecognitionRevisionChanged.class, () ->
+                jobs.withConfirmationCandidates(FILE, "candidate", SOURCE, "wrong-job", reader -> null));
     }
 
     private static BlockRecognitionTarget target(int page) {

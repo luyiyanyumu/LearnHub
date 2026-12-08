@@ -10,6 +10,7 @@ import MermaidPreview from './MermaidPreview.vue'
 import { codeBlockChange, codeBlockDocument } from '../utils/codeBlockViewState.js'
 import { createCodeBlockViewport } from '../utils/codeBlockViewport.js'
 import { highlightCodeBlockLines, loadCodeBlockLanguage } from '../utils/codeBlockHighlight.js'
+import { TERMINAL_CODE_LANGUAGES, detectTerminalCodeLanguage, terminalCodeLanguage } from '../utils/terminalCodeLanguages.js'
 
 const props = defineProps(nodeViewProps)
 const host = ref(null)
@@ -35,10 +36,22 @@ let viewport
 let readingActive = false
 let highlightVersion = 0
 
-const LANGS = ['mermaid', 'python', 'java', 'javascript', 'typescript', 'vue', 'html', 'css', 'json', 'yaml', 'xml', 'sql', 'go', 'rust', 'c', 'cpp', 'csharp', 'php', 'ruby', 'kotlin', 'markdown', 'plaintext']
+const LANGS = ['auto', 'mermaid', 'python', 'java', 'javascript', 'typescript', 'vue', 'html', 'css', 'json', 'yaml', 'xml', 'sql',
+  ...TERMINAL_CODE_LANGUAGES.map(({ value }) => value), 'go', 'rust', 'c', 'cpp', 'csharp', 'php', 'ruby', 'kotlin', 'markdown', 'plaintext']
+const isAutomatic = computed(() => ['', 'auto'].includes(String(props.node.attrs.language ?? '').trim().toLowerCase()))
+const detectedLanguage = computed(() => isAutomatic.value ? detectTerminalCodeLanguage(props.node.attrs.code) : '')
+const renderLanguage = computed(() => isAutomatic.value ? detectedLanguage.value : props.node.attrs.language)
+const selectedLanguage = computed(() => isAutomatic.value ? 'auto' : terminalCodeLanguage(props.node.attrs.language) || props.node.attrs.language)
+function languageLabel(value) {
+  const language = value === 'auto' ? detectedLanguage.value : value
+  const label = TERMINAL_CODE_LANGUAGES.find(option => option.value === language)?.label || language
+  if (value !== 'auto') return label
+  return label ? `自动识别 · ${label}` : '自动识别'
+}
 const languageOptions = computed(() => {
-  const current = props.node.attrs.language
-  return current && !LANGS.includes(current) ? [current, ...LANGS] : LANGS
+  const current = selectedLanguage.value
+  const options = LANGS.includes(current) ? LANGS : [current, ...LANGS]
+  return options.map(value => ({ value, label: languageLabel(value) }))
 })
 
 /**
@@ -53,14 +66,13 @@ async function prepareReading() {
   if (view.value || disposed || !previewActive.value || !readingActive || !showSource.value || collapsed.value || highlightedLines.value) return
   const version = ++highlightVersion
   const source = codeBlockDocument(props.node.attrs.code)
-  const language = props.node.attrs.language
-  const support = await loadCodeBlockLanguage(language)
+  const support = await loadCodeBlockLanguage(renderLanguage.value)
   if (disposed || props.editor.isDestroyed || view.value || !previewActive.value || !readingActive || !showSource.value || collapsed.value || version !== highlightVersion) return
   highlightedLines.value = highlightCodeBlockLines(source, support)
 }
 
 function changeLang(language) {
-  props.updateAttributes({ language })
+  props.updateAttributes({ language: language === 'auto' ? '' : language })
 }
 
 async function setMermaidMode(mode) {
@@ -88,7 +100,7 @@ async function copyCode() {
 async function configureLanguage() {
   if (!view.value) return
   const version = ++languageVersion
-  const language = await loadCodeBlockLanguage(props.node.attrs.language)
+  const language = await loadCodeBlockLanguage(renderLanguage.value)
   if (disposed || props.editor.isDestroyed || version !== languageVersion) return
   view.value?.dispatch({ effects: langComp.reconfigure(language || []) })
 }
@@ -160,16 +172,13 @@ onMounted(() => {
   }
 })
 
-watch(
-  () => props.node.attrs.language,
-  () => {
-    mermaidMode.value = 'preview'
-    highlightVersion++
-    highlightedLines.value = null
-    prepareReading()
-    configureLanguage()
-  },
-)
+watch(() => props.node.attrs.language, () => { mermaidMode.value = 'preview' })
+watch(renderLanguage, () => {
+  highlightVersion++
+  highlightedLines.value = null
+  prepareReading()
+  configureLanguage()
+})
 
 watch(() => props.node.attrs.code, code => {
   highlightVersion++
@@ -209,16 +218,18 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
         </div>
       </template>
       <template v-else>
-      <el-select v-if="!readonly && controlsMounted" ref="languageSelect" class="cm-lang" size="small" :model-value="node.attrs.language || 'plaintext'"
+      <el-select v-if="!readonly && controlsMounted" ref="languageSelect" class="cm-lang" size="small" :model-value="selectedLanguage"
+        :class="{ 'cm-lang-detected': detectedLanguage }"
         aria-label="代码语言" filterable @change="changeLang" @visible-change="open => { if (open) languageOptionsMounted = true }">
-        <template v-if="languageOptionsMounted"><el-option v-for="language in languageOptions" :key="language" :label="language" :value="language" /></template>
+        <template v-if="languageOptionsMounted"><el-option v-for="language in languageOptions" :key="language.value" :label="language.label" :value="language.value" /></template>
       </el-select>
       <button v-else-if="!readonly" type="button" class="cm-lang cm-lang-trigger" aria-label="代码语言" aria-haspopup="listbox"
+        :class="{ 'cm-lang-detected': detectedLanguage }"
         @mousedown.prevent="activateLanguage(true)" @focus="activateLanguage()" @keydown.enter.prevent="activateLanguage(true)" @keydown.space.prevent="activateLanguage(true)">
-        <span>{{ node.attrs.language || 'plaintext' }}</span><span aria-hidden="true">⌄</span>
+        <span>{{ languageLabel(selectedLanguage) }}</span><span aria-hidden="true">⌄</span>
       </button>
       <!-- 只读时语言是静态标签：没有语言就不显示（跟下拉没选中时的空白一致） -->
-      <span v-else-if="node.attrs.language" class="cm-lang-text">{{ node.attrs.language }}</span>
+      <span v-else-if="node.attrs.language || detectedLanguage" class="cm-lang-text">{{ languageLabel(selectedLanguage) }}</span>
       <span class="cm-head-spacer" />
       <el-button class="cm-btn" text size="small" @click="copyCode">{{ copied ? '已复制' : '复制代码' }}</el-button>
       <el-button class="cm-btn" text size="small" :aria-expanded="!collapsed" @click="collapsed = !collapsed">{{ collapsed ? '展开' : '折叠' }}</el-button>
@@ -227,8 +238,8 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
     <MermaidPreview v-if="isMermaid" ref="diagramPreview" v-show="!collapsed && !showSource" :source="node.attrs.code || ''" :active="previewActive && !collapsed && !showSource" />
     <div v-if="isMermaid" v-show="!collapsed && showSource" class="diagram-source-meta" contenteditable="false">
       <span>{{ readonly ? '查看源码' : '编辑源码后，切换预览查看效果' }}</span>
-      <el-select v-if="!readonly && controlsMounted" ref="languageSelect" class="cm-lang" size="small" :model-value="node.attrs.language" aria-label="代码语言" filterable @change="changeLang" @visible-change="open => { if (open) languageOptionsMounted = true }">
-        <template v-if="languageOptionsMounted"><el-option v-for="language in languageOptions" :key="language" :label="language" :value="language" /></template>
+      <el-select v-if="!readonly && controlsMounted" ref="languageSelect" class="cm-lang" size="small" :model-value="selectedLanguage" aria-label="代码语言" filterable @change="changeLang" @visible-change="open => { if (open) languageOptionsMounted = true }">
+        <template v-if="languageOptionsMounted"><el-option v-for="language in languageOptions" :key="language.value" :label="language.label" :value="language.value" /></template>
       </el-select>
       <button v-else-if="!readonly" type="button" class="cm-lang cm-lang-trigger" aria-label="代码语言" aria-haspopup="listbox" @mousedown.prevent="activateLanguage(true)" @focus="activateLanguage()" @keydown.enter.prevent="activateLanguage(true)" @keydown.space.prevent="activateLanguage(true)"><span>{{ node.attrs.language || 'plaintext' }}</span><span aria-hidden="true">⌄</span></button>
     </div>
@@ -282,6 +293,7 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
 .cm-btn:hover { background: color-mix(in srgb, var(--app-text-1) 8%, transparent); color: var(--app-text-1); }
 .cm-btn:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
 @media (max-width: 480px) { .cm-head { padding: 6px; gap: 4px; } .cm-lang { width: 106px; } .cm-btn.el-button { padding: 2px 6px; } }
+.cm-lang.cm-lang-detected { width: 184px; max-width: 100%; }
 /* 行号对齐：不要自定义 line-height，交给 CodeMirror 自带对齐 */
 .code-block-cm-host :deep(.cm-editor),
 .code-block-cm-host :deep(.cm-editor .cm-scroller),

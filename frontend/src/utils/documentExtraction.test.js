@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { confidenceLabel, extractionBlocks, extractionStatus, extractionQualityLabel, extractionBlockTypeLabel, extractionSourceLabel, extractionMediaLabel } from './documentExtraction.js'
+import { confidenceLabel, extractionBlocks, extractionStatus, extractionQualityLabel, extractionBlockTypeLabel, extractionSourceLabel, extractionMediaLabel, extractionReviewCount, isLocalImageScanReview } from './documentExtraction.js'
 
 test('unprocessed and partial reports cannot be presented as a successful extraction', () => {
   assert.equal(extractionStatus(null).type, 'info')
@@ -28,6 +28,71 @@ test('a saved multimodal review identifies an accepted block without reopening i
   ] }] })
   assert.equal(extractionMediaLabel(block), '已多模态核对')
   assert.equal(block.needsReview, false)
+})
+
+const localScanHash = '6'.repeat(64)
+const localScanSrc = `assets/${localScanHash}.png`
+const localScanAsset = { name: localScanSrc, sha256: localScanHash, mediaType: 'image/png', bytes: 64 }
+const localScanMessage = '本地高精度扫描：high-quality-v2；结果：needs_review；合格块：2；待核对块：1'
+const localScanParent = { id: 'synthetic-figure', type: 'figure', src: localScanSrc, quality: 'non_text', indexed: false,
+  markdown: `![合成原图](${localScanSrc})` }
+const localScanMarker = { id: 'synthetic-figure-local-scan', type: 'para', src: localScanSrc, quality: 'accepted', indexed: true,
+  cleanText: '已收录的合成片段', latexMessage: localScanMessage,
+  presentation: { placement: 'annotation', sourceRef: `local-scan:high-quality-v2:${localScanSrc}` } }
+
+test('indexed Word image scans with partial results enter review without discarding accepted text', () => {
+  const blocks = Array.from({ length: 23 }, (_, index) => {
+    const id = `image-${index}`
+    return [{ ...localScanParent, id }, { ...localScanMarker, id: `${id}-local-scan` }]
+  }).flat()
+  const artifact = { pages: [{ page: 1, coordinateUnit: 'chapter', blocks }], assets: [localScanAsset] }
+  const pending = extractionBlocks(artifact).filter(row => row.needsReview)
+  assert.equal(extractionReviewCount(artifact), 23)
+  assert.equal(pending.length, 23)
+  assert.ok(pending.every(row => row.localImageScanReview && row.indexed && !row.rejected))
+  assert.equal(pending[0].text, localScanMarker.cleanText)
+  assert.equal(extractionMediaLabel(pending[0]), '图片文字待核对')
+})
+
+test('image scan review requires its exact result, unique same-page parent, and approved PNG', () => {
+  assert.equal(isLocalImageScanReview(localScanMarker), true)
+  for (const patch of [
+    { type: 'text' }, { id: 'other' }, { src: 'unverified.png' },
+    { presentation: { sourceRef: `local-scan:other-profile:${localScanSrc}` } },
+    { latexMessage: localScanMessage.replace('needs_review', 'needs_reviews') },
+    { latexMessage: localScanMessage.replace('needs_review', 'accepted') },
+    { quality: 'review_original' }, { quality: 'review_excluded' },
+    { latexMessage: `${localScanMessage}；已人工核对` },
+    { latexMessage: `${localScanMessage}；已保留原图与已收录文字` },
+  ]) assert.equal(isLocalImageScanReview({ ...localScanMarker, ...patch }), false)
+
+  const unindexed = { ...localScanMarker, indexed: false, quality: 'local_scan_review', cleanText: '' }
+  const correct = { page: 1, blocks: [localScanParent, unindexed] }
+  assert.equal(extractionReviewCount({ pages: [correct], assets: [localScanAsset] }), 1)
+  for (const artifact of [
+    { pages: [correct] },
+    { pages: [correct], assets: [{ ...localScanAsset, mediaType: 'image/jpeg' }] },
+    { pages: [{ page: 1, blocks: [localScanParent] }, { page: 2, blocks: [unindexed] }], assets: [localScanAsset] },
+    { pages: [{ page: 1, blocks: [localScanParent, { ...localScanParent }, unindexed] }], assets: [localScanAsset] },
+    { pages: [{ page: 1, blocks: [{ ...localScanParent, id: 'other-figure' }, unindexed] }], assets: [localScanAsset] },
+    { pages: [{ page: 1, blocks: [localScanParent, unindexed, { ...unindexed }] }], assets: [localScanAsset] },
+    { pages: [{ page: 1, blocks: [localScanParent, { ...unindexed, presentation: null }] }], assets: [localScanAsset] },
+  ]) {
+    assert.ok(extractionBlocks(artifact).filter(row => row.id === unindexed.id).every(row => !row.localImageScanReview && !row.needsReview))
+  }
+})
+
+test('EPUB code candidates can only be reviewed against their own recorded parent image', () => {
+  const candidate = { ...localScanMarker, type: 'code', quality: 'local_scan_review', indexed: false,
+    presentation: { placement: 'block', sourceRef: 'local-scan:epub-image-v1:' + localScanSrc } }
+  const blocks = [localScanParent, candidate]
+  const row = extractionBlocks({ assets: [localScanAsset], pages: [{ page: 1, blocks }] })[1]
+  assert.equal(row.localImageScanReview, true)
+  assert.equal(extractionMediaLabel(row), '图片代码待核对')
+  assert.equal(row.needsReview, true)
+  assert.equal(extractionSourceLabel(row.method), '本地图片识别')
+  assert.equal(extractionBlocks({ assets: [], pages: [{ page: 1, blocks }] })[1].needsReview, false)
+  assert.equal(isLocalImageScanReview({ ...candidate, presentation: localScanMarker.presentation }), false)
 })
 
 test('saved formula agreements and cloud reviews are labeled as automatic reviews', () => {

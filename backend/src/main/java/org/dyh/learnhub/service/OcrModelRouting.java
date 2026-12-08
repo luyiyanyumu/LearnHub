@@ -32,12 +32,19 @@ public class OcrModelRouting {
         this.structureOcr = structureOcr;
     }
 
-    record Endpoint(URI base, String key, String label) {
+    record Endpoint(URI base, String key, String label, String model) {
+        Endpoint(URI base, String key, String label) { this(base, key, label, ""); }
+
         void authenticate(HttpRequest.Builder request) {
             if (key != null && !key.isEmpty()) request.header("Authorization", "Bearer " + key);
         }
 
         @Override public String toString() { return "OCR endpoint"; }
+
+        boolean isLocalSidecar(String composeService) {
+            String host = base.getHost().toLowerCase(Locale.ROOT);
+            return LOOPBACK_HOSTS.contains(host) || host.equals(composeService);
+        }
     }
 
     private record Resolved(Endpoint endpoint, String error) {
@@ -97,7 +104,7 @@ public class OcrModelRouting {
             throw new IllegalArgumentException("云端 OCR 地址需使用 HTTPS，本地调试可用回环或 Docker 主机地址");
         if ((cloud && key.isEmpty()) || key.length() > 4096 || key.chars().anyMatch(c -> c <= 32 || c >= 127))
             throw new IllegalArgumentException("OCR API Key 缺失或格式无效");
-        return new Endpoint(base, key, Objects.toString(profile.getName(), ""));
+        return new Endpoint(base, key, Objects.toString(profile.getName(), ""), Objects.toString(profile.getModel(), ""));
     }
 
     static URI base(String value) {

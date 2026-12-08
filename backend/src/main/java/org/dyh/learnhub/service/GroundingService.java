@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -153,7 +154,7 @@ public class GroundingService {
                 + "\n\n【系统检索到的材料】\n" + evidence
                 + "\n\n【助手回答】\n" + answer;
         ModelRouting.ModelTarget t = routing.forTask(ModelRouting.TASK_GROUNDING);
-        try {
+        try (var usage = ModelUsageContext.open("答案核对", t.label())) {
             JsonNode node = client.chat(List.of(
                             Map.of("role", "system", "content", system),
                             Map.of("role", "user", "content", user)),
@@ -338,10 +339,13 @@ public class GroundingService {
         long left = deadline - System.nanoTime();
         if (left <= 0) throw new java.net.http.HttpTimeoutException("核验剩余时间不足");
         Duration timeout = Duration.ofNanos(Math.min(REQUEST_TIMEOUT.toNanos(), left));
-        var result = client.chatFull(List.of(Map.of("role", "system", "content", system),
-                        Map.of("role", "user", "content", user)), null,
-                target.baseUrl(), target.apiKey(), target.model(), maxTokens, 0.1,
-                "disabled", null, timeout);
+        DeepSeekClient.ChatResult result;
+        try (var usage = ModelUsageContext.open("答案核对", target.label())) {
+            result = client.chatFull(List.of(Map.of("role", "system", "content", system),
+                            Map.of("role", "user", "content", user)), null,
+                    target.baseUrl(), target.apiKey(), target.model(), maxTokens, 0.1,
+                    "disabled", null, timeout);
+        }
         if (result.truncated()) throw new IllegalArgumentException("核对响应被截断");
         JsonNode parsed = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)

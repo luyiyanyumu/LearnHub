@@ -31,7 +31,92 @@ def payload(lines, regions, formulae=()):
     }
 
 
+def located_rows(values):
+    return [Line(text, (x, y, x + 6 * len(text), y + 10), .96) for text, x, y in values]
+
+
 class StructureTests(unittest.TestCase):
+    def test_python_block_preserves_indentation_without_consuming_neighboring_prose(self):
+        rows = [
+            ("合成示例的说明", 20, 665),
+            ("python", 520, 692),
+            ("import statistics", 30, 706),
+            ("def synthetic_pick(values: list[int]):", 30, 720),
+            ('"""Return a selected value.', 54, 734),
+            ("二11", 54, 748),
+            ("results: list[int] = []", 54, 762),
+            ("for value in values:", 54, 776),
+            ("if value > 0:", 78, 790),
+            ("results.append(value)", 102, 804),
+            ("合成页脚", 20, 860),
+        ]
+        lines = located_rows(rows)
+        result = assemble_page(payload(lines, [("text", (15, 658, 580, 880), "")]),
+                               600, 900, lambda *_: None)
+        before, code, after = result["blocks"]
+        self.assertEqual(("para", rows[0][0]), (before["type"], before["text"]))
+        self.assertEqual(("code", "python", (30, 706, 258, 814)),
+                         (code["type"], code["language"], code["rect"]))
+        self.assertEqual(
+            'import statistics\ndef synthetic_pick(values: list[int]):\n'
+            '    """Return a selected value.\n    二11\n    results: list[int] = []\n'
+            '    for value in values:\n        if value > 0:\n            results.append(value)',
+            code["text"],
+        )
+        self.assertEqual(("para", rows[-1][0]), (after["type"], after["text"]))
+
+    def test_python_continuation_uses_the_code_column_and_stops_before_a_new_example(self):
+        rows = [
+            ("if results:", 102, 35),
+            ("limit = max(item for item in", 126, 49),
+            ("results)", 30, 63),
+            ("score = limit *", 102, 77),
+            ("scale", 30, 91),
+            ("results.append(score)", 102, 105),
+            ("return results", 54, 119),
+            ("合成的下一个示例", 20, 148),
+            ("python", 500, 172),
+            ("import statistics", 30, 186),
+            ("center = statistics.mean([1, 2])", 30, 200),
+        ]
+        lines = located_rows(rows)
+        result = assemble_page(payload(lines, [("text", (15, 28, 570, 215), "")]),
+                               600, 900, lambda *_: None)
+        continuation, heading, example = result["blocks"]
+        self.assertEqual(["code", "para", "code"], [block["type"] for block in result["blocks"]])
+        self.assertEqual(
+            "            if results:\n                limit = max(item for item in results)\n"
+            "            score = limit * scale\n            results.append(score)\n    return results",
+            continuation["text"],
+        )
+        self.assertEqual((30, 35, 294, 129), continuation["rect"])
+        self.assertEqual(rows[7][0], heading["text"])
+        self.assertEqual("import statistics\ncenter = statistics.mean([1, 2])", example["text"])
+
+    def test_plain_equations_and_prose_are_not_promoted_to_python(self):
+        rows = [
+            ("Python", 30, 25),
+            ("这里介绍列表的类型标注", 30, 39),
+            ("distance = value + offset", 30, 53),
+            ("offset = scale * coefficient", 30, 67),
+            ("这些是合成说明而非程序", 30, 81),
+        ]
+        lines = located_rows(rows)
+        result = assemble_page(payload(lines, [("text", (25, 20, 350, 98), "")]),
+                               600, 900, lambda *_: None)
+        self.assertEqual(1, len(result["blocks"]))
+        self.assertEqual("para", result["blocks"][0]["type"])
+        self.assertEqual("\n".join(row[0] for row in rows), result["blocks"][0]["text"])
+
+    def test_short_continuation_with_a_python_comprehension_is_kept_as_code(self):
+        rows = [("adjusted = transform(values)", 54, 35), ("return [x for x in adjusted]", 54, 49)]
+        lines = located_rows(rows)
+        result = assemble_page(payload(lines, [("text", (50, 28, 300, 65), "")]),
+                               600, 900, lambda *_: None)
+        block, = result["blocks"]
+        self.assertEqual("code", block["type"])
+        self.assertEqual("\n".join(row[0] for row in rows), block["text"])
+
     def test_recovers_raw_lines_within_their_column(self):
         # The global OCR order is row-first; the layout order is column-first.
         lines = [

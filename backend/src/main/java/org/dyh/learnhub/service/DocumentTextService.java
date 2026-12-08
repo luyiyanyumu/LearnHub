@@ -44,6 +44,7 @@ import java.util.Set;
  *   <li>PDF 与扫描图片：通过版面抽取和可选 OCR 取得带质量与原文位置的结构块；</li>
  *   <li>Office：POI 覆盖 docx/doc、xlsx/xls、pptx/ppt；</li>
  *   <li>Office、文本、代码：保留标题、表格、公式等结构，统一转换为 Markdown；</li>
+ *   <li>EPUB：按书籍的阅读顺序转换章节和正文结构；</li>
  *   <li>其它二进制（压缩包等）：标记 unsupported，仍可按文件名与手填说明参与检索。</li>
  * </ul>
  *
@@ -91,8 +92,8 @@ public class DocumentTextService {
      * @param size 文件大小，保留调用兼容；不再作为是否抽取的条件
      */
     public Extracted extract(Path path, String ext, long size) {
-        if (ingestion != null && ingestion.supports(ext)) {
-            var result = ingestion.extract(path, ext);
+        if (supportsPageExtraction(ext) || "epub".equalsIgnoreCase(ext)) {
+            var result = extractDetailed(path, ext, size);
             return new Extracted(result.status(), result.text().isEmpty() ? null : result.text(), result.error(), result.chars());
         }
         return extractLegacy(path, ext, size);

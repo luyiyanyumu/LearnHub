@@ -17,8 +17,8 @@ import java.util.Map;
 /**
  * 应用设置：键值对存储于 app_setting 表。
  * <p>
- * 读取规则：数据库有值 → 用数据库；空/缺行 → 用内置默认。
- * 这样设置面板里“清空保存”即可恢复默认，且修改无需重启后端。
+ * 读取优先级：数据库覆盖、外部配置、内置默认值。
+ * 清空数据库覆盖和保存修改均无需重启后端。
  */
 @Slf4j
 @Service
@@ -335,6 +335,7 @@ public class SettingsService {
 
     /** 生效值：数据库覆盖优先，其次外部配置（环境变量/命令行），最后默认兜底 */
     public String effective(String key) {
+        if (KEY_CHAT_PROMPT.equals(key)) return resolveChatPrompt().value();
         String v = raw(key);
         if (StringUtils.hasText(v)) {
             return v;
@@ -350,7 +351,6 @@ public class SettingsService {
             case KEY_TEMPERATURE -> DEFAULT_TEMPERATURE;
             case KEY_THINKING -> null;          // 空 = 自动
             case KEY_REASONING_EFFORT -> null;  // 空 = 服务端默认
-            case KEY_CHAT_PROMPT -> DEFAULT_CHAT_PROMPT;
             case KEY_WEB_ENABLED -> "1"; // 默认允许联网
             case KEY_SEARCH_BASE_URL -> DEFAULT_SEARCH_BASE_URL;
             case KEY_SEARCH_MODEL -> DEFAULT_SEARCH_MODEL;
@@ -369,6 +369,16 @@ public class SettingsService {
             // 空值 = 该任务用 ModelRouting 决定的默认档案。
             default -> key != null && key.startsWith("ai.model_for_") ? "" : KnowledgeBaseSettings.defaultSetting(key);
         };
+    }
+
+    private record ChatPrompt(String value, String source) {}
+
+    private ChatPrompt resolveChatPrompt() {
+        String stored = raw(KEY_CHAT_PROMPT);
+        if (StringUtils.hasText(stored)) return new ChatPrompt(stored, "custom");
+        String configured = external(KEY_CHAT_PROMPT);
+        if (StringUtils.hasText(configured)) return new ChatPrompt(configured, "external");
+        return new ChatPrompt(DEFAULT_CHAT_PROMPT, "default");
     }
 
     /** The typed knowledge snapshot reads all persisted fields in one statement, not dozens of per-field queries. */
@@ -401,7 +411,9 @@ public class SettingsService {
         m.put("reasoningEffort", effective(KEY_REASONING_EFFORT));
         // 润色/格式的提示词已搬进 skills/<id>/SKILL.md（见 SkillService、skills/README.md），
         // 不再从这里下发 —— 曾经两个字段被填进同一份文档，「整理格式」就一直在用润色提示词跑。
-        m.put("chatPrompt", effective(KEY_CHAT_PROMPT));
+        ChatPrompt chatPrompt = resolveChatPrompt();
+        m.put("chatPrompt", chatPrompt.value());
+        m.put("chatPromptSource", chatPrompt.source());
         m.put("webEnabled", webEnabled());
         m.put("queryRewrite", queryRewriteEnabled());
         m.put("vectorEnabled", vectorEnabled());
@@ -421,7 +433,7 @@ public class SettingsService {
         m.put("temperatureOverridden", StringUtils.hasText(raw(KEY_TEMPERATURE)));
         m.put("thinkingOverridden", StringUtils.hasText(raw(KEY_THINKING)));
         m.put("reasoningEffortOverridden", StringUtils.hasText(raw(KEY_REASONING_EFFORT)));
-        m.put("chatOverridden", StringUtils.hasText(raw(KEY_CHAT_PROMPT)));
+        m.put("chatOverridden", "custom".equals(chatPrompt.source()));
         m.put("defaults", Map.of(
                 "model", DEFAULT_MODEL,
                 "baseUrl", DEFAULT_BASE_URL,

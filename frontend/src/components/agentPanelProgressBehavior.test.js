@@ -9,6 +9,8 @@ import * as noteEdit from '../utils/agentNoteEdit.js'
 import * as retrievalDisplay from '../utils/retrievalDisplay.js'
 import * as agentProgress from '../utils/agentProgress.js'
 import * as replyActions from '../utils/replyActions.js'
+import * as contentBatch from '../utils/agentContentBatch.js'
+import * as sourcePatch from '../utils/agentSourcePatch.js'
 import { fixHtmlQuotes } from '../utils/htmlQuotes.js'
 import { groundingDisplay } from '../utils/groundingDisplay.js'
 import { mermaidFrameHtml } from '../utils/mermaidPreview.js'
@@ -24,6 +26,21 @@ const flush = async () => { for (let i = 0; i < 7; i++) { await Promise.resolve(
 const result = (sessionId, reply, extra = {}) => ({ sessionId, reply, events: [], progress: [], retrieved: [], pendingActions: [], ...extra })
 const action = { id: 91, toolName: 'edit_note', summary: '更新合成目录', preview: { noteId: 701 } }
 const renameAction = { id: 91, toolName: 'run_app_command', summary: '改合成笔记名', noteId: 701, preview: { command: 'note.update' } }
+const sourceAction = {
+  id: 94, toolName: sourcePatch.SOURCE_PATCH_ACTION, summary: '修改合成导航',
+  preview: {
+    kind: 'source_patch',
+    files: ['frontend/src/layout/SyntheticNav.vue'],
+    patch: 'diff --git a/frontend/src/layout/SyntheticNav.vue b/frontend/src/layout/SyntheticNav.vue\n@@ -1 +1 @@\n-合成旧入口\n+合成新入口\n',
+    workspace: 'synthetic-source-worktree', head: 'a'.repeat(40),
+  },
+}
+const batchAction = { id: 93, toolName: contentBatch.CONTENT_BATCH_ACTION, summary: '修改合成笔记和资料', noteIds: [701, 702],
+  preview: { kind: 'content_batch', items: [
+    { kind: 'note', id: 701, title: '合成甲笔记', before: '合成旧文', after: '合成新文' },
+    { kind: 'note', id: 702, title: '合成乙笔记', before: '排版旧示例', after: '排版新示例' },
+    { kind: 'document', id: 702, title: '合成资料', page: 8, blockId: '合成块', before: '合成旧行', after: '合成新行' },
+  ] } }
 
 function harness(options = {}) {
   const previousWindow = globalThis.window, previousStorage = globalThis.localStorage
@@ -33,6 +50,7 @@ function harness(options = {}) {
   const calls = [], legacyCalls = [], approvals = [], rejections = [], checks = [], updates = [], warnings = [], notices = [], preparations = [], insertions = []
   const history = new Map()
   const reads = []
+  const tabs = vue.ref(options.tabs || [])
   window.addEventListener(noteEdit.AGENT_NOTE_UPDATED_EVENT, event => updates.push(event.detail))
   const component = factory({
     vue, 'vue-router': { useRouter: () => ({ push() {} }) },
@@ -66,8 +84,11 @@ function harness(options = {}) {
       async insertAgentNote(request) { insertions.push(request); return options.insert ? options.insert(request) : { ok: true } },
     }, '../utils/retrievalDisplay': retrievalDisplay,
     '../utils/replyActions.js': replyActions,
+    '../utils/agentContentBatch.js': contentBatch,
+    '../utils/agentSourcePatch.js': sourcePatch,
     '../utils/groundingDisplay': { groundingDisplay }, '../utils/modelProfileView': profileView,
     '../composables/useTheme': { isDark: vue.ref(false) },
+    '../composables/useNoteTabs.js': { noteTabs: tabs },
   })
   component.render = () => null
   const renderer = vue.createRenderer({
@@ -76,7 +97,7 @@ function harness(options = {}) {
   })
   const app = renderer.createApp(component)
   app.mount({ children: [] })
-  return { state: app._instance.setupState, calls, legacyCalls, approvals, rejections, checks, updates, warnings, notices, history, reads, values, preparations, insertions,
+  return { state: app._instance.setupState, calls, legacyCalls, approvals, rejections, checks, updates, warnings, notices, history, reads, values, preparations, insertions, tabs,
     dispose() { app.unmount(); globalThis.window = previousWindow; globalThis.localStorage = previousStorage },
   }
 }
@@ -235,6 +256,142 @@ test('approval finishing after switching does not modify another session but sti
     assert.equal(h.state.messages[0].content, '乙回答')
     assert.deepEqual(h.state.pending.map(item => item.id), [92])
     assert.deepEqual(h.updates, [noteChange])
+  } finally { h.dispose() }
+})
+
+test('batch approval keeps dirty background drafts and rechecks all targets after preparing the active editor', async () => {
+  const saved = deferred()
+  const h = harness({ tabs: [{ id: 701, dirty: false, title: '合成甲笔记' }, { id: 702, dirty: true, title: '合成乙笔记' }],
+    prepare: () => saved.promise })
+  try {
+    await flush()
+    h.state.noteContextFromEvent({ detail: { noteId: 701, editorKey: 'synthetic-701' } })
+    h.state.pending = [batchAction]
+    await h.state.resolveAction(batchAction, true)
+    assert.deepEqual(h.approvals, [])
+    assert.deepEqual(h.preparations, [])
+    assert.match(h.warnings[0], /合成乙笔记.*草稿/)
+    h.tabs.value[1].dirty = false
+    const pending = h.state.resolveAction(batchAction, true)
+    assert.equal(h.preparations[0].noteId, 701)
+    h.tabs.value[1].dirty = true
+    saved.resolve({ noteId: 701, editorKey: 'synthetic-701', dirty: false })
+    await pending
+    assert.deepEqual(h.approvals, [])
+    assert.equal(h.warnings.length, 2)
+    assert.equal(h.state.actionLocked(batchAction), false)
+    assert.equal(h.state.pending[0].id, batchAction.id)
+  } finally { h.dispose() }
+})
+
+const partialBatch = {
+  ok: false, hint: '批量修改部分完成',
+  items: [
+    { kind: 'note', id: 701, title: '合成甲笔记', status: 'applied' },
+    { kind: 'note', id: 702, title: '合成乙笔记', status: 'failed', message: '正文版本已变化' },
+    { kind: 'document', id: 702, title: '合成资料', status: 'skipped' },
+  ],
+  noteEdits: [{ noteId: 701, changed: true, title: '合成甲笔记' }],
+  fileIds: [],
+}
+
+test('a partial batch receipt reports each target and refreshes only the applied note', async () => {
+  const h = harness({ saved: 'a', approve: () => ({ ok: false, batchResult: partialBatch }) })
+  try {
+    await flush()
+    h.state.messages = [{ role: 'assistant', content: '批量预览', progress: [{ id: 'plan', actionId: 93, title: '准备批量修改', status: 'waiting' }] }]
+    h.state.pending = [batchAction]
+    await h.state.resolveAction(batchAction, true)
+    assert.deepEqual(h.updates, partialBatch.noteEdits)
+    assert.deepEqual(h.notices, [{ type: 'warning', text: '批量修改部分完成' }])
+    assert.deepEqual(contentBatch.batchReceipts(h.state.messages[0].progress), [{ id: '93', result: partialBatch }])
+    assert.equal(h.state.messages[0].content, '批量预览')
+    assert.equal(h.state.pending.length, 0)
+  } finally { h.dispose() }
+})
+
+test('batch recovery uses the persisted receipt for partial results without replay or speculative note refresh', async () => {
+  const h = harness({ saved: 'a', approve: () => { throw new Error('合成超时') }, actionState: id => ({ id, status: 'failed', batchResult: partialBatch }) })
+  try {
+    await flush()
+    h.state.messages = [{ role: 'assistant', content: '批量预览', progress: [{ id: 'plan', actionId: 93, title: '准备批量修改', status: 'waiting' }] }]
+    h.state.pending = [batchAction]
+    await h.state.resolveAction(batchAction, true)
+    assert.deepEqual(h.approvals, [93])
+    assert.deepEqual(h.checks, [93])
+    assert.deepEqual(h.updates, partialBatch.noteEdits)
+    assert.equal(h.state.pending.length, 0)
+    h.history.set('a', { messages: [{ role: 'assistant', content: '批量预览', progress: [
+      { id: 'plan', actionId: 93, title: '准备批量修改', status: 'error', batchResult: partialBatch },
+    ] }], pendingActions: [] })
+    await h.state.loadSession()
+    assert.deepEqual(contentBatch.batchReceipts(h.state.messages[0].progress), [{ id: '93', result: partialBatch }])
+    assert.deepEqual(h.updates, partialBatch.noteEdits)
+  } finally { h.dispose() }
+})
+
+test('source approval requires a complete diff and only confirms the approved workspace receipt', async () => {
+  const sourceResult = { ok: true, hint: '已写入源码工作副本', files: sourceAction.preview.files, workspace: sourceAction.preview.workspace }
+  const h = harness({ saved: 'a', approve: () => ({ ok: true, sourceResult }) })
+  try {
+    await flush()
+    h.state.messages = [{ role: 'assistant', content: '合成源码预览', progress: [{ id: 'plan', actionId: 94, title: '准备补丁', status: 'waiting' }] }]
+    const incomplete = { ...sourceAction, preview: { ...sourceAction.preview, patch: '' } }
+    h.state.pending = [incomplete]
+    await h.state.resolveAction(incomplete, true)
+    assert.deepEqual(h.approvals, [])
+    assert.equal(h.state.pending.length, 1)
+
+    h.state.pending = [sourceAction]
+    await h.state.resolveAction(sourceAction, true)
+    assert.deepEqual(h.approvals, [94])
+    assert.deepEqual(h.updates, [])
+    assert.deepEqual(sourcePatch.sourcePatchReceipts(h.state.messages[0].progress), [{ id: '94', result: sourceResult }])
+    assert.equal(h.state.messages[0].content, '合成源码预览')
+    assert.equal(h.state.pending.length, 0)
+  } finally { h.dispose() }
+})
+
+test('source approval recovery reads the persisted failure and never replays the write', async () => {
+  const sourceResult = { ok: false, hint: '工作副本已变化', files: [] }
+  const h = harness({
+    saved: 'a', approve: () => { throw new Error('合成超时') },
+    actionState: id => ({ id, status: 'failed', sourceResult }),
+  })
+  try {
+    await flush()
+    h.state.messages = [{ role: 'assistant', content: '合成源码预览', progress: [{ id: 'plan', actionId: 94, title: '准备补丁', status: 'waiting' }] }]
+    h.state.pending = [sourceAction]
+    await h.state.resolveAction(sourceAction, true)
+    assert.deepEqual(h.approvals, [94])
+    assert.deepEqual(h.checks, [94])
+    assert.deepEqual(h.updates, [])
+    assert.deepEqual(h.notices, [{ type: 'error', text: '工作副本已变化' }])
+    assert.deepEqual(sourcePatch.sourcePatchReceipts(h.state.messages[0].progress), [{ id: '94', result: sourceResult }])
+    h.history.set('a', { messages: [{ role: 'assistant', content: '合成源码预览', progress: [
+      { id: 'plan', actionId: 94, title: '准备补丁', status: 'error', sourceResult },
+    ] }], pendingActions: [] })
+    await h.state.loadSession()
+    assert.deepEqual(sourcePatch.sourcePatchReceipts(h.state.messages[0].progress), [{ id: '94', result: sourceResult }])
+    assert.equal(h.state.pending.length, 0)
+  } finally { h.dispose() }
+})
+
+test('a bare approval acknowledgement cannot be presented as a source write receipt', async () => {
+  const h = harness({
+    saved: 'a', approve: () => ({ ok: true, hint: '合成已排队' }),
+    actionState: id => ({ id, status: 'executing' }),
+  })
+  try {
+    await flush()
+    h.state.messages = [{ role: 'assistant', content: '合成源码预览', progress: [{ id: 'plan', actionId: 94, title: '准备补丁', status: 'waiting' }] }]
+    h.state.pending = [sourceAction]
+    await h.state.resolveAction(sourceAction, true)
+    assert.deepEqual(h.approvals, [94])
+    assert.deepEqual(h.checks, [94])
+    assert.deepEqual(h.notices, [{ type: 'info', text: '操作仍在后台执行，可稍后查看状态' }])
+    assert.equal(h.state.pending[0].status, 'executing')
+    assert.deepEqual(sourcePatch.sourcePatchReceipts(h.state.messages[0].progress), [])
   } finally { h.dispose() }
 })
 

@@ -68,17 +68,22 @@ public class DocumentBlockRecognition {
 
     /** An interactive crop can return separate formula and prose sections for manual confirmation. */
     Preview recognizeSingleCrop(byte[] png, DocumentIngestionService.Block source, String method) {
-        return recognize(png, source, method, "formula".equals(source.type()));
+        return recognize(png, source, method, true);
     }
 
     Preview recognize(byte[] png, DocumentIngestionService.Block source, String method) {
         return recognize(png, source, method, false);
     }
 
-    private Preview recognize(byte[] png, DocumentIngestionService.Block source, String method, boolean allowMixedFormula) {
+    private Preview recognize(byte[] png, DocumentIngestionService.Block source, String method, boolean interactive) {
+        boolean allowMixedFormula = interactive && "formula".equals(source.type());
+        boolean codeImage = interactive && "code".equals(source.type()) && DocumentMediaProcessor.epubImageNeedsReview(source);
         List<Piece> pieces = switch (validateMethod(method)) {
-            case "ocr" -> ocr.recognize(png, TIMEOUT).blocks().stream()
-                    .map(block -> new Piece(new Preview(block.text(), "text", method), null, null)).toList();
+            case "ocr" -> {
+                var localCode = codeImage ? ocr.localTarget() : null;
+                var result = localCode == null ? ocr.recognize(png, TIMEOUT) : ocr.recognize(localCode, png, TIMEOUT, true);
+                yield result.blocks().stream().map(block -> new Piece(new Preview(block.text(), "text", method), null, null)).toList();
+            }
             case "deepseek_ocr" -> deepSeek(png, method);
             default -> vision(png, source, method, allowMixedFormula);
         };
@@ -87,7 +92,8 @@ public class DocumentBlockRecognition {
         if (allowMixedFormula && content.size() != pieces.size())
             throw new AmbiguousCrop("截图中仍有未能转写的内容，请调整裁图范围或对照原图修改");
         Preview result;
-        if (allowMixedFormula && content.stream().anyMatch(Piece::containsInlineMath)) {
+        if (codeImage) result = codeImagePreview(content, method);
+        else if (allowMixedFormula && content.stream().anyMatch(Piece::containsInlineMath)) {
             result = mixedFormulaPreview(content, method);
         } else if (content.stream().allMatch(piece -> "text".equals(piece.preview().contentType()))) {
             result = new Preview(content.stream().map(piece -> piece.preview().content().strip())
@@ -107,6 +113,19 @@ public class DocumentBlockRecognition {
             throw new IllegalStateException("识别结果未通过当前内容类型校验，请换一种方式或对照原图修改");
         }
         return result;
+    }
+
+    private static Preview codeImagePreview(List<Piece> content, String method) {
+        var programs = content.stream().map(Piece::preview).filter(p -> "code".equals(p.contentType())).toList();
+        if (programs.size() == 1 && content.stream().allMatch(p -> Set.of("text","code").contains(p.preview().contentType())))
+            return programs.getFirst(); // Keep the program separate from diagram labels and captions.
+        if (!programs.isEmpty() || content.stream().anyMatch(p -> !"text".equals(p.preview().contentType())))
+            throw new AmbiguousCrop("插图中包含多个代码块或其他结构，请换一种方式或对照原图编辑代码");
+        String text = content.stream().map(p -> p.preview().content()).collect(Collectors.joining("\n"));
+        if (!"ocr".equals(method) && (content.size()!=1 || EpubImageOcr.classify(List.of(
+                new EpubImageOcr.Piece(text,null,"para",""))).language()==null))
+            throw new AmbiguousCrop("未识别出可单独核对的代码，请换用文字 OCR 或对照原图编辑代码");
+        return new Preview(text, "code", method);
     }
 
     private static Preview mixedFormulaPreview(List<Piece> parts, String method) {

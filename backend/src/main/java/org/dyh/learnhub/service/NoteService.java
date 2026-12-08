@@ -45,18 +45,27 @@ public class NoteService {
 
     /** 完整验证整批操作后返回预览，数据库零改动。 */
     public NoteEditVO previewEdit(Long id, NoteEditRequest request) {
+        return previewEdit(id, request, Integer.MAX_VALUE);
+    }
+
+    public NoteEditVO previewEdit(Long id, NoteEditRequest request, int maxChars) {
         Note note = noteMapper.selectById(id);
         if (note == null) throw new IllegalArgumentException("笔记不存在: " + id);
-        var edit = contentEditor.apply(note.getContent(), request);
+        var edit = contentEditor.apply(note.getContent(), request, maxChars);
         return editVO(note, edit);
     }
 
     /** 只更新正文与摘要，标题、分类、标签等不参与这次写入。 */
     @Transactional
     public NoteEditVO editContent(Long id, NoteEditRequest request) {
+        return editContent(id, request, Integer.MAX_VALUE);
+    }
+
+    @Transactional
+    public NoteEditVO editContent(Long id, NoteEditRequest request, int maxChars) {
         Note note = noteMapper.selectForEdit(id);
         if (note == null) throw new IllegalArgumentException("笔记不存在: " + id);
-        var edit = contentEditor.apply(note.getContent(), request);
+        var edit = contentEditor.apply(note.getContent(), request, maxChars);
         NoteEditVO result = editVO(note, edit);
         if (result.changed()) {
             noteMapper.update(null, Wrappers.<Note>lambdaUpdate().eq(Note::getId, id)

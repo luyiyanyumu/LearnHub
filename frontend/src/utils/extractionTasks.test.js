@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createExtractionTaskMonitor, extractionPageProgress, extractionTaskFinished, extractionTaskLabel, extractionTaskPauseAction, extractionTasksFromRoute, pendingScanCoverage, readExtractionTasks, rememberExtractionTask } from './extractionTasks.js'
+import { createExtractionTaskMonitor, extractionPageProgress, extractionTaskFinished, extractionTaskLabel, extractionTaskPauseAction, extractionTasksFromRoute, pendingScanCoverage, readDismissedExtractionTasks, readExtractionTasks, rememberDismissedExtractionTask, rememberExtractionTask } from './extractionTasks.js'
 
 function deferred() { let resolve, reject; const promise = new Promise((ok, fail) => { resolve = ok; reject = fail }); return { promise, resolve, reject } }
 async function flush() { for (let n = 0; n < 10; n++) await Promise.resolve() }
@@ -80,6 +80,45 @@ test('only unfinished identifiers persist for later route visits; terminal jobs 
   assert.deepEqual(readExtractionTasks({ getItem() { throw new Error('storage unavailable') } }), {})
 })
 
+test('dismissed extraction notices persist by task ID independently of ongoing tasks', () => {
+  const values = new Map()
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) }
+  const running = { id: 'new-scan', fileId: '41', kind: 'extraction', status: 'running' }
+  rememberExtractionTask(running.kind, running, storage)
+  rememberDismissedExtractionTask('old-scan', storage)
+  rememberDismissedExtractionTask('../invalid', storage)
+  assert.deepEqual(readDismissedExtractionTasks(storage), new Set(['old-scan']))
+  assert.deepEqual(readExtractionTasks(storage).cleaning[41], running)
+})
+
+test('finishing one book retains the saved media task for another book', () => {
+  const values = new Map()
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) }
+  const a = { id: 'book-a', fileId: '41', status: 'running' }
+  const b = { id: 'book-b', fileId: '42', status: 'queued' }
+  rememberExtractionTask('media', a, storage)
+  rememberExtractionTask('media', b, storage)
+  assert.deepEqual(readExtractionTasks(storage).mediaByFile, { 41: a, 42: b })
+  rememberExtractionTask('media', { ...b, status: 'completed' }, storage)
+  assert.deepEqual(readExtractionTasks(storage).mediaByFile, { 41: a })
+  assert.deepEqual(readExtractionTasks(storage).media, a)
+})
+
+test('dismissal preferences keep recent entries and tolerate unavailable or invalid storage', () => {
+  let saved = '{invalid json'
+  const storage = { getItem: () => saved, setItem: (_key, value) => { saved = value } }
+  assert.deepEqual(readDismissedExtractionTasks(storage), new Set())
+  for (let n = 0; n < 101; n++) rememberDismissedExtractionTask(`scan-${n}`, storage)
+  const dismissed = readDismissedExtractionTasks(storage)
+  assert.equal(dismissed.size, 100)
+  assert.equal(dismissed.has('scan-0'), false)
+  assert.equal(dismissed.has('scan-100'), true)
+
+  const blocked = { getItem() { throw new Error('blocked') }, setItem() { throw new Error('blocked') } }
+  assert.deepEqual(readDismissedExtractionTasks(blocked), new Set())
+  assert.doesNotThrow(() => rememberDismissedExtractionTask('scan', blocked))
+})
+
 test('pause commands follow server capabilities and a paused checkpoint remains resumable after reload', () => {
   const running = { id: 'body-1', fileId: '41', status: 'running', pausable: true, canPause: true, canResume: false }
   const pausing = { ...running, status: 'pausing', canPause: false }
@@ -92,6 +131,10 @@ test('pause commands follow server capabilities and a paused checkpoint remains 
   assert.equal(extractionTaskFinished(paused), false)
   assert.equal(extractionTaskLabel(pausing), '正在暂停')
   assert.equal(extractionTaskLabel(paused), '已暂停')
+  const cancelled = { ...paused, status: 'cancelled', canResume: false }
+  assert.equal(extractionTaskFinished(cancelled), true)
+  assert.equal(extractionTaskPauseAction(cancelled), null)
+  assert.equal(extractionTaskLabel(cancelled), '已取消')
 
   const values = new Map(), storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) }
   rememberExtractionTask('extraction', paused, storage)

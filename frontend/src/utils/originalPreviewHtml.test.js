@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import domino from '@mixmark-io/domino'
-import { createOriginalPreviewLoader, renderOriginalPreview, sanitizeOriginalHtml } from './originalPreviewHtml.js'
+import { createOriginalPreviewLoader, findOriginalReviewTarget, renderOriginalPreview, sanitizeOriginalHtml } from './originalPreviewHtml.js'
 
 const document = () => domino.createWindow().document
 function parse(html) {
@@ -10,6 +10,48 @@ function parse(html) {
   return element
 }
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jT1sAAAAASUVORK5CYII='
+
+test('Word and Markdown reviewers match a unique whole text block with inline markup and reject ambiguity', () => {
+  const article = parse('<table><tr><td><p>合成 <strong>段落</strong><br>第二行。</p></td></tr></table><p>重复</p><p><i>重复</i></p><pre>  a  b\n</pre>')
+  const locate = reviewText => findOriginalReviewTarget(article, {reviewText}, 'markdown')
+  assert.equal(locate('合成 段落\n第二行。').target,article.querySelector('p'))
+  assert.match(locate('段落').message,/完整匹配/)
+  assert.match(locate('重复').message,/多次出现/)
+  assert.equal(locate('  a  b').target,article.querySelector('pre'))
+  assert.match(locate('a b').message,/完整匹配/)
+  assert.match(locate('').message,/缺少可核实/)
+})
+
+test('OOXML relationship locators require a single image from the exact owning part', () => {
+  const body='word:word/document.xml#rId7', header='word:word/header1.xml#rId7'
+  const image = ref => '<img data-word-image="' + ref + '" src="' + png + '">'
+  const article=parse(renderOriginalPreview({format:'word',html:image(body)+image(header)+image(header)+image('bad')},document()).html)
+  const locate = wordImageRef => findOriginalReviewTarget(article,{wordImageRef,reviewText:'无关文字'},'word')
+  assert.equal(locate(body).target,article.querySelector('img'))
+  assert.match(locate(header).message,/多次出现/)
+  assert.match(locate('word:word/header2.xml#rId7').message,/未找到/)
+  assert.equal(article.querySelectorAll('[data-word-image]').length,3)
+  assert.equal(renderOriginalPreview({format:'markdown',source:image(body)},document()).html.includes('data-word-image'),false)
+})
+
+test('EPUB exposes only rendered chapter anchors and preserves internal navigation and embedded raster images', () => {
+  const result = renderOriginalPreview({
+    format: 'epub',
+    html: `<div id="epub-chapter-1"><h1>合成第一节</h1><a href="#epub-chapter-2">下一节</a></div>
+      <div id="epub-chapter-2"><h1>合成第二节</h1><img alt="合成插图" src="${png}"></div>`,
+    chapters: [
+      { page: 1, title: '合成第一节', anchor: 'epub-chapter-1' },
+      { page: 1, title: '重复条目', anchor: 'epub-chapter-1' },
+      { page: 2, title: '合成第二节', anchor: 'epub-chapter-2' },
+      { page: 3, title: '不存在的章节', anchor: 'epub-chapter-3' },
+    ],
+  }, document())
+  const root = parse(result.html)
+  assert.equal(result.format, 'epub')
+  assert.deepEqual(result.chapters.map(chapter => chapter.page), [1, 2])
+  assert.equal(root.querySelector('a').getAttribute('href'), '#original-epub-chapter-2')
+  assert.equal(root.querySelector('#original-epub-chapter-2 img').getAttribute('src'), png)
+})
 
 test('Word preview retains headings, tables, embedded raster images, safe run styles and notes', () => {
   const result = renderOriginalPreview({
@@ -24,6 +66,25 @@ test('Word preview retains headings, tables, embedded raster images, safe run st
   assert.ok(root.querySelector('.word-equation'))
   assert.ok(root.querySelector('.word-notes'))
   assert.deepEqual(result.warnings, ['复杂分页以流式排版展示'])
+})
+
+test('a chapter response can link to unloaded chapters and only resolve images within its own book', () => {
+  const payload = {
+    format: 'epub', page: 2, title: '合成第二节',
+    html: '<div id="epub-chapter-2"><img src="epub:eA"><img src="/untrusted"><a href="#epub-chapter-1">返回</a></div>',
+    chapters: [1, 2].map(page => ({ page, anchor: `epub-chapter-${page}` })),
+  }
+  const preview = renderOriginalPreview(payload, document(), 7)
+  const root = parse(preview.html)
+  assert.deepEqual(preview.chapters.map(chapter => chapter.page), [1, 2])
+  assert.equal(preview.page, 2)
+  assert.equal(preview.title, payload.title)
+  assert.equal(root.querySelector('img').getAttribute('src'), '/api/files/7/original-preview/image/eA')
+  assert.equal(root.querySelector('img').getAttribute('loading'), 'lazy')
+  assert.equal(root.querySelectorAll('img').length, 1)
+  assert.equal(root.querySelector('a').getAttribute('href'), '#original-epub-chapter-1')
+  assert.throws(() => renderOriginalPreview({ ...payload, page: 3 }, document(), 7), /页码/)
+  assert.equal(parse(renderOriginalPreview({ ...payload, format: 'word' }, document(), 7).html).querySelectorAll('img').length, 0)
 })
 
 test('uploaded HTML cannot execute scripts, load frames, post forms or apply resource-bearing CSS', () => {

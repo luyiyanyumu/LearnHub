@@ -1,5 +1,9 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
+import org.dyh.learnhub.ai.ModelUsageContext;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -111,7 +115,7 @@ public class EntityCompileService {
         Job job = new Job(UUID.randomUUID().toString().substring(0, 8), "entities", profileId);
         job.automatic = automatic;
         jobs.put(job.id, job);
-        runner.submit(() -> compile(job, profileId));
+        runner.submit(ModelUsageRun.wrap("编译知识实体页", () -> compile(job, profileId)));
         return view(job.id);
     }
 
@@ -123,7 +127,7 @@ public class EntityCompileService {
         Job job = new Job(UUID.randomUUID().toString().substring(0, 8), topicKey, profileId);
         job.total = 1;
         jobs.put(job.id, job);
-        runner.submit(() -> regenerate(job, profileId));
+        runner.submit(ModelUsageRun.wrap("重新生成知识实体页", () -> regenerate(job, profileId)));
         return view(job.id);
     }
 
@@ -558,11 +562,12 @@ public class EntityCompileService {
             org.dyh.learnhub.ai.ModelRouting.ModelTarget target = target();
             com.fasterxml.jackson.databind.JsonNode reply;
             if (strict) {
-                var result = client.chatFull(msgs, null, target.baseUrl(), target.apiKey(), target.model(),
-                        3000, 0.2, "disabled", null, java.time.Duration.ofMinutes(3));
+                var result = ModelUsageContext.call("知识实体抽取", target.label(), () ->
+                        client.chatFull(msgs, null, target.baseUrl(), target.apiKey(), target.model(),
+                                3000, 0.2, "disabled", null, java.time.Duration.ofMinutes(3)));
                 if (result == null || result.truncated()) throw new IllegalStateException("实体抽取未完整返回");
                 reply = result.message();
-            } else reply = client.chat(msgs, null,
+            } else reply = ModelUsageContext.call("知识实体抽取", target.label(), () -> client.chat(msgs, null,
                     target.baseUrl(), target.apiKey(), target.model(),
                     3000, 0.2,
                     // 强制关思考：抽取只是"读素材 → 出 JSON"，而思考 token 与正文共用 max_tokens。
@@ -570,7 +575,7 @@ public class EntityCompileService {
                     // finish_reason=length、content 为空、整批候选丢失。这是实测证据，不是预防性猜测。
                     "disabled",
                     null,
-                    java.time.Duration.ofMinutes(3));
+                    java.time.Duration.ofMinutes(3)));
             String content = reply.path("content").asText("");
             if (content.isBlank()) {
                 // 同 chat()：空内容不能静默当成"这批素材没有实体"
@@ -1195,15 +1200,17 @@ public class EntityCompileService {
                     ? null : client.reasoningEffortOf(target.id());
             com.fasterxml.jackson.databind.JsonNode node;
             if (requireComplete) {
-                var result = client.chatFull(msgs, null, target.baseUrl(), target.apiKey(), target.model(),
-                        maxTokens, 0.3, thinking, reasoningEffort, java.time.Duration.ofMinutes(3));
+                var result = ModelUsageContext.call("知识实体页生成", target.label(), () ->
+                        client.chatFull(msgs, null, target.baseUrl(), target.apiKey(), target.model(),
+                                maxTokens, 0.3, thinking, reasoningEffort, java.time.Duration.ofMinutes(3)));
                 if (result == null || result.message() == null || result.truncated()) {
                     throw new IllegalStateException("实体页未完整返回，原页面已保留（max_tokens=" + maxTokens + "）");
                 }
                 node = result.message();
             } else {
-                node = client.chat(msgs, null, target.baseUrl(), target.apiKey(), target.model(),
-                        maxTokens, 0.3, thinking, reasoningEffort, java.time.Duration.ofMinutes(3));
+                node = ModelUsageContext.call("知识实体页生成", target.label(), () ->
+                        client.chat(msgs, null, target.baseUrl(), target.apiKey(), target.model(),
+                                maxTokens, 0.3, thinking, reasoningEffort, java.time.Duration.ofMinutes(3)));
             }
             String content = node.path("content").asText("");
             if (content.isBlank()) {

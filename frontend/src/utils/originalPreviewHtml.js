@@ -1,16 +1,50 @@
 import MarkdownIt from 'markdown-it'
 import katex from 'katex'
 import hljs from 'highlight.js/lib/common'
+import { highlightTerminalCode } from './terminalCodeHighlight.js'
 import mdAnchor from './mdAnchor.js'
 import mdCallout from './mdCallout.js'
 
-const HTML_TAGS = new Set('p h1 h2 h3 h4 h5 h6 table thead tbody tfoot tr td th caption colgroup col strong b em i u s del sub sup span a img div br hr ul ol li blockquote pre code mark font dl dt dd figure figcaption abbr'.split(' '))
+const HTML_TAGS = new Set('p h1 h2 h3 h4 h5 h6 table thead tbody tfoot tr td th caption colgroup col strong b em i u s del sub sup span a img div br hr ul ol li blockquote pre code mark font dl dt dd figure figcaption abbr ruby rt rp'.split(' '))
 const MATH_TAGS = new Set('math semantics annotation mrow mi mn mo mtext mspace mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd menclose mstyle mpadded mphantom mfenced mmultiscripts mprescripts none'.split(' '))
 const DROP_TAGS = new Set('script style iframe frame frameset object embed applet link meta base form input textarea button select option video audio source track canvas svg annotation-xml template noscript'.split(' '))
 const MATH_NS = 'http://www.w3.org/1998/Math/MathML'
 const COLOR = /^(?:#[0-9a-f]{3,8}|[a-z]{1,24}|(?:rgb|rgba|hsl|hsla)\([\d.,%\s+-]+\))$/i
 const LENGTH = /^(?:0|\d{1,4}(?:\.\d{1,3})?(?:px|pt|em|rem|%|cm|mm|in))$/i
 const CLASSES = /^(?:word-[\w-]+|md-callout(?:-[\w-]+)?|hljs(?:-[\w-]+)?|language-[\w+-]+|katex|original-math(?:-error|-block)?|original-image-blocked)$/
+const WORD_IMAGE_REF = /^word:word\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.xml#[A-Za-z0-9_.-]{1,100}$/
+const REVIEW_PARAGRAPHS = 'p,h1,h2,h3,h4,h5,h6,li,pre,blockquote,td,th,dt,dd,figcaption'
+
+function paragraphText(node) {
+  if (node.nodeType === 3) return node.nodeValue || ''
+  if (node.localName === 'br') return '\n'
+  return Array.from(node.childNodes || [], paragraphText).join('')
+}
+
+/** Word/Markdown previews are reflowed. Only an entire unique paragraph or a verified relationship identifies its source. */
+export function findOriginalReviewTarget(article, location, format) {
+  if (format === 'word' && location.wordImageRef) {
+    const images = WORD_IMAGE_REF.test(location.wordImageRef) ? Array.from(article.querySelectorAll('img[data-word-image]'))
+      .filter(image => image.getAttribute('data-word-image') === location.wordImageRef) : []
+    if (images.length === 1) return { target: images[0] }
+    return { message: images.length > 1 ? '同一插图在原文中多次出现，无法确定对应位置。' : '原文预览中未找到对应插图。' }
+  }
+  const raw = typeof location.reviewText === 'string' ? location.reviewText : ''
+  if (!raw.trim() || raw.length > 60000) return { message: '此核对项缺少可核实的原文位置，已打开原文。' }
+  const prose = text => text.trim().replace(/\s+/gu, ' ')
+  const code = text => text.replace(/\r\n?/g, '\n').replace(/\n$/, '')
+  const wantedText = prose(raw), wantedCode = code(raw)
+  let target
+  for (const node of article.querySelectorAll(REVIEW_PARAGRAPHS)) {
+    // Word table cells and Markdown lists often wrap the same paragraph in several block elements.
+    if (node.querySelector(REVIEW_PARAGRAPHS)) continue
+    const text = paragraphText(node)
+    if (node.localName === 'pre' ? code(text) !== wantedCode : prose(text) !== wantedText) continue
+    if (target) return { message: '相同段落在原文中多次出现，无法确定对应位置。' }
+    target = node
+  }
+  return target ? { target } : { message: '原文预览中未找到完整匹配的段落。' }
+}
 
 function safeLength(value) {
   if (!LENGTH.test(value)) return false
@@ -82,7 +116,7 @@ function safeImage(value) {
 }
 
 /** Parse in an inert template, then reconstruct an allowlisted tree before v-html. */
-export function sanitizeOriginalHtml(source, document = globalThis.document) {
+export function sanitizeOriginalHtml(source, document = globalThis.document, anchors, epubFileId, wordImages = false) {
   if (!document?.createElement) throw new Error('当前环境不支持文档预览')
   const template = document.createElement('template')
   template.innerHTML = String(source || '')
@@ -104,7 +138,14 @@ export function sanitizeOriginalHtml(source, document = globalThis.document) {
       for (const child of Array.from(node.childNodes)) copy(child, parent, inMath)
       return
     }
-    if (tag === 'img' && !safeImage(node.getAttribute('src'))) {
+    let imageSrc
+    if (tag === 'img') {
+      const src = node.getAttribute('src')
+      if (epubFileId && /^[1-9]\d*$/.test(String(epubFileId)) && /^epub:[A-Za-z0-9_-]{1,4096}$/.test(src))
+        imageSrc = `/api/files/${epubFileId}/original-preview/image/${src.slice(5)}`
+      else if (safeImage(src)) imageSrc = src
+    }
+    if (tag === 'img' && !imageSrc) {
       blockedImages++
       const placeholder = document.createElement('span')
       placeholder.className = 'original-image-blocked'
@@ -125,6 +166,7 @@ export function sanitizeOriginalHtml(source, document = globalThis.document) {
         if (names.length) element.setAttribute('class', names.join(' '))
       } else if (name === 'id' && !isMath && value.length <= 512 && /^[\p{L}\p{N}_:.\-]+$/u.test(value)) {
         element.setAttribute('id', 'original-' + value)
+        anchors?.add('original-' + value)
       } else if (name === 'href' && tag === 'a') {
         const href = safeHref(value)
         if (href) {
@@ -134,7 +176,8 @@ export function sanitizeOriginalHtml(source, document = globalThis.document) {
             element.setAttribute('rel', 'noopener noreferrer')
           }
         } else filtered = true
-      } else if (name === 'src' && tag === 'img') element.setAttribute('src', value)
+      } else if (name === 'src' && tag === 'img') continue
+      else if (wordImages && name === 'data-word-image' && tag === 'img' && WORD_IMAGE_REF.test(value)) element.setAttribute(name, value)
       else if (['title', 'alt'].includes(name) && !isMath) element.setAttribute(name, value.slice(0, 1000))
       else if (['colspan', 'rowspan', 'span'].includes(name) && ['td', 'th', 'col', 'colgroup'].includes(tag) && /^\d{1,3}$/.test(value) && Number(value) > 0) element.setAttribute(name, value)
       else if (['start', 'value'].includes(name) && ['ol', 'li'].includes(tag) && /^-?\d{1,6}$/.test(value)) element.setAttribute(name, value)
@@ -150,6 +193,7 @@ export function sanitizeOriginalHtml(source, document = globalThis.document) {
     if (tag === 'img') {
       element.setAttribute('loading', 'lazy')
       element.setAttribute('decoding', 'async')
+      element.setAttribute('src', imageSrc)
     }
     parent.appendChild(element)
     for (const child of Array.from(node.childNodes)) copy(child, element, isMath)
@@ -171,7 +215,7 @@ const md = new MarkdownIt({
     if (language && hljs.getLanguage(language)) {
       try { return `<pre class="hljs"><code>${hljs.highlight(code, { language, ignoreIllegals: true }).value}</code></pre>` } catch { /* plain code fallback */ }
     }
-    return `<pre class="hljs"><code>${md.utils.escapeHtml(code)}</code></pre>`
+    return `<pre class="hljs"><code>${highlightTerminalCode(code, language)?.html ?? md.utils.escapeHtml(code)}</code></pre>`
   },
 }).use(mdAnchor).use(mdCallout)
 
@@ -246,12 +290,29 @@ md.block.ruler.before('fence', 'original_math_block', (state, startLine, endLine
 }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] })
 md.renderer.rules.original_math_block = (tokens, index) => `<div class="original-math-block">${renderMath(tokens[index].content, true)}</div>\n`
 
-export function renderOriginalPreview(payload, document = globalThis.document) {
-  if (!['word', 'markdown'].includes(payload?.format)) throw new Error('此文件格式暂不支持原文预览，请下载原文件查看。')
+export function renderOriginalPreview(payload, document = globalThis.document, fileId) {
+  if (!['word', 'markdown', 'epub'].includes(payload?.format)) throw new Error('此文件格式暂不支持原文预览，请下载原文件查看。')
   const source = payload.format === 'markdown' ? md.render(String(payload.source || '')) : String(payload.html || '')
-  const result = sanitizeOriginalHtml(source, document)
+  const anchors = payload.format === 'epub' ? new Set() : undefined
+  const chapterMode = payload.format === 'epub' && Number.isSafeInteger(payload.page) && payload.page > 0
+  const result = sanitizeOriginalHtml(source, document, anchors, chapterMode ? fileId : undefined, payload.format === 'word')
+  if (chapterMode && !anchors.has(`original-epub-chapter-${payload.page}`)) throw new Error('EPUB 章节内容与页码不一致，请重新加载。')
+  const chapters = []
+  if (anchors && Array.isArray(payload.chapters)) {
+    const seen = new Set()
+    for (const item of payload.chapters) {
+      const page = item?.page
+      if (!Number.isSafeInteger(page) || page < 1 || seen.has(page)) continue
+      const anchor = `original-epub-chapter-${page}`
+      if (item.anchor !== `epub-chapter-${page}` || (!chapterMode && !anchors.has(anchor))) continue
+      seen.add(page)
+      const title = typeof item.title === 'string' ? item.title.trim().slice(0, 200) : ''
+      chapters.push({ page, anchor, title: title || `第 ${page} 节` })
+    }
+  }
   return {
-    ...result, format: payload.format,
+    ...result, format: payload.format, ...(anchors ? { chapters } : {}),
+    ...(chapterMode ? { page: payload.page, title: String(payload.title || '').slice(0, 200) } : {}),
     warnings: [...new Set([...(Array.isArray(payload.warnings) ? payload.warnings.filter(w => typeof w === 'string') : []), ...result.warnings])],
   }
 }
@@ -259,19 +320,22 @@ export function renderOriginalPreview(payload, document = globalThis.document) {
 /** A file switch invalidates both fulfilled and failed older requests. */
 export function createOriginalPreviewLoader({ load, render = renderOriginalPreview, onState }) {
   let generation = 0
+  let controller
   return {
-    async open(id) {
+    async open(id, options = {}) {
       const current = ++generation
+      controller?.abort()
+      controller = new AbortController()
       onState({ loading: true, error: '', html: '', format: '', warnings: [], hasContent: false })
       try {
-        const payload = await load(id)
+        const payload = await load(id, { ...options, signal: controller.signal })
         if (current !== generation) return
-        onState({ ...render(payload), loading: false, error: '' })
+        onState({ ...render(payload, globalThis.document, id), loading: false, error: '' })
       } catch (error) {
         if (current !== generation) return
         onState({ loading: false, error: error?.message || '原文加载失败，请稍后重试。', html: '', format: '', warnings: [], hasContent: false })
       }
     },
-    dispose() { generation++ },
+    dispose() { generation++; controller?.abort() },
   }
 }

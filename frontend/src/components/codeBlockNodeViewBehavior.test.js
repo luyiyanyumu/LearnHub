@@ -6,9 +6,10 @@ import * as vue from 'vue'
 import { EditorState, Compartment, Transaction, Facet } from '@codemirror/state'
 import { EditorView as ActualEditorView, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab, undo } from '@codemirror/commands'
-import { bracketMatching, syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language'
+import { bracketMatching, syntaxHighlighting, defaultHighlightStyle, language } from '@codemirror/language'
 import { codeBlockChange, codeBlockDocument } from '../utils/codeBlockViewState.js'
-import { highlightCodeBlockLines } from '../utils/codeBlockHighlight.js'
+import { highlightCodeBlockLines, loadCodeBlockLanguage } from '../utils/codeBlockHighlight.js'
+import { TERMINAL_CODE_LANGUAGES, detectTerminalCodeLanguage, terminalCodeLanguage } from '../utils/terminalCodeLanguages.js'
 
 // Run the actual SFC setup/watchers and real CodeMirror state/history. Only the
 // DOM view and viewport observer are replaced, so constructions are observable.
@@ -47,6 +48,7 @@ function harness(options = {}) {
     defaultKeymap, history, historyKeymap, indentWithTab, bracketMatching, syntaxHighlighting, defaultHighlightStyle,
     nodeViewProps: {}, NodeViewWrapper: {}, MermaidPreview: {}, ArrowDown: {}, ArrowUp: {}, Check: {}, DocumentCopy: {}, Edit: {}, FullScreen: {}, Share: {}, View: {},
     codeBlockChange, codeBlockDocument,
+    TERMINAL_CODE_LANGUAGES, detectTerminalCodeLanguage, terminalCodeLanguage,
     highlightCodeBlockLines: options.highlight || highlightCodeBlockLines,
     loadCodeBlockLanguage(language) { loads.push(language); return options.load ? options.load(language) : Promise.resolve(null) },
     onMounted: callback => mounted.push(callback), onBeforeUnmount: callback => unmounted.push(callback),
@@ -137,6 +139,87 @@ test('existing code editor survives hidden tabs, language changes, draft updates
     assert.equal(block.props.node.attrs.code, initial)
     assert.equal(block.views.length, 1)
   } finally { block.dispose() }
+})
+
+test('terminal languages appear by name and switch in place while saved aliases still highlight', async () => {
+  const [cmd, powershell] = await Promise.all([loadCodeBlockLanguage('cmd'), loadCodeBlockLanguage('powershell')])
+  const source = '@echo off\nREM synthetic example'
+  const editable = harness({ attrs: { language: 'bat', code: source }, load: loadCodeBlockLanguage })
+  const readonly = harness({ attrs: { language: 'bat', code: source }, load: loadCodeBlockLanguage, readonly: true })
+  try {
+    readonly.near()
+    await readonly.flush()
+    await readonly.setup.activateSource()
+    assert.equal(readonly.setup.selectedLanguage.value, 'cmd')
+    assert.equal(readonly.setup.languageLabel('cmd'), 'CMD')
+    assert.equal(readonly.props.node.attrs.language, 'bat')
+    assert.ok(readonly.setup.highlightedLines.value.flat().some(token => token.className === 'tok-comment'))
+    assert.deepEqual(readonly.attributes, [])
+    assert.equal(readonly.views.length, 0)
+
+    assert.deepEqual(editable.setup.languageOptions.value.filter(option => terminalCodeLanguage(option.value)), TERMINAL_CODE_LANGUAGES)
+    await editable.setup.activateSource()
+    await editable.flush()
+    const view = editable.views[0]
+    assert.strictEqual(view.state.facet(language), cmd.language)
+    view.dispatch({ selection: { anchor: 7 } })
+    editable.setup.changeLang('powershell')
+    await editable.flush()
+    assert.strictEqual(view.state.facet(language), powershell.language)
+    assert.equal(view.state.doc.toString(), source)
+    assert.equal(view.state.selection.main.anchor, 7)
+    assert.deepEqual(editable.attributes, [{ language: 'powershell' }])
+    assert.equal(editable.views.length, 1)
+  } finally { editable.dispose(); readonly.dispose() }
+})
+
+test('automatic terminal language follows edits without changing the saved fence or disturbing undo', async () => {
+  const [bash, powershell] = await Promise.all([loadCodeBlockLanguage('bash'), loadCodeBlockLanguage('powershell')])
+  const source = 'export NAME=synthetic'
+  const next = 'Write-Output "synthetic"'
+  const block = harness({ attrs: { language: null, code: source }, load: loadCodeBlockLanguage })
+  const readonly = harness({ attrs: { language: '', code: '@echo off\nREM synthetic' }, load: loadCodeBlockLanguage, readonly: true })
+  try {
+    await loadCodeBlockLanguage('cmd')
+    readonly.near()
+    await readonly.flush()
+    assert.equal(readonly.setup.languageLabel('auto'), '自动识别 · CMD')
+    assert.ok(readonly.setup.highlightedLines.value.flat().some(token => token.className === 'tok-comment'))
+    assert.deepEqual(readonly.attributes, [])
+    assert.equal(readonly.views.length, 0)
+
+    await block.setup.activateSource()
+    await block.flush()
+    const view = block.views[0]
+    assert.equal(block.setup.selectedLanguage.value, 'auto')
+    assert.deepEqual(block.setup.languageOptions.value[0], { value: 'auto', label: '自动识别 · Bash' })
+    assert.strictEqual(view.state.facet(language), bash.language)
+    assert.deepEqual(block.attributes, [])
+
+    view.dispatch({ changes: { from: 0, to: source.length, insert: next }, selection: { anchor: 8 } })
+    await block.flush()
+    assert.equal(block.setup.languageLabel('auto'), '自动识别 · PowerShell')
+    assert.strictEqual(view.state.facet(language), powershell.language)
+    assert.equal(view.state.selection.main.anchor, 8)
+    assert.equal(block.props.node.attrs.language, null)
+    assert.deepEqual(block.attributes, [{ code: next }])
+
+    assert.equal(undo({ state: view.state, dispatch: transaction => view.dispatch(transaction) }), true)
+    await block.flush()
+    assert.equal(view.state.doc.toString(), source)
+    assert.strictEqual(view.state.facet(language), bash.language)
+    block.setup.changeLang('plaintext')
+    await block.flush()
+    assert.equal(block.setup.detectedLanguage.value, '')
+    assert.equal(block.setup.selectedLanguage.value, 'plaintext')
+    assert.equal(view.state.facet(language), null)
+
+    block.setup.changeLang('auto')
+    await block.flush()
+    assert.equal(block.props.node.attrs.language, '')
+    assert.strictEqual(view.state.facet(language), bash.language)
+    assert.equal(block.views.length, 1)
+  } finally { block.dispose(); readonly.dispose() }
 })
 
 test('stale async highlights never replace the current code or language and unmounted blocks ignore results', async () => {

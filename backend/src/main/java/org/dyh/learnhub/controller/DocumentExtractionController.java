@@ -51,6 +51,15 @@ public class DocumentExtractionController {
     @GetMapping("/{id}/extraction")
     public Result<Object> extraction(@PathVariable Long id) { return Result.ok(files.extractionForReview(id)); }
 
+    public record ScanResetRequest(String resetRevision) { }
+
+    @PostMapping("/{id}/reset-scan-results")
+    public Result<Map<String,Object>> resetScanResults(@PathVariable Long id, @RequestBody ScanResetRequest request) {
+        try (var lease = blockRecognitionJobs.beginIndividualReview(id)) {
+            return Result.ok(jobs.resetScanResults(id, request == null ? null : request.resetRevision()));
+        }
+    }
+
     @GetMapping("/{id}/markdown")
     public Result<Map<String,Object>> markdown(@PathVariable Long id, @RequestParam(defaultValue="latest") String version,
                                               @RequestParam(required=false) String sourceRevision,
@@ -100,24 +109,32 @@ public class DocumentExtractionController {
 
     @PostMapping("/{id}/extraction-jobs")
     public Result<Map<String,Object>> startExtraction(@PathVariable Long id,@RequestBody(required=false) ExtractionRequest request) {
-        String method = request == null ? null : request.method();
-        if ("vision".equals(method)) {
-            var capability = vision.capabilities();
-            if (!Boolean.TRUE.equals(capability.get("available")))
-                throw new IllegalArgumentException(String.valueOf(capability.getOrDefault("reason", "多模态大模型不可用")));
-            return Result.ok(jobs.startCleaning(id, request.resume(), request.force(), CleaningMethod.VISION));
-        }
-        if ("ocr".equals(method))
-            return Result.ok(jobs.startCleaning(id, request.resume(), request.force(), CleaningMethod.OCR));
-        if (DocumentIngestionService.DEEPSEEK_OCR_METHOD.equals(method)) {
-            var capability = deepSeekOcr.capabilities();
-            if (!Boolean.TRUE.equals(capability.get("available")))
-                throw new IllegalArgumentException(String.valueOf(capability.getOrDefault("reason", "DeepSeek 官方 OCR 不可用")));
-            return Result.ok(jobs.startCleaning(id, request.resume(), request.force(), CleaningMethod.DEEPSEEK_OCR));
-        }
-        if (method != null) throw new IllegalArgumentException("请选择受支持的数据清洗方式");
+        var method = cleaningMethod(request == null ? null : request.method());
+        if (method != CleaningMethod.DEFAULT)
+            return Result.ok(jobs.startCleaning(id, request.resume(), request.force(), method));
         return Result.ok(request!=null && request.force() ? jobs.startExtraction(id,request.resume(),true)
                 : jobs.startExtraction(id,request!=null && request.resume()));
+    }
+
+    private CleaningMethod cleaningMethod(String method) {
+        return switch (method) {
+            case null -> CleaningMethod.DEFAULT;
+            case "ocr" -> CleaningMethod.OCR;
+            case "vision" -> {
+                requireCleaningCapability(vision.capabilities(), "多模态大模型不可用");
+                yield CleaningMethod.VISION;
+            }
+            case DocumentIngestionService.DEEPSEEK_OCR_METHOD -> {
+                requireCleaningCapability(deepSeekOcr.capabilities(), "DeepSeek 官方 OCR 不可用");
+                yield CleaningMethod.DEEPSEEK_OCR;
+            }
+            default -> throw new IllegalArgumentException("请选择受支持的数据清洗方式");
+        };
+    }
+
+    private static void requireCleaningCapability(Map<String,Object> capability, String fallback) {
+        if (!Boolean.TRUE.equals(capability.get("available")))
+            throw new IllegalArgumentException(String.valueOf(capability.getOrDefault("reason", fallback)));
     }
 
     @GetMapping("/extraction-jobs/{job}")
@@ -162,8 +179,18 @@ public class DocumentExtractionController {
 
     @PostMapping("/{id}/review-extraction-block")
     public Result<Map<String, Object>> reviewExtractionBlock(@PathVariable Long id, @RequestBody FileStorageService.BlockReview review) {
-        try {
+        try (var lease = blockRecognitionJobs.beginIndividualReview(id)) {
             return Result.ok(files.reviewExtractionBlock(id, review));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
+        }
+    }
+
+    @PostMapping("/{id}/confirm-extraction-blocks")
+    public Result<FileStorageService.SelectedConfirmationResult> confirmSelectedExtractionBlocks(@PathVariable Long id,
+            @RequestBody FileStorageService.SelectedConfirmations request) {
+        try {
+            return Result.ok(blockRecognitionJobs.confirmSelected(id, request));
         } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
             return Result.error(409, stale.getMessage());
         }
@@ -177,14 +204,33 @@ public class DocumentExtractionController {
     @PostMapping("/{id}/recognize-extraction-block")
     public Result<DocumentBlockRecognition.Preview> recognizeExtractionBlock(@PathVariable Long id,
             @RequestBody FileStorageService.BlockRecognitionRequest request) {
-        try {
+        try (var lease = blockRecognitionJobs.beginIndividualReview(id)) {
             return Result.ok(files.recognizeSingleExtractionBlock(id, request));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
         } catch (DocumentBlockRecognition.AmbiguousCrop ambiguous) {
             return Result.error(422, ambiguous.getMessage());
         }
     }
 
-    public record BlockRecognitionJobRequest(String version, String sourceRevision, String artifactRevision, String method) { }
+    public static final class BlockRecognitionJobRequest {
+        public String version, sourceRevision, artifactRevision, method;
+        private List<FileStorageService.BlockRecognitionRef> blocks;
+
+        public BlockRecognitionJobRequest() { }
+        public BlockRecognitionJobRequest(String version, String sourceRevision, String artifactRevision, String method) {
+            this.version = version;
+            this.sourceRevision = sourceRevision;
+            this.artifactRevision = artifactRevision;
+            this.method = method;
+        }
+        // An omitted selection retains the original whole-report behavior. Explicit null must never widen the request.
+        @com.fasterxml.jackson.annotation.JsonSetter("blocks")
+        public void setBlocks(List<FileStorageService.BlockRecognitionRef> selection) {
+            blocks = selection == null ? List.of() : selection;
+        }
+        public List<FileStorageService.BlockRecognitionRef> blocks() { return blocks; }
+    }
     public record CloudFormulaReviewJobRequest(String version, String sourceRevision, String artifactRevision,
                                                 Integer page, String blockId) { }
     public record BlockRecognitionJobScope(String version, String sourceRevision) { }
@@ -194,7 +240,7 @@ public class DocumentExtractionController {
     @PostMapping("/{id}/block-recognition-jobs")
     public Result<DocumentBlockRecognitionJobs.Status> startBlockRecognitionJob(@PathVariable Long id,
             @RequestBody BlockRecognitionJobRequest request) {
-        var capability = switch (String.valueOf(request.method())) {
+        var capability = switch (String.valueOf(request.method)) {
             case "ocr" -> ocr.capabilities();
             case "deepseek_ocr" -> deepSeekOcr.capabilities();
             case "vision" -> vision.capabilities();
@@ -203,8 +249,13 @@ public class DocumentExtractionController {
         if (!Boolean.TRUE.equals(capability.get("available"))) {
             throw new IllegalArgumentException("所选识别方式暂不可用，请检查模型配置");
         }
-        return Result.ok(blockRecognitionJobs.start(id, request.version(), request.sourceRevision(),
-                request.artifactRevision(), request.method()));
+        try {
+            return Result.ok(request.blocks() == null
+                    ? blockRecognitionJobs.start(id, request.version, request.sourceRevision, request.artifactRevision, request.method)
+                    : blockRecognitionJobs.start(id, request.version, request.sourceRevision, request.artifactRevision, request.method, request.blocks()));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
+        }
     }
 
     @PostMapping("/{id}/block-recognition-jobs/cloud-formula-review")
@@ -289,6 +340,46 @@ public class DocumentExtractionController {
         }
     }
 
+    @PostMapping("/{id}/resolve-published-formulas")
+    public Result<Map<String, Object>> resolveSelectedFormulas(@PathVariable Long id,
+            @RequestBody FileStorageService.SelectedFormulaDecision request) {
+        try {
+            return Result.ok(files.resolveSelectedFormulas(id, request));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
+        }
+    }
+
+    @PostMapping("/{id}/link-code-continuation")
+    public Result<Map<String, Object>> linkCodeContinuation(@PathVariable Long id,
+            @RequestBody FileStorageService.CodeContinuation request) {
+        try {
+            return Result.ok(files.linkCodeContinuation(id, request));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
+        }
+    }
+
+    @PostMapping("/{id}/repair-code-regions")
+    public Result<Map<String, Object>> repairCodeRegions(@PathVariable Long id,
+            @RequestBody FileStorageService.CodeRegionRepair request) {
+        try {
+            return Result.ok(files.repairCodeRegions(id, request));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
+        }
+    }
+
+    @PostMapping("/{id}/repair-table-regions")
+    public Result<Map<String, Object>> repairTableRegions(@PathVariable Long id,
+            @RequestBody FileStorageService.TableRegionRepair request) {
+        try {
+            return Result.ok(files.repairTableRegions(id, request));
+        } catch (FileStorageService.BlockRecognitionRevisionChanged stale) {
+            return Result.error(409, stale.getMessage());
+        }
+    }
+
     @PostMapping("/{id}/recognize-published-formula")
     public Result<DocumentBlockRecognition.Preview> recognizePublishedFormula(@PathVariable Long id,
             @RequestBody FileStorageService.PublishedFormulaRecognition request) {
@@ -319,10 +410,17 @@ public class DocumentExtractionController {
         }
     }
 
-    public record MigrationRequest(boolean force,Boolean processMedia) { }
+    public record MigrationRequest(boolean force,Boolean processMedia,String method,List<Long> fileIds) {
+        public MigrationRequest(boolean force,Boolean processMedia) { this(force,processMedia,null,null); }
+    }
     @PostMapping("/markdown-migrations")
     public Result<Map<String,Object>> migrate(@RequestBody(required=false) MigrationRequest request) {
-        return Result.ok(jobs.startMigration(request!=null && request.force(),request==null || !Boolean.FALSE.equals(request.processMedia())));
+        boolean force = request != null && request.force();
+        boolean processMedia = request == null || !Boolean.FALSE.equals(request.processMedia());
+        var method = cleaningMethod(request == null ? null : request.method());
+        var fileIds = request == null ? null : request.fileIds();
+        return Result.ok(method == CleaningMethod.DEFAULT && fileIds == null ? jobs.startMigration(force,processMedia)
+                : jobs.startMigration(force,processMedia,method,fileIds));
     }
     @GetMapping("/markdown-migrations/{job}")
     public Result<Map<String,Object>> migrationStatus(@PathVariable String job) { return Result.ok(jobs.status(job,"migration")); }

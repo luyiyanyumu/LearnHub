@@ -3,6 +3,7 @@ package org.dyh.learnhub.service;
 import org.dyh.learnhub.service.DocumentIngestionService.Block;
 import org.dyh.learnhub.service.DocumentIngestionService.Extraction;
 import org.dyh.learnhub.service.DocumentIngestionService.Page;
+import org.dyh.learnhub.service.DocumentIngestionService.Presentation;
 import org.dyh.learnhub.service.DocumentIngestionService.QualityReport;
 import org.junit.jupiter.api.Test;
 
@@ -20,7 +21,9 @@ class DocumentCleaningStatusTest {
 
     @Test void fullCoverageWithOnlyHistoricalNoticesAndVerifiedOriginalImagesIsComplete() {
         var report = report(List.of(LAYOUT_NOTICE, "已复用同一原件中第 1 页已发布的识别结果",
-                "第 1 页部分 OCR 块因 low_confidence 未进入索引"));
+                "第 1 页部分 OCR 块因 low_confidence 未进入索引",
+                "第 1 页有结构化 OCR 块未通过文字质量校验",
+                "第 1 页有多模态模型块未通过文字质量校验"));
         var extraction = extraction(report,
                 block("figure", "", "failed", false, ASSET, null),
                 block("para", "Synthetic discarded fragment", DocumentBlockReview.EXCLUDED, false, null, null));
@@ -84,6 +87,34 @@ class DocumentCleaningStatusTest {
         var localScan = report(List.of("本次要求 Office 图片使用高精度扫描：" + DocumentStructureClient.PROFILE));
         var originalImage = block("figure", "", "non_text", false, ASSET, null);
         assertSame(localScan, DocumentCleaningStatus.currentReport(extraction(localScan, originalImage), ASSET::equals));
+    }
+
+    @Test void officeRegionWarningsAreHistoricalOnlyForCompletedScansWithTheirOriginalImage() {
+        var source = block("figure", "", "vision_uncertain", false, ASSET, null);
+        String parent = source.id();
+        String localNotice = "本次要求 Office 图片使用高精度扫描：" + DocumentStructureClient.PROFILE;
+        String mediaNotice = "区域 " + parent + "：视觉识别未完成，原图保留";
+        var report = report(List.of(localNotice, mediaNotice));
+        var marker = localMarker(parent, "needs_review");
+        assertTrue(DocumentCleaningStatus.otherNeedsReview(marker, ASSET::equals));
+        assertSame(report, DocumentCleaningStatus.currentReport(extraction(report, source, marker), ASSET::equals));
+        assertSame(report, DocumentCleaningStatus.currentReport(extraction(report, source, localMarker(parent, "request_failed")), ASSET::equals));
+        assertSame(report, DocumentCleaningStatus.currentReport(extraction(report, source), ASSET::equals));
+
+        var kept = DocumentBlockReview.keepImage(marker, ASSET);
+        assertFalse(DocumentCleaningStatus.currentReport(extraction(report, source, kept), ASSET::equals).partial());
+        assertSame(report, DocumentCleaningStatus.currentReport(extraction(report, source, kept), ignored -> false));
+        var unrelated = report(List.of(localNotice, mediaNotice, "区域 absent：图片区域仍待处理"));
+        assertSame(unrelated, DocumentCleaningStatus.currentReport(extraction(unrelated, source, kept), ASSET::equals));
+        var accessFailure = report(List.of(localNotice, mediaNotice, "源文件无法读取"));
+        assertSame(accessFailure, DocumentCleaningStatus.currentReport(extraction(accessFailure, source, kept), ASSET::equals));
+    }
+
+    private static Block localMarker(String parent, String outcome) {
+        return new Block(parent + "-local-scan", "para", "Known image text", "Known image text", 1,
+                null, 100, 150, .99, "accepted", true, 0, 16, 0, ASSET, null, null,
+                "；结果：" + outcome + "；尝试次数：1", null, -1, -1,
+                new Presentation(null, "annotation", null, null, null, "local-scan:" + DocumentStructureClient.PROFILE + ":" + ASSET));
     }
 
     private static QualityReport report(List<String> warnings) {

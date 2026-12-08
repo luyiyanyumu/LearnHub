@@ -8,6 +8,8 @@ from io import BytesIO
 import math
 import os
 from pathlib import Path
+import re
+from statistics import median
 import unicodedata
 
 from PIL import Image, PngImagePlugin
@@ -28,6 +30,25 @@ MAX_CELL_CHARS = 4096
 TIMEOUT_SECONDS = 240
 HEADINGS = {"doc_title": 1, "title": 1, "paragraph_title": 2, "heading": 2}
 FIGURES = {"image", "chart", "figure"}
+PYTHON_LABEL = re.compile(r"(?:`{3})?python", re.IGNORECASE)
+PYTHON_HEADER = re.compile(
+    r"(?:(?:async\s+)?def\s+\w+\s*\(|class\s+\w+\s*[:(]|"
+    r"import\s+[\w.]+|from\s+[\w.]+\s+import\b)"
+)
+PYTHON_SUITE = re.compile(r"(?:(?:async\s+)?(?:if|elif|for|while|with|except|match|case)\s+.+|else|try|finally)\s*:$")
+PYTHON_STATEMENT = re.compile(
+    r"(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\r\n]*?\])*"
+    r"(?:\s*,\s*[A-Za-z_]\w*)*(?:\s*:\s*[\w.\[\], |]+)?\s*"
+    r"(?:[+\-*/@%&|^]?=(?!=))\s*\S|"
+    r"(?:return|yield|raise|assert)\s+\S|(?:pass|break|continue|return)$|"
+    r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\()"
+)
+PYTHON_COMMENT = re.compile(r"#|@\w+(?:\.\w+)*\s*\(")
+PYTHON_DOCSTRING = re.compile(r"(?:\"\"\"|''')")
+PYTHON_DAMAGED_QUOTES = re.compile(r"""["'1Il|一二]{2,5}""")
+PYTHON_WRAP_END = re.compile(r"(?:[,(+*/&|\\-]|\b(?:in|and|or))\s*$")
+PYTHON_WRAP_TAIL = re.compile(r"[\w.]+[)\]}]*")
+PYTHON_COMPREHENSION_RETURN = re.compile(r"return\s+[\[({].+\bfor\s+.+\bin\s+.+[\])}]$")
 
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 PngImagePlugin.MAX_TEXT_CHUNK = 256 * 1024
@@ -253,6 +274,129 @@ def text_block(lines, heading=None):
     return block
 
 
+def python_line_kind(text):
+    if PYTHON_HEADER.match(text):
+        return "header"
+    if PYTHON_SUITE.fullmatch(text):
+        return "suite"
+    if PYTHON_STATEMENT.match(text):
+        return "statement"
+    if PYTHON_COMMENT.match(text) or PYTHON_DOCSTRING.match(text):
+        return "detail"
+    return None
+
+
+def adjacent_code_lines(first, second):
+    height = max(first.rect[3] - first.rect[1], second.rect[3] - second.rect[1])
+    vertical = second.rect[1] - first.rect[1]
+    # Large horizontal jumps can be neighboring columns; same-baseline hits are not lines of code.
+    return .45 * height <= vertical <= 3.4 * height and abs(second.rect[0] - first.rect[0]) <= 18 * height
+
+
+def wraps_python_line(first, second):
+    return PYTHON_WRAP_END.search(first.text) and PYTHON_WRAP_TAIL.fullmatch(second.text)
+
+
+def python_docstring_end(lines, kinds, start):
+    prefix = PYTHON_DOCSTRING.match(lines[start].text)
+    if prefix is None or prefix.group() in lines[start].text[3:]:
+        return start + 1
+    for index in range(start + 1, min(len(lines), start + 9)):
+        if not adjacent_code_lines(lines[index - 1], lines[index]) or kinds[index] in {"header", "suite", "statement"}:
+            break
+        if prefix.group() in lines[index].text:
+            return index + 1
+        if (PYTHON_DAMAGED_QUOTES.fullmatch(lines[index].text) and index + 1 < len(lines)
+                and kinds[index + 1] in {"suite", "statement"}):
+            # Preserve visible OCR evidence without guessing which quotation marks were printed.
+            return index + 1
+    return start + 1
+
+
+def python_glyph_width(lines):
+    # OCR boxes track visible glyphs, so their widths can recover a monospace cell even after trim.
+    heights = [line.rect[3] - line.rect[1] for line in lines]
+    typical_height = median(heights)
+    samples = [(line.rect[2] - line.rect[0]) / len(line.text) for line in lines
+               if len(line.text) >= 8 and line.text.isascii()]
+    plausible = [sample for sample in samples if .35 * typical_height <= sample <= 1.05 * typical_height]
+    return median(plausible) if plausible else .6 * typical_height
+
+
+def python_code_block(lines, baseline=None):
+    glyph_width = python_glyph_width(lines)
+    wraps = {index for index in range(1, len(lines))
+             if wraps_python_line(lines[index - 1], lines[index])
+             and lines[index - 1].rect[0] - lines[index].rect[0] >= 2 * glyph_width}
+    first_column = min(line.rect[0] for index, line in enumerate(lines) if index not in wraps)
+    if baseline is not None and 0 <= first_column - baseline <= 24 * glyph_width:
+        first_column = baseline
+    pitch = median([lines[index].rect[1] - lines[index - 1].rect[1] for index in range(1, len(lines))])
+    output = []
+    for index, line in enumerate(lines):
+        if index in wraps:
+            output[-1] += " " + line.text
+            continue
+        if index and line.rect[1] - lines[index - 1].rect[1] >= 1.6 * pitch:
+            output.append("")
+        measured = (line.rect[0] - first_column) / glyph_width
+        python_indent = round(measured / 4) * 4
+        spaces = python_indent if abs(measured - python_indent) <= 1 else round(measured)
+        output.append(" " * max(0, spaces) + line.text)
+    block = text_block(lines)
+    block.update(type="code", language="python", text="\n".join(output))
+    return block
+
+
+def looks_like_python(lines, kinds, labeled, page_height):
+    count = sum(kind in {"header", "suite", "statement"} for kind in kinds)
+    if count < 2 or min(line.confidence for line in lines) < .72:
+        return False
+    if labeled or "header" in kinds:
+        return True
+    # A function body can resume at the next page without repeating its definition.
+    if lines[0].rect[1] > .25 * page_height:
+        return False
+    if PYTHON_COMPREHENSION_RETURN.fullmatch(lines[-1].text):
+        return True
+    return (count >= 3 and "suite" in kinds and any(line.text.startswith(("return ", "yield ")) for line in lines)
+            and max(line.rect[0] for line in lines) - min(line.rect[0] for line in lines)
+            >= median(line.rect[3] - line.rect[1] for line in lines))
+
+
+def text_and_code_blocks(lines, heading, page_height):
+    if heading:
+        return [text_block(lines, heading)]
+    kinds = [python_line_kind(line.text) for line in lines]
+    # Another top-level example in the same layout region gives a column reference.
+    baseline = min((line.rect[0] for line, kind in zip(lines, kinds) if kind == "header"), default=None)
+    blocks, plain_start, index = [], 0, 0
+    while index < len(lines):
+        labeled = bool(PYTHON_LABEL.fullmatch(lines[index].text))
+        start = index + labeled
+        if start >= len(lines) or kinds[start] is None:
+            index += 1
+            continue
+        end = python_docstring_end(lines, kinds, start)
+        while end < len(lines) and adjacent_code_lines(lines[end - 1], lines[end]):
+            if kinds[end] is not None:
+                end = python_docstring_end(lines, kinds, end)
+            elif wraps_python_line(lines[end - 1], lines[end]):
+                end += 1
+            else:
+                break
+        candidate = lines[start:end]
+        if looks_like_python(candidate, kinds[start:end], labeled, page_height):
+            if index > plain_start:
+                blocks.append(text_block(lines[plain_start:index]))
+            blocks.append(python_code_block(candidate, None if labeled or "header" in kinds[start:end] else baseline))
+            plain_start = end
+        index = end
+    if plain_start < len(lines):
+        blocks.append(text_block(lines[plain_start:]))
+    return blocks
+
+
 def assemble_page(payload, width, height, recognize_table):
     warnings = set()
     regions = page_regions(payload, width, height)
@@ -318,7 +462,7 @@ def assemble_page(payload, width, height, recognize_table):
             blocks.append({"type": "figure", "text": "", "rect": region.rect, "words": 0})
             blocks.extend(text_block([line]) for line in part)
         elif part:
-            blocks.append(text_block(part, HEADINGS.get(region.label)))
+            blocks.extend(text_and_code_blocks(part, HEADINGS.get(region.label), height))
         elif region.text and normalized_text(region.text) not in recognized_text:
             warnings.add("pp_layout_text_unconfirmed")
         blocks.extend(text_block([line]) for line in sorted(orphans.pop((index, 1), []), key=line_order))

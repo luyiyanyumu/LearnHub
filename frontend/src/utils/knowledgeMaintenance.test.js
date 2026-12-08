@@ -4,18 +4,18 @@ import { readFileSync } from 'node:fs'
 import { compileTemplate, parse } from '@vue/compiler-sfc'
 import request from '../api/index.js'
 import { knowledgeMaintenanceApi } from '../api/knowledgeMaintenance.js'
-import { createKnowledgeMaintenanceLoader, maintenanceTime, maintenanceUpdateHint } from './knowledgeIndexView.js'
+import { createKnowledgeMaintenanceLoader, maintenanceProgress, maintenanceTime, maintenanceUpdateHint } from './knowledgeIndexView.js'
 
 const deferred = () => { let resolve, reject; const promise = new Promise((ok, fail) => { resolve = ok; reject = fail }); return { promise, resolve, reject } }
 function harness() {
-  const reads = [], states = [], timers = new Map()
+  const reads = [], states = [], delays = [], timers = new Map()
   let timerId = 0
   const loader = createKnowledgeMaintenanceLoader({
     load(signal) { const read = deferred(); reads.push({ ...read, signal }); return read.promise },
     onState: state => states.push(state),
-    setTimer(fn) { timers.set(++timerId, fn); return timerId }, clearTimer: id => timers.delete(id),
+    setTimer(fn, delay) { delays.push(delay); timers.set(++timerId, fn); return timerId }, clearTimer: id => timers.delete(id),
   })
-  return { reads, states, timers, loader }
+  return { reads, states, delays, timers, loader }
 }
 
 test('status reads and polling never queue maintenance; close and unmount stop future polling', async () => {
@@ -49,6 +49,35 @@ test('a newer status supersedes an older response and failures preserve the last
   assert.equal(h.states.at(-1).status.enabled, false)
   assert.equal(h.states.at(-1).error, '状态接口暂时不可用')
   h.loader.dispose()
+})
+
+test('the open drawer polls active work every second and returns to normal cadence without overlapping reads', async () => {
+  const h = harness()
+  const started = h.loader.start()
+  assert.equal(h.loader.setLive(true), undefined)
+  assert.equal(h.reads.length, 1)
+  h.reads[0].resolve({ enabled: true, running: true }); await started
+  assert.equal(h.delays.at(-1), 1000)
+
+  const poll = h.timers.values().next().value; h.timers.clear(); poll()
+  assert.equal(h.reads.length, 2)
+  assert.equal(h.timers.size, 0)
+  assert.equal(h.states.at(-1).loading, false)
+  h.loader.setLive(false)
+  assert.equal(h.reads[1].signal.aborted, true)
+  assert.equal(h.delays.at(-1), 5000)
+  h.reads[1].resolve({ enabled: true, running: false }); await Promise.resolve()
+  assert.equal(h.states.at(-1).status.running, true)
+
+  const opened = h.loader.setLive(true)
+  h.reads[2].resolve({ enabled: true, pending: true }); await opened
+  assert.equal(h.delays.at(-1), 1000)
+  const paused = h.loader.refresh()
+  h.reads[3].resolve({ enabled: false, pending: true }); await paused
+  assert.equal(h.delays.at(-1), 5000)
+  assert.equal(h.timers.size, 1)
+  h.loader.dispose()
+  assert.equal(h.timers.size, 0)
 })
 
 test('explicit queue or settings writes supersede stale reads and cannot run twice concurrently', async () => {
@@ -96,12 +125,27 @@ test('maintenance descriptions distinguish disabled, unknown, partial and actual
   assert.equal(maintenanceTime('invalid'), '—')
 })
 
+test('progress uses reported page or batch counts and preserves detail when the total is unknown', () => {
+  assert.deepEqual(maintenanceProgress({ current: 2, total: 5, unit: '页', detail: '正在生成 Java' }),
+    { label: '2 / 5 页', percentage: 40, detail: '正在生成 Java' })
+  assert.deepEqual(maintenanceProgress({ current: 0, total: 300, unit: '批' }),
+    { label: '0 / 300 批', percentage: 0, detail: '' })
+  assert.equal(maintenanceProgress({ current: 9999, total: 10000 }).percentage, 99.9)
+  assert.equal(maintenanceProgress({ current: 4, total: 4 }).percentage, 100)
+  assert.deepEqual(maintenanceProgress({ current: 0, total: 0, detail: '准备读取来源' }),
+    { label: '', percentage: null, detail: '准备读取来源' })
+  assert.equal(maintenanceProgress({ current: 5, total: 4 }), null)
+  assert.equal(maintenanceProgress(undefined), null)
+})
+
 test('maintenance drawer compiles with accessible themed controls and honest partial step presentation', () => {
   const source = readFileSync(new URL('../views/Knowledge.vue', import.meta.url), 'utf8')
   const descriptor = parse(source).descriptor
   assert.deepEqual(compileTemplate({ source: descriptor.template.content, filename: 'Knowledge.vue', id: 'maintenance-view' }).errors, [])
   assert.match(source, /aria-label="后台自动维护知识库"/)
   assert.match(source, /aria-live="polite"/)
+  assert.match(source, /:aria-valuetext="step\.progress\.label"/)
+  assert.match(source, /maintenanceLoader\.setLive\(open\)/)
   assert.match(source, /partial: '尚未完成'/)
   assert.match(source, /maintenance\.phaseLabel/)
   assert.match(source, /var\(--app-card\)/)

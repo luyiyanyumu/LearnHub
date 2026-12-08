@@ -6,16 +6,24 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import javax.net.ssl.SSLException;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.math.BigDecimal;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,9 +40,11 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** DeepSeek OCR wire protocol using an assigned OCR profile and its credentials. */
 @Service
+@Slf4j
 public class DocumentDeepSeekOcrClient {
     public static final String PURPOSE = "rich_layout_recognition";
     public static final long MAX_FILE_BYTES = 100L * 1024 * 1024;
@@ -50,20 +60,30 @@ public class DocumentDeepSeekOcrClient {
 
     private final OcrModelRouting routing;
     private final HttpClient http;
+    private final ModelUsageService usage;
     private final ObjectReader json = new ObjectMapper().reader()
             .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    @Autowired
     public DocumentDeepSeekOcrClient(OcrModelRouting routing) {
+        this(routing, (ModelUsageService) null);
+    }
+
+    @Autowired
+    public DocumentDeepSeekOcrClient(OcrModelRouting routing, ModelUsageService usage) {
         this(routing, HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
-                .followRedirects(HttpClient.Redirect.NEVER).build());
+                .followRedirects(HttpClient.Redirect.NEVER).build(), usage);
     }
 
     DocumentDeepSeekOcrClient(OcrModelRouting routing, HttpClient http) {
+        this(routing, http, null);
+    }
+
+    DocumentDeepSeekOcrClient(OcrModelRouting routing, HttpClient http, ModelUsageService usage) {
         this.routing = routing;
         this.http = http;
+        this.usage = usage;
     }
 
     private OcrModelRouting.Endpoint target() {
@@ -77,6 +97,12 @@ public class DocumentDeepSeekOcrClient {
     /** A known size refusal before recognition starts. */
     public static final class FileTooLarge extends IllegalStateException {
         public FileTooLarge() { super("DeepSeek OCR 原件超过 100 MiB"); }
+    }
+
+    private static final class ResponseTooLarge extends IOException { }
+
+    private static final class UploadReplay extends IOException {
+        private UploadReplay() { super("DeepSeek OCR 原件已提交，无法自动重发"); }
     }
 
     /** Merely resolves credentials. No document or probe request leaves LearnHub. */
@@ -107,25 +133,93 @@ public class DocumentDeepSeekOcrClient {
 
         Duration timeout = remaining.compareTo(MAX_TIMEOUT) > 0 ? MAX_TIMEOUT : remaining;
         HttpRequest request = uploadRequest(source, extension, target, timeout);
-        var pending = http.sendAsync(request, ignored -> new LimitedBody());
-        HttpResponse<byte[]> response;
+        boolean officialDeepSeek = isOfficialEndpoint(request.uri());
+        long started = System.nanoTime();
+        long requestBytes = request.bodyPublisher().orElseThrow().contentLength();
+        var receivedStatus = new AtomicInteger();
+        var pending = http.sendAsync(request, headers -> {
+            int status = headers.statusCode();
+            receivedStatus.set(status);
+            return new LimitedBody(status == 200 ? HttpResponse.BodySubscribers.ofByteArray()
+                    : HttpResponse.BodySubscribers.replacing(new byte[0]));
+        });
+        JsonNode body = null;
+        BigDecimal costCny = null;
         try {
-            response = pending.get(Math.max(1, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            HttpResponse<byte[]> response = pending.get(Math.max(1, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            if (response.statusCode() != 200) throw exchangeFailure(response.statusCode(), requestBytes, started, null);
+            body = readResponse(response.body());
+            Result result = parse(body);
+            if (officialDeepSeek) costCny = DeepSeekPricing.ocrCost(result.pages().size());
+            return result;
         } catch (InterruptedException interrupted) {
             pending.cancel(true);
             Thread.currentThread().interrupt();
             throw new IllegalStateException("已中断等待 DeepSeek OCR 结果");
         } catch (TimeoutException timeoutFailure) {
             pending.cancel(true);
-            throw new IllegalStateException("DeepSeek OCR 请求超时，请缩小文件范围后重试");
+            throw exchangeFailure(receivedStatus.get(), requestBytes, started, timeoutFailure);
         } catch (ExecutionException failed) {
             pending.cancel(true);
-            if (failed.getCause() instanceof HttpTimeoutException)
-                throw new IllegalStateException("DeepSeek OCR 请求超时，请缩小文件范围后重试");
-            throw new IllegalStateException("DeepSeek OCR 请求失败或响应超过处理上限");
+            throw exchangeFailure(receivedStatus.get(), requestBytes, started, failed.getCause());
+        } finally {
+            if (usage != null) usage.recordResponse("云端 OCR", target.label(),
+                    target.model().isBlank() ? PURPOSE : target.model(), body, officialDeepSeek, costCny);
         }
-        if (response.statusCode() != 200) throw httpFailure(response.statusCode());
-        return parse(response.body());
+    }
+
+    private enum ExchangeFailure {
+        HTTP_STATUS(""),
+        RESPONSE_TOO_LARGE("DeepSeek OCR 响应超过 " + (MAX_RESPONSE_BYTES / (1024 * 1024)) + " MiB 处理上限"),
+        UPLOAD_REPLAY("DeepSeek OCR 连接中断，原件已尝试发送，未自动重发"),
+        DNS("DeepSeek OCR 服务地址解析失败，请检查网络或档案中的服务地址"),
+        TLS("DeepSeek OCR TLS 连接失败，请检查网络或 HTTPS 配置"),
+        CONNECT("无法连接 DeepSeek OCR 服务，请检查网络或代理"),
+        TIMEOUT("DeepSeek OCR 请求超时，请缩小文件范围后重试"),
+        NO_RESPONSE("DeepSeek OCR 连接中断，未收到服务端响应"),
+        INCOMPLETE_RESPONSE("DeepSeek OCR 响应读取中断，未收到完整识别结果");
+
+        private final String message;
+
+        ExchangeFailure(String message) { this.message = message; }
+    }
+
+    private static IllegalStateException exchangeFailure(int status, long requestBytes, long started, Throwable failure) {
+        ExchangeFailure kind = status == 0 ? ExchangeFailure.NO_RESPONSE : ExchangeFailure.INCOMPLETE_RESPONSE;
+        Throwable cause = failure;
+        if (status != 0 && status != 200) kind = ExchangeFailure.HTTP_STATUS;
+        else {
+            for (int depth = 0; cause != null && depth < 8; depth++) {
+                var known = classify(cause);
+                if (known != null) {
+                    kind = known;
+                    break;
+                }
+                var next = cause.getCause();
+                if (next == null || next == cause) break;
+                cause = next;
+            }
+        }
+        log.warn("DeepSeek OCR exchange failed: reason={} httpStatus={} requestBytes={} elapsedMs={} causeType={}",
+                kind, status, requestBytes, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                cause == null ? "none" : cause.getClass().getSimpleName());
+        return kind == ExchangeFailure.HTTP_STATUS ? httpFailure(status) : new IllegalStateException(kind.message);
+    }
+
+    private static ExchangeFailure classify(Throwable failure) {
+        return switch (failure) {
+            case ResponseTooLarge ignored -> ExchangeFailure.RESPONSE_TOO_LARGE;
+            case UploadReplay ignored -> ExchangeFailure.UPLOAD_REPLAY;
+            case UnknownHostException ignored -> ExchangeFailure.DNS;
+            case UnresolvedAddressException ignored -> ExchangeFailure.DNS;
+            case SSLException ignored -> ExchangeFailure.TLS;
+            case HttpConnectTimeoutException ignored -> ExchangeFailure.CONNECT;
+            case ConnectException ignored -> ExchangeFailure.CONNECT;
+            case NoRouteToHostException ignored -> ExchangeFailure.CONNECT;
+            case HttpTimeoutException ignored -> ExchangeFailure.TIMEOUT;
+            case TimeoutException ignored -> ExchangeFailure.TIMEOUT;
+            default -> null;
+        };
     }
 
     private static boolean isOfficialBase(String value) {
@@ -194,17 +288,19 @@ public class DocumentDeepSeekOcrClient {
                 @Override public void request(long count) { }
                 @Override public void cancel() { }
             });
-            subscriber.onError(new IOException("DeepSeek OCR 原件已提交，无法自动重发"));
+            subscriber.onError(new UploadReplay());
         }, publisher.contentLength());
     }
 
-    private Result parse(byte[] response) {
-        JsonNode body;
+    private JsonNode readResponse(byte[] response) {
         try {
-            body = json.readTree(response);
+            return json.readTree(response);
         } catch (IOException invalid) {
             throw invalidResponse();
         }
+    }
+
+    private Result parse(JsonNode body) {
         if (body == null || !body.isObject()) throw invalidResponse();
         // The service may return a business error after sending HTTP 200 and keep-alive newlines.
         if (body.hasNonNull("error")) throw new IllegalStateException("DeepSeek OCR 未完成识别，请检查文件或稍后重试");
@@ -247,9 +343,11 @@ public class DocumentDeepSeekOcrClient {
     }
 
     private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
-        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+        private final HttpResponse.BodySubscriber<byte[]> delegate;
         private Flow.Subscription subscription;
         private int bytes;
+
+        private LimitedBody(HttpResponse.BodySubscriber<byte[]> delegate) { this.delegate = delegate; }
 
         @Override public CompletionStage<byte[]> getBody() { return delegate.getBody(); }
 
@@ -261,8 +359,8 @@ public class DocumentDeepSeekOcrClient {
         @Override public void onNext(List<ByteBuffer> buffers) {
             for (ByteBuffer buffer : buffers) {
                 if (buffer.remaining() > MAX_RESPONSE_BYTES - bytes) {
+                    delegate.onError(new ResponseTooLarge());
                     subscription.cancel();
-                    delegate.onError(invalidResponse());
                     return;
                 }
                 bytes += buffer.remaining();

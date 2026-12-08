@@ -3,6 +3,7 @@ package org.dyh.learnhub.service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -74,7 +75,7 @@ public class TranslationService {
         ModelRouting.ModelTarget t = routing.forTask(ModelRouting.TASK_TRANSLATE);
         long started = System.currentTimeMillis();
         String out;
-        try {
+        try (var usage = ModelUsageContext.open("阅读器翻译", t.label())) {
             var result = client.chatFull(List.of(
                     Map.of("role", "system", "content", PROMPT + "\n目标语言：" + lang),
                     Map.of("role", "user", "content", src)), null,

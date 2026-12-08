@@ -347,7 +347,11 @@ public class ModelRouting {
         return forTask(TASK_CHAT);
     }
 
-    public record DecorativeTarget(String id, String baseUrl, String apiKey, String model, boolean jsonPrefill) {
+    public record DecorativeTarget(String id, String baseUrl, String apiKey, String model, boolean jsonPrefill, String label) {
+        public DecorativeTarget(String id, String baseUrl, String apiKey, String model, boolean jsonPrefill) {
+            this(id, baseUrl, apiKey, model, jsonPrefill, "");
+        }
+
         @Override public String toString() { return "OCR review profile " + id; }
     }
 
@@ -365,7 +369,7 @@ public class ModelRouting {
     public static DecorativeTarget requireDecorativeProfile(ModelProfileService profiles, String id) {
         return profiles.all().stream().filter(profile -> id.equals(profile.getId()) && eligibleDecorativeProfile(profile))
                 .map(profile -> new DecorativeTarget(profile.getId(), profile.getBaseUrl(), decorativeKey(profile),
-                        profile.getModel().strip(), ModelProfileService.jsonPrefill(profile)))
+                        profile.getModel().strip(), ModelProfileService.jsonPrefill(profile), profile.getName()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("请选择支持图片输入且服务地址有效的大语言模型档案"));
     }
 
@@ -567,7 +571,8 @@ public class ModelRouting {
                 local = true;
             }
             if (selected != null)
-                snapshot = EmbeddingClient.Snapshot.of(selected.getModel(), selected.getBaseUrl(), selected.getProvider(), selected.getApiKey());
+                snapshot = EmbeddingClient.Snapshot.of(selected.getModel(), selected.getBaseUrl(), selected.getProvider(),
+                        selected.getApiKey(), selected.getName());
         } catch (IllegalArgumentException e) {
             snapshot = EmbeddingClient.Snapshot.disabled(e.getMessage());
         }

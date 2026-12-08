@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Close } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 import { categoryApi, fileApi, folderApi, saveBlob } from '../api'
 import FolderExplorerToolbar from '../components/FolderExplorerToolbar.vue'
@@ -10,6 +11,8 @@ import SourceCropSelection from '../components/SourceCropSelection.vue'
 import DocTextView from '../components/DocTextView.vue'
 import MarkdownContinuousView from '../components/MarkdownContinuousView.vue'
 import ExtractionBlockReview from '../components/ExtractionBlockReview.vue'
+import ImageReviewHelp from '../components/ImageReviewHelp.vue'
+import ExtractionResultFilters from '../components/ExtractionResultFilters.vue'
 import PublicationFormulaReview from '../components/PublicationFormulaReview.vue'
 import OriginalDocumentView from '../components/OriginalDocumentView.vue'
 import ReaderTranslation from '../components/ReaderTranslation.vue'
@@ -17,12 +20,15 @@ import { documentKind } from '../utils/documentKind'
 import { createSourceRouteReader } from '../utils/sourceRouteReader'
 import { flattenFolderOptions } from '../utils/folders'
 import { folderExplorerQuery, folderExplorerRows, folderExplorerScope, isExplorerFolder } from '../utils/folderExplorer'
-import { confidenceLabel, extractionBlocks, extractionReviewCount, extractionStatus, extractionQualityLabel, extractionBlockTypeLabel, extractionMediaLabel, extractionLimitHints, extractionSourceLabel, hasExtractionLimit, isManuallyReviewedFormula, isPublicationFormulaExclusion } from '../utils/documentExtraction.js'
+import { confidenceLabel, extractionBlocks, extractionReviewCount, extractionStatus, extractionQualityLabel, extractionBlockTypeLabel, extractionMediaLabel, extractionLimitHints, extractionSourceLabel, hasExtractionLimit, isManuallyReviewedFormula, isPublicationFormulaExclusion, isRecognizableEpubImageReview } from '../utils/documentExtraction.js'
 import { normalizeSourceLocation, resolveSourceLocation, sourceLocationQuery, sourceLocatorFromRoute, sourceRegionStyle } from '../utils/sourceLocation.js'
+import { filterExtractionResults } from '../utils/extractionResultFilter.js'
+import { renderExtractedMath } from '../utils/extractedMath.js'
 import { extractedBlockAssetUrl, renderExtractedMarkdown, verifiedSourcePage } from '../utils/extractedMarkdown.js'
-import { createExtractionTaskMonitor, extractionPageProgress, extractionTaskFinished, extractionTaskLabel, extractionTaskPauseAction, extractionTaskPaused, extractionTasksFromRoute, pendingScanCoverage, readExtractionTasks, rememberExtractionTask } from '../utils/extractionTasks.js'
-import { readerMarkdownSections, readerMarkdownSlice } from './readerMarkdownSections.js'
+import { createExtractionTaskMonitor, extractionPageProgress, extractionTaskFinished, extractionTaskLabel, extractionTaskPauseAction, extractionTaskPaused, extractionTasksFromRoute, pendingScanCoverage, readDismissedExtractionTasks, readExtractionTasks, rememberDismissedExtractionTask, rememberExtractionTask } from '../utils/extractionTasks.js'
+import { readerMarkdownSections, readerMarkdownSlice, readerMarkdownSectionForBlock } from './readerMarkdownSections.js'
 import { markdownProgressDocument, restoreMarkdownProgress, saveMarkdownProgress } from './readerMarkdownProgress.js'
+import { lastReadingTab, saveReadingTab } from '../utils/originalReadingProgress.js'
 
 const loading = ref(false)
 const route = useRoute()
@@ -270,11 +276,13 @@ async function onFileChosen(e) {
   const destination = selectedFolder.value
   const categoryId = uploadCategoryId.value || null
   let uploaded = 0
+  let uploadedEpub = false
   uploading.value = true
   try {
     for (const f of files) {
       await fileApi.upload(f, categoryId, destination > 0 ? destination : null)
       uploaded += 1
+      if (/\.epub$/i.test(f.name)) uploadedEpub = true
       ElMessage.success(`已上传：${f.name}`)
     }
   } finally {
@@ -284,6 +292,7 @@ async function onFileChosen(e) {
       // Keep a newly chosen view's pagination; only the upload destination returns to page one.
       if (selectedFolder.value === destination) pager.value.page = 1
       await refreshCollection()
+      if (uploadedEpub) await restorePageJobs({}, {})
     }
   }
 }
@@ -298,6 +307,13 @@ async function onFileChosen(e) {
  */
 const reader = ref(null)
 const readerTab = ref('doc')
+let reviewNavigation = 0
+const originalOpened = ref(false)
+watch(readerTab, tab => {
+  reviewNavigation++
+  if (tab === 'doc') originalOpened.value = true
+  saveReadingTab(reader.value?.id, tab)
+}, { flush: 'sync' })
 const MULTIMODAL_PIPELINE = 'document-ingestion-v6-vision'
 const DEEPSEEK_OCR_PIPELINE = 'document-ingestion-v7-deepseek-ocr'
 const pdfReader = ref(null)
@@ -360,19 +376,18 @@ function publicationFormulaRepresentatives(formulas = []) {
 }
 const publicationFormulaItems = computed(() => publicationFormulaRepresentatives(unpreservedFormulas.value))
 const linkedPublicationCandidates = computed(() => new Set(unpreservedFormulas.value
-  .filter(formula => formula.canUseCandidate && formula.candidateBlockId)
+  .filter(formula => !formula.coveringContent && (formula.canUseCandidate || formula.canUsePublished) && formula.candidateBlockId)
   .map(formula => `${formula.page}:${formula.candidateBlockId}`)))
 const markdownUnpreservedCount = computed(() => publicationFormulaRepresentatives(retrievalReview.value.unpreservedFormulas ?? []).length)
-const bulkPublicationFormulaCount = computed(() => publicationFormulaItems.value.filter(formula => !formula.coveringContent && formula.canBulkRetain).length)
 const canRetainPublishedFormula = computed(() => {
   const scope = publicationFormulaReview.value
   return readerTab.value === 'extraction' && viewingScanCandidate.value && !reviewBlocksDisabled.value
-    && !publishingScan.value && !publicationRecoveryReloadRequired.value
+    && !publishingScan.value && !batchAction.value && !publicationRecoveryReloadRequired.value
     && isReviewRevision(scope?.candidateSourceRevision) && scope?.candidateArtifactRevision === reportExtraction.value?.artifactRevision
     && isReviewRevision(scope?.candidateArtifactRevision) && isReviewRevision(scope?.publishedArtifactRevision)
 })
 const publicationRecoveryOperation = computed(() => reviewOperation.value?.type === 'publication-formulas' ? reviewOperation.value : null)
-const markdownSections = computed(() => readerMarkdownSections(markdownArtifact.value, docKind.value === 'pdf'))
+const markdownSections = computed(() => readerMarkdownSections(markdownArtifact.value, ['pdf', 'epub'].includes(docKind.value)))
 const markdownProgressIdentity = computed(() => readerMarkdown.value && !markdownMissing.value
   ? markdownProgressDocument(markdownArtifact.value) : null)
 const initialMarkdownPosition = computed(() => restoreMarkdownProgress(
@@ -410,12 +425,12 @@ const markdownSectionSource = computed(() => {
   const section = currentMarkdownSection.value
   return section ? source.slice(section.offset, section.end) : source
 })
-function renderMarkdownSection(artifact, section) {
+function renderMarkdownSection(artifact, section, reviewLocation) {
   const view = readerMarkdownSlice(artifact, section)
-  return renderExtractedMarkdown(view.markdown || '', view, undefined, { figureQuestions: true })
+  return renderExtractedMarkdown(view.markdown || '', view, undefined, { figureQuestions: true, codeContinuations: true, reviewLocation })
 }
-function renderReaderMarkdownSection(index) {
-  return renderMarkdownSection(markdownArtifact.value, markdownSections.value[index])
+function renderReaderMarkdownSection(index, reviewLocation) {
+  return renderMarkdownSection(markdownArtifact.value, markdownSections.value[index], reviewLocation)
 }
 function rememberVisibleMarkdownSection(index) {
   if (showMarkdownPreview.value) markdownSectionPage.value = index + 1
@@ -426,17 +441,27 @@ watch(showMarkdownPreview, visible => {
 }, { flush: 'sync' })
 const mediaStartingId = ref('')
 const mediaStarting = computed(() => !!mediaStartingId.value)
-const mediaJob = ref(null)
-const mediaTaskError = ref('')
+const mediaJobs = ref({})
+const mediaTaskErrors = ref({})
+const mediaMonitors = new Map()
+const mediaJob = computed(() => mediaJobs.value[reader.value?.id] || null)
+const mediaTaskError = computed(() => mediaTaskErrors.value[reader.value?.id] || '')
 const migrationStarting = ref(false)
 const migrationJob = ref(null)
 const migrationTaskError = ref('')
+const migrationOptionsOpen = ref(false)
+const migrationMethod = ref('ocr')
+const migrationStartError = ref('')
+const migrationTargets = shallowRef([])
 const pageJobs = shallowRef({})
 const pageJobStarts = ref({})
 const pageJobRefreshing = ref(new Set())
 const pageJobErrors = ref({})
 const pageJobControls = ref({})
 const pageJobMonitors = new Map()
+const dismissedDocumentTasks = shallowRef(readDismissedExtractionTasks())
+const libraryTitle = ref(null)
+const readerTaskFocus = ref(null)
 let libraryUnmounted = false
 const mediaBusy = computed(() => mediaStarting.value || !!mediaJob.value && !extractionTaskFinished(mediaJob.value))
 const migrationBusy = computed(() => migrationStarting.value || !!migrationJob.value && !extractionTaskFinished(migrationJob.value))
@@ -445,16 +470,42 @@ const readerPageTaskError = computed(() => pageJobErrors.value[String(reader.val
 const readerPageProgress = computed(() => extractionPageProgress(readerPageJob.value))
 const readerPageTaskKind = computed(() => readerPageJob.value?.kind || 'extraction')
 const readerPageTaskActive = computed(() => !!readerPageJob.value && !extractionTaskFinished(readerPageJob.value))
+const showReaderPageJob = computed(() => !!readerPageJob.value && !dismissedDocumentTasks.value.has(readerPageJob.value.id))
 const orphanedPageJobErrors = computed(() => Object.entries(pageJobErrors.value).filter(([id]) => !pageJobs.value[id]))
 const documentJobs = computed(() => [
-  { kind: 'media', title: '公式与图片处理', job: mediaJob.value, error: mediaTaskError.value },
-  { kind: 'migration', title: '已有资料 Markdown 更新', job: migrationJob.value, error: migrationTaskError.value },
+  ...Object.values(mediaJobs.value).map(job => ({
+    kind: 'media', title: job.localScan ? '图片文字与代码识别' : '公式与图片处理', job, error: mediaTaskErrors.value[job.fileId],
+  })),
+  { kind: 'migration', title: '批量更新', job: migrationJob.value, error: migrationTaskError.value },
   ...Object.values(pageJobs.value).map(job => ({
     kind: job.kind, title: pageJobTitle(job),
     job, progress: extractionPageProgress(job), error: pageJobErrors.value[job.fileId] || '',
   })),
-].filter(item => item.job))
+].filter(({ job }) => job && !dismissedDocumentTasks.value.has(job.id)))
+
+function dismissDocumentTask(job, event) {
+  if (!job?.id || !extractionTaskFinished(job) || dismissedDocumentTasks.value.has(job.id)) return
+  const button = event?.currentTarget
+  const wasFocused = button && button === button.ownerDocument.activeElement
+  const taskList = button?.closest('.document-tasks')
+  dismissedDocumentTasks.value = new Set([...dismissedDocumentTasks.value, job.id])
+  rememberDismissedExtractionTask(job.id)
+  if (wasFocused) nextTick(() => {
+    const target = (taskList?.isConnected && taskList.querySelector('.document-task-dismiss'))
+      || (taskList ? libraryTitle.value : readerTaskFocus.value)
+    target?.focus({ preventScroll: true })
+  })
+}
 const readerExtraction = shallowRef(null)
+const scanResetError = ref('')
+const scanResetRevision = computed(() => readerExtraction.value?.resetRevision || '')
+const canResetScan = computed(() => {
+  const id = reader.value?.id, pageJob = readerPageJob.value
+  return !!id && !!scanResetRevision.value && readerTab.value === 'extraction'
+    && !extractionLoading.value && !publishingScan.value && !reviewOperation.value && !batchReviewBusyFor(reader.value)
+    && !pageJobStarts.value[id] && !pageJobControls.value[id] && !pageJobRefreshing.value.has(String(id))
+    && (!pageJob || extractionTaskFinished(pageJob) || extractionTaskPaused(pageJob)) && !isProcessingMedia(reader.value)
+})
 const extractionReportMode = ref('published')
 let extractionViewInitialized = false
 const reportSnapshot = shallowRef(null)
@@ -472,7 +523,7 @@ const candidateMarkdownArtifact = computed(() => ({
   fileId: reader.value?.id, sourceSha256: reportExtraction.value?.sourceSha256,
   assets: reportExtraction.value?.assets || [], pages: reportExtraction.value?.pages || [], renderScope: 'scan-candidate',
 }))
-const candidateSections = computed(() => readerMarkdownSections(candidateMarkdownArtifact.value, docKind.value === 'pdf'))
+const candidateSections = computed(() => readerMarkdownSections(candidateMarkdownArtifact.value, ['pdf', 'epub'].includes(docKind.value)))
 function renderCandidateMarkdownSection(index) {
   return renderMarkdownSection(candidateMarkdownArtifact.value, candidateSections.value[index])
 }
@@ -507,6 +558,7 @@ const readerCleaningMethod = computed({
 })
 const readerCleaningCanResume = computed(() => readerCanContinue.value && readerCleaningMethod.value === readerCleaningBaseline.value)
 const readerCleaningAction = computed(() => {
+  if (cleanEpubImages.value) return epubMediaAction.value
   const method = readerCleaningMethod.value
   const task = method === 'deepseek_ocr' ? '云端 OCR' : method === 'vision' ? '多模态清洗' : '清洗'
   if (readerCleaningCanResume.value) return `继续${task}`
@@ -524,6 +576,29 @@ const reportCoverage = computed(() => reportSnapshot.value?.report ? { ...report
 } : viewingScanCandidate.value ? readerPendingScan.value : readerCoverage.value)
 const reportLimitHints = computed(() => extractionLimitHints(reportCoverage.value))
 const reportNeedsAttention = computed(() => isPartialExtraction(reportCoverage.value))
+const TABLE_REVIEW_NOTICE = /^第 ([1-9]\d*) 页表格结构(待核对，已保留可用文字与坐标|已对照原文修正|已对照原文核对)$/
+const TABLE_REVIEW_STATES = {
+  '待核对，已保留可用文字与坐标': { label: '待核对', type: 'warning', priority: 3 },
+  已对照原文修正: { label: '已修正', type: 'success', priority: 2 },
+  已对照原文核对: { label: '已核对', type: 'success', priority: 1 },
+}
+const reportDiagnostics = computed(() => {
+  const source = reportExtraction.value
+  const tableReviews = new Map()
+  const warnings = []
+  for (const warning of source?.report?.warnings || []) {
+    const match = docKind.value === 'pdf' && TABLE_REVIEW_NOTICE.exec(warning)
+    const page = Number(match?.[1])
+    if (!match || !verifiedSourcePage(page, source)) {
+      warnings.push(warning)
+      continue
+    }
+    const state = TABLE_REVIEW_STATES[match[2]]
+    if ((tableReviews.get(page)?.priority ?? 0) < state.priority) tableReviews.set(page, { page, ...state })
+  }
+  const tablePages = [...tableReviews.values()].sort((a, b) => a.page - b.page)
+  return { tablePages, pendingTablePages: tablePages.filter(item => item.type === 'warning').length, warnings }
+})
 const readerLimitHints = computed(() => extractionLimitHints(readerCoverage.value))
 const readerExtractionGuidance = computed(() => extractionGuidance(reader.value, readerCoverage.value))
 const reviewOperation = shallowRef(null)
@@ -537,6 +612,17 @@ const extractionCaps = ref(null)
 const capsLoading = ref(false)
 const capsError = ref('')
 const blockFilter = ref('indexed')
+const emptyResultFilters = () => ({ type: '', keyword: '', minConfidence: null, maxConfidence: null, unknownOnly: false })
+const resultFilters = ref(emptyResultFilters())
+const hasResultFilters = computed(() => {
+  const f = resultFilters.value
+  return !!(f.type || f.keyword.trim() || f.unknownOnly || f.minConfidence != null || f.maxConfidence != null)
+})
+const invalidResultRange = computed(() => {
+  const f = resultFilters.value
+  return !f.unknownOnly && f.minConfidence != null && f.maxConfidence != null && f.minConfidence > f.maxConfidence
+})
+function clearResultFilters() { resultFilters.value = emptyResultFilters() }
 const blockPage = ref(1)
 const extractionBlockList = ref(null)
 const readerLocation = ref(null)
@@ -567,28 +653,64 @@ const extractionRows = computed(() => extractionBlocks(reportExtraction.value))
 const reviewVersion = computed(() => viewingScanCandidate.value ? 'candidate' : 'published')
 const reviewHasRevision = computed(() => isReviewRevision(reportExtraction.value?.sourceSha256)
   && isReviewRevision(reportExtraction.value?.artifactRevision))
-const canOpenReviewSource = computed(() => ['pdf', 'image', 'word', 'markdown'].includes(docKind.value))
+const canOpenReviewSource = computed(() => ['pdf', 'image', 'word', 'markdown', 'epub'].includes(docKind.value))
+const canOpenReviewMarkdown = computed(() => reviewHasRevision.value && reportExtraction.value?.format === 'markdown')
 const reviewBlocksDisabled = computed(() => !!reviewOperation.value || extractionLoading.value || reviewReloadRequired.value
   || isStructuring(reader.value) || isReextracting(reader.value) || isProcessingMedia(reader.value) || batchReviewBusyFor(reader.value))
 const indexedExtractionRows = computed(() => extractionRows.value.filter(block => !block.rejected))
 const reviewExtractionRows = computed(() => extractionRows.value.filter(block => block.needsReview)
   .sort((a, b) => Number(b.latexStatus === 'needs_review') - Number(a.latexStatus === 'needs_review')))
-const publicationFormulaRows = computed(() => viewingScanCandidate.value ? publicationFormulaItems.value.map(formula => ({
-  key: JSON.stringify(formula.coveringContent?.groupKey
-    ? ['published-formula-group', formula.page, formula.coveringContent.groupKey]
-    : ['published-formula', formula.page, formula.blockId]),
-  page: formula.page,
-  publicationFormula: formula,
-})) : [])
+const hasLocalImageReviews = computed(() => extractionRows.value.some(block => block.localImageScanReview || block.method === 'epub_image_ocr'))
+const publicationFormulaRows = computed(() => {
+  if (!viewingScanCandidate.value) return []
+  const seen = new Set(), duplicates = new Set()
+  for (const formula of unpreservedFormulas.value) {
+    const key = `${formula.page}:${formula.blockId}`
+    if (seen.has(key)) duplicates.add(key)
+    seen.add(key)
+  }
+  return publicationFormulaItems.value.map(formula => {
+    const individual = !formula.coveringContent && !duplicates.has(`${formula.page}:${formula.blockId}`)
+      && hasReviewBlockIdentity({ page: formula.page, id: formula.blockId })
+    return {
+      key: JSON.stringify(formula.coveringContent?.groupKey
+        ? ['published-formula-group', formula.page, formula.coveringContent.groupKey]
+        : ['published-formula', formula.page, formula.blockId]),
+      page: formula.page,
+      publicationFormula: formula,
+      usePublished: individual && formula.canUsePublished && renderExtractedMath(formula.latex).ok,
+      useCandidate: individual && formula.canUseCandidate && renderExtractedMath(formula.candidateResolutionLatex || formula.candidateLatex).ok,
+    }
+  })
+})
+const hasReportFormulas = computed(() => publicationFormulaRows.value.length > 0 || extractionRows.value.some(block => block.type === 'formula'))
 const pendingExtractionRows = computed(() => [
   ...publicationFormulaRows.value,
   ...reviewExtractionRows.value.filter(block => !viewingScanCandidate.value || !linkedPublicationCandidates.value.has(block.key)),
 ])
-const matchingExtractionRows = computed(() => {
+const bulkPendingKeys = computed(() => {
+  const seen = new Set(), repeated = new Set()
+  for (const row of extractionRows.value) {
+    if (seen.has(row.key)) repeated.add(row.key)
+    seen.add(row.key)
+  }
+  return new Set(pendingExtractionRows.value.filter(row => !row.publicationFormula && !repeated.has(row.key) && hasReviewBlockIdentity(row)).map(row => row.key))
+})
+const statusExtractionRows = computed(() => {
   if (blockFilter.value === 'indexed') return indexedExtractionRows.value
   if (blockFilter.value === 'rejected') return pendingExtractionRows.value
+  if (publicationFormulaRows.value.length) return [
+    ...publicationFormulaRows.value,
+    ...extractionRows.value.filter(row => !linkedPublicationCandidates.value.has(row.key)),
+  ]
   return extractionRows.value
 })
+const matchingExtractionRows = computed(() => filterExtractionResults(statusExtractionRows.value, resultFilters.value))
+const filteredFormulaChoices = computed(() => ({
+  published: matchingExtractionRows.value.filter(row => row.publicationFormula && row.usePublished),
+  candidate: matchingExtractionRows.value.filter(row => row.publicationFormula && row.useCandidate),
+}))
+const filteredPendingRows = computed(() => matchingExtractionRows.value.filter(row => bulkPendingKeys.value.has(row.key)))
 const visibleExtractionRows = computed(() => matchingExtractionRows.value.slice((blockPage.value - 1) * 20, blockPage.value * 20))
 const visibleReviewEvidence = computed(() => {
   const report = reportExtraction.value, fileId = reader.value?.id, kind = docKind.value
@@ -596,6 +718,7 @@ const visibleReviewEvidence = computed(() => {
     const sourceRevision = report?.sourceSha256
     const artifact = { fileId, sourceSha256: sourceRevision, assets: report?.assets || [] }
     const saved = extractedBlockAssetUrl(block, artifact)
+    const embeddedReviewImage = kind === 'epub' && saved && hasReviewBlockIdentity(block) && isRecognizableEpubImageReview(block, report)
     const physical = kind === 'pdf' && block.coordinateUnit === 'pt' || kind === 'image' && block.coordinateUnit === 'px'
     const hasRect = physical && !!sourceRegionStyle(block)
     const picture = ['image', 'figure'].includes(block.type)
@@ -606,24 +729,24 @@ const visibleReviewEvidence = computed(() => {
       ? fileApi.extractionBlockImageUrl(fileId, { page: block.page, blockId: block.id, sourceRevision,
         version: reviewVersion.value, artifactRevision: report.artifactRevision, ...(exact ? { exact: true } : {}) }) : ''
     const formulaCrop = block.type === 'formula' ? crop : ''
-    const insertImageUrl = picture ? '' : formulaCrop || (exact ? crop : '') || (!physical ? saved : '')
+    const insertImageUrl = picture || block.localImageScanReview ? '' : formulaCrop || (exact ? crop : '') || (!physical ? saved : '')
     const alternateRevision = reviewVersion.value === 'candidate' ? readerExtraction.value?.artifactRevision : scanCandidate.value?.artifactRevision
     const fullPage = fileId && !saved && (!crop || formula && !hasRect) && ['pdf', 'image'].includes(kind) && isReviewRevision(sourceRevision)
       ? fileApi.extractionPageImageUrl(fileId, block.page, sourceRevision) : ''
     return [block.key, {
       urls: (exact ? [crop, saved, fullPage] : [saved, formulaCrop ? '' : crop, fullPage]).filter(Boolean),
-      label: fullPage ? '原文整页' : '原文裁图',
+      label: block.localImageScanReview ? '内嵌原图' : fullPage ? '原文整页' : '原文裁图',
       formulaCrop,
       key: JSON.stringify([sourceRevision, reviewVersion.value, block.page, block.coordinateUnit, block.rect, block.width, block.height,
         saved, formulaCrop && alternateRevision, cropRevision]),
       cropRevision: cropRevision || '',
-      keepOriginal: picture && !!(saved || crop), insertImageUrl,
-      recognitionKey: crop && (batchRecognizableBlock(block) || formula)
-        ? JSON.stringify([fileId, sourceRevision, report.artifactRevision, reviewVersion.value, block.page, block.id, cropRevision]) : '',
+      keepOriginal: block.localImageScanReview ? !!saved : picture && !!(saved || crop), insertImageUrl,
+      recognitionKey: embeddedReviewImage || crop && (batchRecognizableBlock(block) || formula)
+        ? JSON.stringify([fileId, sourceRevision, report.artifactRevision, reviewVersion.value, block.page, block.id, embeddedReviewImage ? block.src : cropRevision]) : '',
     }]
   }))
 })
-watch([blockFilter, reportExtraction], () => { blockPage.value = 1 })
+watch([blockFilter, resultFilters, reportExtraction], () => { blockPage.value = 1 })
 const formulaReviewCount = computed(() => reviewExtractionRows.value.filter(block => block.latexStatus === 'needs_review').length)
 
 async function changeExtractionPage(page) {
@@ -633,8 +756,57 @@ async function changeExtractionPage(page) {
   extractionBlockList.value?.firstElementChild?.scrollIntoView({ block: 'start' })
 }
 const activeReaderPages = computed(() => (readerTab.value === 'text' ? readerMarkdown.value?.pages : readerExtraction.value?.pages) || [])
-const mediaPreviouslyProcessed = computed(() => activeReaderPages.value.some(page => page.blocks?.some(block =>
-  ['recognized', 'restored', 'described'].includes(block.latexStatus) || ['recognized', 'vision_described', 'image_described'].includes(block.quality))))
+const epubScanHelp = '使用本地 OCR 提取插图中的文字和代码，并保留原图。'
+const epubPublished = computed(() => {
+  const result = readerTab.value === 'text' ? readerMarkdown.value : readerExtraction.value
+  return result?.format === 'markdown' && result.status !== 'not_processed'
+})
+const cleanEpubImages = computed(() => docKind.value === 'epub' && epubPublished.value && epubHasImages.value)
+const epubScanAvailable = computed(() => !capsLoading.value && !capsError.value &&
+  (extractionCaps.value?.available === true || extractionCaps.value?.structure?.available === true))
+const epubScanProgress = computed(() => {
+  const inMarkdown = readerTab.value === 'text'
+  const saved = (inMarkdown ? readerMarkdown.value : reportExtraction.value)?.localScanProgress
+  if (inMarkdown ? markdownIsCandidate.value : viewingScanCandidate.value) return saved
+  const job = mediaJob.value
+  const latest = job?.scanProgress?.localScanProgress ||
+    job?.items?.find(item => String(item.id) === String(reader.value?.id))?.localScanProgress
+  return mediaBusy.value ? latest || saved : saved || latest
+})
+const epubScanComplete = computed(() => {
+  const p = epubScanProgress.value
+  return !mediaBusy.value && p?.requested === true && Number.isSafeInteger(p.regions) && p.regions > 0
+    && p.unattempted === 0 && p.failed === 0 && p.completed + p.needsReview === p.regions
+})
+const epubScanSummary = computed(() => {
+  const p = epubScanProgress.value
+  if (!p?.requested || !p.regions) return ''
+  if (epubScanComplete.value) {
+    const total = NUM.format(p.regions)
+    return `插图识别完成 · ${total} / ${total}` + (p.needsReview ? ` · ${NUM.format(p.needsReview)} 张待核对` : '')
+  }
+  return [p.failed > 0 && `${NUM.format(p.failed)} 张失败`, p.unattempted > 0 && `${NUM.format(p.unattempted)} 张待识别`].filter(Boolean).join(' · ')
+})
+const epubMediaAction = computed(() => {
+  const progress = epubScanProgress.value
+  if (progress?.failed > 0 || !progress?.requested && mediaJob.value?.status === 'failed') return '重试图片识别'
+  return progress?.actualAttempted > 0 && progress.unattempted > 0 ? '继续识别图片文字与代码' : '识别图片文字与代码'
+})
+const epubImageStatus = computed(() => {
+  const progress = epubScanProgress.value
+  if (!progress?.requested || !Number.isInteger(progress.regions)) return mediaJob.value?.stage || ''
+  return [`已尝试 ${progress.actualAttempted} / ${progress.regions} 张`, progress.needsReview && `${progress.needsReview} 张待核对`,
+    progress.failed && `${progress.failed} 张失败`, progress.unattempted && `${progress.unattempted} 张待识别`].filter(Boolean).join(' · ')
+})
+const epubHasImages = computed(() => activeReaderPages.value.some(page => page.blocks?.some(block =>
+  ['figure', 'image'].includes(block.type) && !!block.src)))
+const epubScanUnavailable = computed(() => {
+  if (capsLoading.value || !extractionCaps.value && !capsError.value) return '正在检查本地图片识别服务…'
+  if (!epubScanAvailable.value) return capsError.value || '本地 OCR 和高精度扫描服务当前均不可用。'
+  if (!epubPublished.value) return '生成结构化 Markdown 后可识别图片。'
+  if (!epubHasImages.value) return '当前清洗结果中没有可识别的内嵌图片。'
+  return ''
+})
 const hasVisionContent = computed(() => cleaningMethodForPipeline(readerMarkdown.value?.pipelineVersion) === 'deepseek_ocr'
   || activeReaderPages.value.some(page => page.blocks?.some(block => !isManuallyReviewedFormula(block)
     && (block.quality === 'recognized' || block.latexStatus === 'recognized'))))
@@ -670,7 +842,17 @@ const reviewRecognitionMethods = computed(() => {
     { value: 'vision', label: '多模态大模型', available: ready && multimodalCapability.value?.available === true },
   ]
 })
+const imageRecognitionMethods = computed(() => {
+  const localEndpoint = extractionCaps.value?.localEndpoint === true
+  return reviewRecognitionMethods.value.map(option => option.value === 'ocr'
+    ? { ...option, localEndpoint, label: localEndpoint ? '本地 OCR' : '文字 OCR' } : option)
+})
+const migrationMethods = computed(() => reviewRecognitionMethods.value.map(option =>
+  option.value === 'ocr' ? { ...option, available: true } : option))
+const migrationMethodAvailable = computed(() =>
+  migrationMethods.value.some(option => option.value === migrationMethod.value && option.available))
 const readerCleaningDisabled = computed(() => !reader.value || extractionLoading.value || !!extractionError.value
+  || cleanEpubImages.value && (!!epubScanUnavailable.value || scanAwaitingFirstPublication.value || viewingScanCandidate.value)
   || !canStartExtraction(reader.value) || readerCleaningMethod.value === 'vision' && !multimodalAvailable.value
   || readerCleaningMethod.value === 'deepseek_ocr' && !deepSeekOcrAvailable.value)
 const structureCapability = computed(() => extractionCaps.value?.structure)
@@ -737,12 +919,11 @@ async function ensureMarkdown(force = false) {
   return markdownRequest
 }
 
-async function selectMarkdownVersion(version) {
-  if (!['latest', 'published', 'candidate'].includes(version)) return
+function setMarkdownVersion(version, artifact = null) {
   flushMarkdownReadingProgress()
   markdownVersion.value = version
   ++markdownLoadSeq
-  readerMarkdown.value = null
+  readerMarkdown.value = artifact
   markdownSectionPage.value = 1
   markdownPreviewOpened.value = showMarkdownPreview.value
   legacyReaderLayout.value = null
@@ -753,6 +934,11 @@ async function selectMarkdownVersion(version) {
   reportSnapshot.value = null
   publicationError.value = ''
   resetPublicationRecovery()
+}
+
+async function selectMarkdownVersion(version) {
+  if (!['latest', 'published', 'candidate'].includes(version)) return
+  setMarkdownVersion(version)
   return blockViewOpened.value ? ensureBlockView() : ensureMarkdown(true)
 }
 
@@ -772,11 +958,12 @@ async function openMarkdownReview(blockId = '', page = 0) {
 async function showExtractionReview(blockId = '', page = 0) {
   const report = reportExtraction.value, seq = readerSeq
   const block = blockId && extractionRows.value.find(item => item.id === blockId && item.page === Number(page))
-  const targetRow = block?.needsReview && publicationFormulaRows.value.find(row => {
+  const targetRow = block && linkedPublicationCandidates.value.has(block.key) && publicationFormulaRows.value.find(row => {
     const formula = row.publicationFormula
-    return formula.canUseCandidate && formula.page === block.page && formula.candidateBlockId === block.id
+    return !formula.coveringContent && (formula.canUseCandidate || formula.canUsePublished) && formula.page === block.page && formula.candidateBlockId === block.id
   }) || block
   blockFilter.value = block && !block.needsReview ? 'all' : pendingExtractionRows.value.length ? 'rejected' : 'indexed'
+  if (targetRow && !matchingExtractionRows.value.includes(targetRow)) clearResultFilters()
   if (!block && blockFilter.value !== 'rejected') return
   await nextTick()
   if (seq !== readerSeq || report !== reportExtraction.value || readerTab.value !== 'extraction') return
@@ -831,21 +1018,42 @@ async function openPublicationFormulaReview() {
 
 async function openPublishedFormulaSource(formula) {
   if (!unpreservedFormulas.value.includes(formula)) return
+  const cropBlock = publicationCropBlock(formula)
+  if (cropBlock) {
+    const row = publicationFormulaRows.value.find(item => item.publicationFormula === formula)
+    return beginFormulaCrop(cropBlock, { source: () => readerExtraction.value, version: 'published',
+      publicationReview: publicationFormulaReview.value, key: row?.key })
+  }
   publicationRecoverySource.value = { page: formula.page, blockId: formula.blockId }
-  if (formula.rect) await openExtractionBlock({ ...formula, id: formula.blockId })
+  if (formula.rect) await openExtractionBlock({ ...formula, id: formula.blockId }, readerExtraction.value)
   else await openOriginalPage(formula.page)
+  if (readerTab.value === 'doc' && !locationMessage.value && ['pdf', 'image'].includes(docKind.value)) {
+    locationMessage.value = readerExtraction.value?.artifactRevision !== publicationFormulaReview.value?.publishedArtifactRevision
+      ? '已发布版本已变化。请返回清洗报告并刷新，再调整截图。'
+      : '此页缺少可唯一定位的公式或页面坐标，已打开原文供核对。'
+  }
+}
+
+function openPublishedFormulaMarkdown(formula) {
+  if (!unpreservedFormulas.value.includes(formula)) return
+  const review = publicationFormulaReview.value
+  return openReviewMarkdown({ id: formula.blockId, page: formula.page }, 'published', review.publishedArtifactRevision)
 }
 
 async function returnToPublicationRecovery() {
+  if (formulaCropEditor.value?.publicationReview) return cancelFormulaCrop()
   const formula = publicationRecoverySource.value, seq = readerSeq
   publicationRecoverySource.value = null
   switchReaderTab('extraction')
-  blockFilter.value = 'rejected'
-  const index = publicationFormulaRows.value.findIndex(row => row.page === formula?.page && row.publicationFormula.blockId === formula?.blockId)
-  blockPage.value = index < 0 ? 1 : Math.floor(index / 20) + 1
+  const row = publicationFormulaRows.value.find(item => item.page === formula?.page && item.publicationFormula.blockId === formula?.blockId)
   await nextTick()
   if (seq !== readerSeq || readerTab.value !== 'extraction') return
-  const target = extractionBlockList.value?.children[Math.max(index, 0) % 20]
+  const index = matchingExtractionRows.value.indexOf(row)
+  if (index < 0) return
+  blockPage.value = Math.floor(index / 20) + 1
+  await nextTick()
+  if (seq !== readerSeq || readerTab.value !== 'extraction') return
+  const target = extractionBlockList.value?.children[index % 20]
   target?.scrollIntoView({ block: 'start' })
   target?.focus({ preventScroll: true })
 }
@@ -875,26 +1083,61 @@ function publicationFormulaScope(review, formula) {
   }
 }
 
+function publicationCropBlock(formula) {
+  const report = readerExtraction.value, review = publicationFormulaReview.value
+  if (!report || !reviewHasRevision.value || !review || report.sourceSha256 !== review.candidateSourceRevision
+      || report.artifactRevision !== review.publishedArtifactRevision || !isReviewRevision(report.artifactRevision)) return null
+  return formulaBlockAt(report, formula.page, formula.blockId)
+}
+
+function publicationCropKey(formula) {
+  return formulaCropKey({ page: formula.page, id: formula.blockId }, 'published', readerExtraction.value)
+}
+
+function publicationEvidenceKey(formula) {
+  const key = publicationCropKey(formula)
+  return JSON.stringify([key, manualCropRevisions.value.get(key) || ''])
+}
+
+function publicationCanRecognize(formula) {
+  return !formula.coveringContent && formula.canRecognize
+}
+
 function publicationFormulaCropUrl(formula) {
+  if (!publicationCropBlock(formula)) return ''
   const scope = publicationFormulaReview.value
-  if (!formula.rect || !['pdf', 'image'].includes(docKind.value) || !reader.value?.id
-      || !isReviewRevision(scope?.candidateSourceRevision) || !isReviewRevision(scope?.publishedArtifactRevision)) return ''
   return fileApi.extractionBlockImageUrl(reader.value.id, {
     page: formula.page, blockId: formula.blockId, sourceRevision: scope.candidateSourceRevision,
     version: 'published', artifactRevision: scope.publishedArtifactRevision,
   })
 }
 
-async function retainPublishedFormula(formula = null) {
-  const count = bulkPublicationFormulaCount.value
-  if (formula ? formula.coveringContent || !formula.canRetainAlongside : !count) return
-  const confirmation = formula ? {
+async function retainPublishedFormula(formula) {
+  if (!formula || formula.coveringContent || !formula.canRetainAlongside) return
+  const confirmation = {
     title: '保留两版公式', confirmButtonText: '确认保留两版',
     message: `将原文第 ${formula.page} 页的已发布公式加入清洗结果，同时保留该区域已有公式。阅读和检索时可能会看到重复公式。`,
-  } : { title: '批量沿用可恢复公式', confirmButtonText: '确认沿用', message: `将 ${count} 条可恢复公式沿用到待发布稿。` }
+  }
   return savePublicationFormula(formula, scope => fileApi.retainPublishedFormula(reader.value.id, {
-    ...scope, ...(formula ? { keepBoth: true } : { allRecoverable: true }),
-  }), result => formula ? '已保留两版公式' : `已沿用 ${result.retained} 条公式`, confirmation)
+    ...scope, keepBoth: true,
+  }), () => '已保留两版公式', confirmation)
+}
+
+async function resolveFilteredFormulas(choice) {
+  if (choice !== 'published' && choice !== 'candidate') return
+  const rows = filteredFormulaChoices.value[choice]
+  if (!rows.length || !canRetainPublishedFormula.value) return
+  const published = choice === 'published'
+  const label = published ? '沿用已发布公式' : '采用当前公式'
+  const replacements = published ? rows.filter(row => row.publicationFormula.candidateBlockId).length : 0
+  const confirmation = {
+    title: `批量${label}`, confirmButtonText: published ? '确认沿用' : '确认采用',
+    message: `将为当前筛选命中的 ${rows.length} 项${label}，保存到待发布稿。`
+      + (replacements ? `其中 ${replacements} 项会替换当前公式或文本。` : ''),
+  }
+  return savePublicationFormula(null, scope => fileApi.resolvePublishedFormulas(reader.value.id, {
+    ...scope, choice, blocks: rows.map(({ publicationFormula: { page, blockId } }) => ({ page, blockId })),
+  }), result => `已${label} ${result.resolved} 项`, confirmation, { choice, rows })
 }
 
 async function resolvePublicationFormula(formula, choice, draft) {
@@ -912,21 +1155,34 @@ async function resolvePublicationFormula(formula, choice, draft) {
   } else if (formula.coveringContent) {
     if (choice !== 'content') return
     successMessage = '已确认保留当前内容'
-  } else if (choice === 'published' ? !formula.canUsePublished : choice === 'candidate' ? !formula.canUseCandidate
-    : choice !== 'recognized' || !formula.canRecognize || !['formula', 'markdown'].includes(draft?.contentType)
-      || typeof draft.content !== 'string' || !draft.content.trim()) return
+  } else if (choice === 'published') {
+    if (!formula.canUsePublished) return
+  } else if (choice === 'candidate') {
+    if (!formula.canUseCandidate) return
+  } else if (choice === 'code' || choice === 'recognized') {
+    const contentTypes = choice === 'code' ? ['code'] : ['formula', 'markdown', 'code']
+    if (!publicationCanRecognize(formula) || !contentTypes.includes(draft?.contentType)
+        || typeof draft.content !== 'string' || !draft.content.trim()) return
+    if (draft.contentType === 'code') successMessage = '已将代码保存到待发布稿'
+  } else return
   if (choice === 'published' && formula.candidateBlockId && !formula.canBulkRetain) {
+    const replacesLiteral = !!formula.candidateLiteralText
     confirmation = {
-      title: '用已发布公式替换当前公式', confirmButtonText: '确认替换',
-      message: `用原文第 ${formula.page} 页的已发布公式替换当前清洗结果中的对应公式。`,
+      title: replacesLiteral ? '恢复为公式' : '用已发布公式替换当前公式', confirmButtonText: '确认替换',
+      message: `用原文第 ${formula.page} 页的已发布公式替换当前清洗结果中的${replacesLiteral ? '这段文本' : '对应公式'}。`,
     }
   }
+  const content = choice === 'code' || choice === 'recognized' ? {
+    content: draft.content,
+    contentType: draft.contentType,
+    ...(draft.contentType === 'code' && draft.language ? { language: draft.language } : {}),
+  } : {}
   return savePublicationFormula(formula, scope => fileApi.resolvePublishedFormula(reader.value.id, {
-    ...scope, choice, ...(choice === 'recognized' ? { content: draft.content, contentType: draft.contentType } : {}),
+    ...scope, choice, ...content,
   }), () => successMessage, confirmation)
 }
 
-async function savePublicationFormula(formula, save, successMessage, confirmation) {
+async function savePublicationFormula(formula, save, successMessage, confirmation, selection = null) {
   const id = reader.value?.id, seq = readerSeq, review = publicationFormulaReview.value
   if (!id || !canRetainPublishedFormula.value || formula && !unpreservedFormulas.value.includes(formula)) return
   if (confirmation) {
@@ -936,8 +1192,9 @@ async function savePublicationFormula(formula, save, successMessage, confirmatio
       })
     } catch { return }
     if (seq !== readerSeq || review !== publicationFormulaReview.value || !canRetainPublishedFormula.value) return
+    if (selection && selection.rows !== filteredFormulaChoices.value[selection.choice]) return
   }
-  const operation = { type: 'publication-formulas', id, formula }
+  const operation = { type: 'publication-formulas', id, formula, choice: selection?.choice }
   const current = () => reviewOperation.value === operation && seq === readerSeq && reader.value?.id === id
   const rowIndex = visibleExtractionRows.value.findIndex(block => block.publicationFormula === formula)
   reviewOperation.value = operation
@@ -968,7 +1225,7 @@ async function savePublicationFormula(formula, save, successMessage, confirmatio
 
 async function recognizePublicationFormula(formula, method) {
   const id = reader.value?.id, seq = readerSeq, review = publicationFormulaReview.value
-  if (!id || formula.coveringContent || !formula.canRecognize || !unpreservedFormulas.value.includes(formula) || !canRetainPublishedFormula.value
+  if (!id || !publicationCanRecognize(formula) || !unpreservedFormulas.value.includes(formula) || !canRetainPublishedFormula.value
     || !reviewRecognitionMethods.value.some(option => option.value === method && option.available)) return null
   const operation = { type: 'publication-formulas', id, formula }
   reviewOperation.value = operation
@@ -1031,6 +1288,56 @@ async function onFormulaPersisted(event) {
   await load()
 }
 
+async function resetScanResults() {
+  if (!canResetScan.value) return
+  const id = reader.value.id, seq = readerSeq, revision = scanResetRevision.value
+  try {
+    await ElMessageBox.confirm(
+      `将永久删除「${reader.value.originName}」的已发布正文、待审核稿、扫描历史、核对修改、截图选区和识别缓存。知识库会移除这份资料的旧正文。${extractionTaskPaused(readerPageJob.value) ? '已暂停的扫描任务也会结束。' : ''}原文件和阅读位置保留。重置后可自行选择方式重新扫描。`,
+      '重置扫描结果', { confirmButtonText: '删除扫描结果', cancelButtonText: '取消', type: 'warning',
+        confirmButtonType: 'danger', closeOnClickModal: false, autofocus: false, appendTo: 'body' },
+    )
+  } catch { return }
+  if (seq !== readerSeq || reader.value?.id !== id || readerTab.value !== 'extraction') return
+  if (scanResetRevision.value !== revision || !canResetScan.value) {
+    scanResetError.value = '扫描结果或任务状态已更新，请检查当前报告后再重置。'
+    return
+  }
+  const operation = { type: 'reset-scan', id }
+  const previousPageJob = pageJobs.value[id], previousMediaJob = mediaJobs.value[id]
+  reviewOperation.value = operation
+  scanResetError.value = ''
+  try {
+    await fileApi.resetScanResults(id, revision)
+    if (previousPageJob && previousPageJob.id === pageJobs.value[id]?.id) {
+      const finished = extractionTaskPaused(previousPageJob) ? { ...previousPageJob, status: 'cancelled' } : previousPageJob
+      rememberExtractionTask(finished.kind, finished)
+      dismissDocumentTask(finished)
+      clearPageJob(String(id))
+    }
+    if (previousMediaJob && previousMediaJob.id === mediaJobs.value[id]?.id) {
+      dismissDocumentTask(previousMediaJob)
+      mediaMonitors.get(String(id))?.dispose()
+      mediaMonitors.delete(String(id))
+      delete mediaJobs.value[id]
+      delete mediaTaskErrors.value[id]
+    }
+    ElMessage.success('扫描结果已重置，可重新选择识别方式。')
+    const [detail] = await Promise.allSettled([fileApi.detail(id), load()])
+    if (reader.value?.id !== id) return
+    const metadata = detail.status === 'fulfilled' ? detail.value : { ...reader.value,
+      extraction: null, extractionCoverage: null, scanProgress: null, pendingUpgrade: false, textStatus: '', textChars: 0, textError: '' }
+    await openReader(metadata, null, readerTab.value)
+  } catch (error) {
+    if (seq === readerSeq && reader.value?.id === id) {
+      scanResetError.value = error?.message || '未能重置扫描结果。'
+      await reloadReviewReport(true)
+    }
+  } finally {
+    if (reviewOperation.value === operation) reviewOperation.value = null
+  }
+}
+
 async function loadExtractionCaps() {
   if (capsLoading.value) return
   capsLoading.value = true
@@ -1045,7 +1352,7 @@ async function applySourceLocation(location, extraction = readerExtraction.value
   const result = resolveSourceLocation(location, extraction)
   readerLocation.value = result.location
   locationMessage.value = result.message
-  if (result.location?.blockId && !result.location.rect && !result.message) {
+  if (result.location?.blockId && !result.location.rect && !result.message && !locatedFormulaCrop.value) {
     const id = reader.value?.id, seq = readerSeq
     readerTab.value = 'text'
     markdownMode.value = 'blocks'
@@ -1100,7 +1407,7 @@ async function ensureLayout() {
   if (layoutLoading.value) return layoutRequest
   // Versioned artifacts own their layout; a missing page list must never borrow published blocks.
   if (artifact?.selectedVersion) return null
-  if (!['pdf', 'word', 'markdown', 'image'].includes(docKind.value)) {
+  if (!['pdf', 'word', 'markdown', 'image', 'epub'].includes(docKind.value)) {
     legacyReaderLayout.value = { status: 'text', pages: [], error: '当前页显示用于检索的抽取文字' }
     return
   }
@@ -1190,10 +1497,27 @@ async function openOriginalPage(page) {
   if (seq === readerSeq && readerTab.value === 'doc') pdfReader.value?.focusSource?.()
 }
 
-async function openExtractionBlock(block) {
-  const source = readerTab.value === 'text' ? markdownArtifact.value : reportExtraction.value
+function reviewImageReference(block, source) {
+  const suffix = '-local-scan'
+  const parent = block.id?.endsWith(suffix)
+    ? source?.pages?.find(item => Number(item.page) === Number(block.page))?.blocks?.find(item =>
+      item.id === block.id.slice(0, -suffix.length) && item.src === block.src && ['figure', 'image'].includes(item.type))
+    : block
+  return parent?.presentation?.sourceRef || ''
+}
+
+async function openExtractionBlock(block, source = readerTab.value === 'text' ? markdownArtifact.value : reportExtraction.value) {
   const location = normalizeSourceLocation({ ...block, blockId: block.id, sourceRevision: source?.sourceSha256, pipelineVersion: source?.pipelineVersion })
   if (!location) return
+  if (docKind.value === 'epub' && verifiedSourcePage(location.page, source)) {
+    const ref = reviewImageReference(block, source)
+    requestedLocation.value = null
+    readerLocation.value = { page: location.page, blockId: location.blockId, sourceRevision: location.sourceRevision,
+      ...(ref?.startsWith('epub:') ? { epubImageRef: ref } : {}) }
+    locationMessage.value = ''
+    readerTab.value = 'doc'
+    return
+  }
   const seq = readerSeq
   const candidate = source?.selectedVersion === 'candidate' || readerTab.value !== 'text' && viewingScanCandidate.value
   const pagedOriginal = ['pdf', 'image'].includes(docKind.value)
@@ -1241,20 +1565,111 @@ function reviewLockMessage(block) {
 }
 
 async function openReviewSource(block) {
+  if (docKind.value === 'epub') return openExtractionBlock(block)
   if (['pdf', 'image'].includes(docKind.value)) {
-    if (canSelectFormulaCrop(block) && extractionRows.value.includes(block) && !reviewBlocksDisabled.value) return beginFormulaCrop(block)
+    if (reviewHasRevision.value && canSelectFormulaCrop(block) && extractionRows.value.includes(block)) return beginFormulaCrop(block)
     return openExtractionBlock(block)
+  }
+  if (['word', 'markdown'].includes(docKind.value)) {
+    const ref = reviewImageReference(block, reportExtraction.value)
+    requestedLocation.value = null
+    readerLocation.value = { page: block.page, blockId: block.id, reviewSource: true,
+      reviewText: block.localImageScanReview || ['image', 'figure'].includes(block.type) ? '' : (block.rawText || block.cleanText || ''),
+      ...(ref.startsWith('word:') ? { wordImageRef: ref } : {}) }
+    locationMessage.value = ''
   }
   switchReaderTab('doc')
 }
 
-function canSelectFormulaCrop(block) {
-  return block.type === 'formula' && block.needsReview && hasReviewPageIdentity(block)
-    && Number.isFinite(block.width) && block.width > 0 && Number.isFinite(block.height) && block.height > 0
+async function openReviewMarkdown(block, version = reviewVersion.value, artifactRevision = reportExtraction.value?.artifactRevision) {
+  const report = reportExtraction.value
+  const sourceRevision = report?.sourceSha256
+  const fileId = reader.value?.id
+  const page = Number(block.page)
+  if (!fileId || !block.id || !Number.isSafeInteger(page) || page < 1
+      || !isReviewRevision(sourceRevision) || !isReviewRevision(artifactRevision)) return
+  const seq = readerSeq, request = ++reviewNavigation
+  const current = () => seq === readerSeq && request === reviewNavigation && readerTab.value === 'extraction'
+    && report === reportExtraction.value
+  const matches = value => value?.sourceSha256 === sourceRevision && value.artifactRevision === artifactRevision
+    && value.selectedVersion === version && value.format === 'markdown'
+  let artifact = readerMarkdown.value
+  if (!matches(artifact)) {
+    try { artifact = await fileApi.markdown(fileId, version) }
+    catch { if (current()) ElMessage.error('结构化 MD 加载失败，请重试。'); return }
+  }
+  if (!current()) return
+  const target = matches(artifact) && artifact.pages?.find(item => Number(item.page) === page)?.blocks?.find(part => part.id === block.id)
+  if (!target) {
+    ElMessage.error('清洗结果已更新，请重新加载报告后再定位。')
+    return
+  }
+  clearFormulaCropEditor()
+  markdownMode.value = 'preview'
+  setMarkdownVersion(version, artifact)
+  locationMessage.value = ''
+  readerTab.value = 'text'
+  const opened = reviewNavigation
+  await nextTick()
+  const stillOpen = () => seq === readerSeq && opened === reviewNavigation && showMarkdownPreview.value
+    && readerMarkdown.value === artifact
+  if (!stillOpen()) return
+  const index = readerMarkdownSectionForBlock(markdownSections.value, artifact.pages, page, target)
+  const location = { page, blockId: block.id, sourceRevision, artifactRevision }
+  const preview = markdownPreview.value
+  let result = index >= 0 && await preview?.jumpToReviewBlock(index, location)
+  if (!result && stillOpen()) {
+    const ownSection = markdownSections.value.findIndex(section => section.pages.some(item => Number(item.page) === page))
+    if (ownSection >= 0 && ownSection !== index) result = await preview?.jumpToReviewBlock(ownSection, location)
+  }
+  if (!stillOpen() || result === 'block') return
+  const unit = docKind.value === 'epub' ? '节' : '页'
+  locationMessage.value = result === 'page' ? `已定位到第 ${page} ${unit}。此项在预览中没有独立的段落。`
+    : '这项内容在结构化 MD 预览中没有可定位的位置。'
 }
 
-function formulaCropKey(block) {
-  return JSON.stringify([reader.value?.id, reviewVersion.value, reportExtraction.value?.sourceSha256, block.page, block.id])
+function canSelectFormulaCrop(block) {
+  return block.type === 'formula' && validReviewBlockId(block)
+    && (docKind.value === 'pdf' && block.coordinateUnit === 'pt' || docKind.value === 'image' && block.coordinateUnit === 'px')
+}
+
+function formulaBlockAt(report, pageNumber, id) {
+  if (!isReviewRevision(report?.sourceSha256) || !isReviewRevision(report?.artifactRevision)) return null
+  const page = report.pages?.find(item => Number(item.page) === pageNumber)
+  const matches = page?.blocks?.filter(block => block.id === id)
+  if (matches?.length !== 1) return null
+  const block = { ...matches[0], page: pageNumber, width: page.width, height: page.height, coordinateUnit: page.coordinateUnit }
+  return canSelectFormulaCrop(block) ? block : null
+}
+
+function openMarkdownBlockSource(block) {
+  const report = readerMarkdown.value
+  const formula = formulaBlockAt(report, block.page, block.id)
+  if (!formula) return block.type === 'formula' && !block.rect ? openOriginalPage(block.page) : openExtractionBlock(block)
+  return beginFormulaCrop(formula, { source: () => readerMarkdown.value, version: report.selectedVersion || 'published' })
+}
+
+function locatedFormulaReport(location) {
+  if (!location?.blockId || !isReviewRevision(location.sourceRevision)) return null
+  const version = location.version || 'published'
+  const report = version === 'candidate' ? scanCandidate.value : readerExtraction.value
+  return [report, readerMarkdown.value?.selectedVersion === version && readerMarkdown.value].find(item =>
+    item && item.sourceSha256 === location.sourceRevision && (!location.artifactRevision || item.artifactRevision === location.artifactRevision))
+}
+
+const locatedFormulaCrop = computed(() => {
+  const location = readerLocation.value
+  if (!location?.blockId || !['pdf', 'image'].includes(docKind.value)) return null
+  return formulaBlockAt(locatedFormulaReport(location), location.page, location.blockId)
+})
+
+function reopenLocatedFormulaCrop() {
+  const location = readerLocation.value, block = locatedFormulaCrop.value
+  if (block) return beginFormulaCrop(block, { source: () => locatedFormulaReport(location), version: location.version || 'published' })
+}
+
+function formulaCropKey(block, version = reviewVersion.value, report = reportExtraction.value) {
+  return JSON.stringify([reader.value?.id, version, report?.sourceSha256, report?.artifactRevision, block.page, block.id])
 }
 
 function recordVerifiedFormulaCrop(block) {
@@ -1274,13 +1689,16 @@ function clearFormulaCropEditor() {
 }
 
 function currentFormulaCropEditor(editor) {
+  const report = editor.source()
+  const review = editor.publicationReview
   return formulaCropEditor.value?.session === editor.session && readerSeq === editor.readerSeq
-    && reader.value?.id === editor.id && readerTab.value === 'doc' && reviewVersion.value === editor.scope.version
-    && reportExtraction.value?.sourceSha256 === editor.scope.sourceRevision
-    && reportExtraction.value?.artifactRevision === editor.scope.artifactRevision
+    && reader.value?.id === editor.id && readerTab.value === 'doc'
+    && report?.sourceSha256 === editor.scope.sourceRevision && report.artifactRevision === editor.scope.artifactRevision
+    && (!review || viewingScanCandidate.value && publicationFormulaReview.value?.candidateArtifactRevision === review.candidateArtifactRevision
+      && publicationFormulaReview.value?.publishedArtifactRevision === review.publishedArtifactRevision)
 }
 
-watch([reportExtraction, reviewVersion], () => {
+watch([reportExtraction, reviewVersion, readerExtraction, readerMarkdown], () => {
   const editor = formulaCropEditor.value
   if (editor && !currentFormulaCropEditor(editor)) {
     clearFormulaCropEditor()
@@ -1288,25 +1706,36 @@ watch([reportExtraction, reviewVersion], () => {
   }
 })
 
-async function beginFormulaCrop(block) {
+async function beginFormulaCrop(block, { source = () => reportExtraction.value, version = reviewVersion.value,
+  key = block.key, publicationReview = null } = {}) {
   clearFormulaCropEditor()
-  const report = reportExtraction.value
+  publicationRecoverySource.value = null
+  const report = source()
+  if (!isReviewRevision(report?.sourceSha256) || !isReviewRevision(report?.artifactRevision)) return
   const editor = {
-    session: {}, readerSeq, id: reader.value.id, key: block.key, cropKey: formulaCropKey(block),
-    scope: { version: reviewVersion.value, sourceRevision: report.sourceSha256, artifactRevision: report.artifactRevision, page: block.page, blockId: block.id },
+    session: {}, readerSeq, id: reader.value.id, source, publicationReview, returnTab: readerTab.value,
+    key, cropKey: formulaCropKey(block, version, report),
+    scope: { version, sourceRevision: report.sourceSha256, artifactRevision: report.artifactRevision, page: block.page, blockId: block.id },
     selection: null, loading: true, saving: false, error: '',
   }
   formulaCropEditor.value = editor
   const request = new AbortController()
   formulaCropRequest = request
   try {
-    await openExtractionBlock(block)
+    requestedLocation.value = null
+    readerLocation.value = { ...normalizeSourceLocation({ ...block, blockId: block.id, sourceRevision: report.sourceSha256 }),
+      version, artifactRevision: report.artifactRevision }
+    locationMessage.value = ''
+    readerTab.value = 'doc'
+    await nextTick()
+    if (currentFormulaCropEditor(editor)) pdfReader.value?.focusSource?.()
     if (!currentFormulaCropEditor(editor)) return
     const result = await fileApi.extractionBlockCrop(editor.id, editor.scope, request.signal)
     if (!currentFormulaCropEditor(editor)) return
     const selection = normalizeSourceLocation({ ...result, page: block.page, sourceRevision: editor.scope.sourceRevision })
     if (!selection?.width || !selection.height || result.coordinateUnit !== block.coordinateUnit) throw new Error('当前原文页无法调整裁图。')
-    formulaCropEditor.value = { ...editor, loading: false, selection, originalRevision: result.cropRevision }
+    formulaCropEditor.value = { ...editor, loading: false, selection, originalRevision: result.cropRevision || '' }
+    readerLocation.value = { ...readerLocation.value, ...selection, blockId: block.id }
   } catch (error) {
     if (currentFormulaCropEditor(editor)) formulaCropEditor.value = { ...editor, loading: false, error: error?.message || '无法读取当前裁图，请重新打开原文。' }
   } finally {
@@ -1323,13 +1752,22 @@ function changeFormulaCrop(rect) {
   }
 }
 
+function redrawFormulaCrop() {
+  const editor = formulaCropEditor.value
+  if (editor?.selection && !editor.saving && currentFormulaCropEditor(editor)) {
+    formulaCropEditor.value = { ...editor, selection: { ...editor.selection, rect: null }, error: '' }
+  }
+}
+
 async function finishFormulaCrop(editor) {
   clearFormulaCropEditor()
-  switchReaderTab('extraction')
+  switchReaderTab(editor.returnTab)
   await nextTick()
   if (readerSeq !== editor.readerSeq || readerTab.value !== 'extraction') return
   const index = visibleExtractionRows.value.findIndex(row => row.key === editor.key)
-  extractionBlockList.value?.children[index]?.focus({ preventScroll: true })
+  const target = extractionBlockList.value?.children[index]
+  target?.scrollIntoView({ block: 'nearest' })
+  target?.focus({ preventScroll: true })
 }
 
 function cancelFormulaCrop() {
@@ -1339,11 +1777,12 @@ function cancelFormulaCrop() {
 
 async function saveFormulaCrop() {
   const editor = formulaCropEditor.value
-  if (!editor?.selection?.rect || editor.saving || !currentFormulaCropEditor(editor) || reviewBlocksDisabled.value) return
+  if (!editor?.selection?.rect || editor.saving || !currentFormulaCropEditor(editor)) return
   formulaCropEditor.value = { ...editor, saving: true, error: '' }
   try {
-    const result = await fileApi.saveExtractionBlockCrop(editor.id, { ...editor.scope, rect: editor.selection.rect })
+    const result = await fileApi.saveExtractionBlockCrop(editor.id, { ...editor.scope, rect: editor.selection.rect, expectedCropRevision: editor.originalRevision })
     if (!currentFormulaCropEditor(editor)) return
+    readerLocation.value = { ...readerLocation.value, rect: result.rect || editor.selection.rect }
     if (result.cropRevision !== editor.originalRevision) {
       manualCropRevisions.value = new Map(manualCropRevisions.value).set(editor.cropKey, result.cropRevision)
       const verified = new Set(verifiedFormulaCrops.value)
@@ -1484,11 +1923,18 @@ const batchResultError = ref('')
 const batchResultRefresh = ref(0)
 const batchScope = computed(() => {
   const id = reader.value?.id
-  if (!extractionPanelOpened.value || !id || !reviewHasRevision.value || !['pdf', 'image'].includes(docKind.value)) return null
+  if (!extractionPanelOpened.value || !id || !reviewHasRevision.value || !['pdf', 'image', 'epub'].includes(docKind.value)) return null
   return { id, version: reviewVersion.value, sourceRevision: reportExtraction.value.sourceSha256 }
 })
 const batchScopeKey = computed(() => batchScope.value ? JSON.stringify(batchScope.value) : '')
-const batchEligible = computed(() => !!batchScope.value && reviewExtractionRows.value.some(batchRecognizableBlock))
+const recognizableKeys = computed(() => {
+  const epub = docKind.value === 'epub', report = reportExtraction.value
+  return new Set(reviewExtractionRows.value.filter(row => bulkPendingKeys.value.has(row.key)
+    && (epub ? isRecognizableEpubImageReview(row, report) : batchRecognizableBlock(row))).map(row => row.key))
+})
+const filteredRecognizableRows = computed(() => filteredPendingRows.value.filter(row => recognizableKeys.value.has(row.key)))
+const batchEligible = computed(() => !!batchScope.value && filteredRecognizableRows.value.length > 0)
+const blockReference = row => ({ page: row.page, blockId: row.id })
 const hasPendingFormulaBlocks = computed(() => reviewExtractionRows.value.some(block => block.type === 'formula'))
 const cloudFormulaEligibleCount = computed(() => batchScope.value ? reviewExtractionRows.value.filter(cloudFormulaReviewableBlock).length : 0)
 const cloudFormulaCapability = computed(() => extractionCaps.value?.cloudFormulaReview)
@@ -1528,19 +1974,25 @@ const cloudFormulaJob = computed(() => batchJob.value?.method === CLOUD_FORMULA_
 const batchStatusLabel = computed(() => cloudFormulaJob.value
   ? CLOUD_FORMULA_REVIEW_STATUS[batchJob.value?.status] || '云端核对公式'
   : BATCH_STATUS[batchJob.value?.status] || '批量识别')
-const batchMethodLabel = computed(() => reviewRecognitionMethods.value.find(method => method.value === batchJob.value?.method)?.label)
-const batchMethodAvailable = computed(() => reviewRecognitionMethods.value.some(method => method.value === batchMethod.value && method.available))
+const batchMethods = computed(() => docKind.value === 'epub' ? imageRecognitionMethods.value : reviewRecognitionMethods.value)
+const batchMethodLabel = computed(() => batchMethods.value.find(method => method.value === batchJob.value?.method)?.label)
+const batchMethodAvailable = computed(() => batchMethods.value.some(method => method.value === batchMethod.value && method.available))
 const batchStartAvailable = computed(() => !reviewBlocksDisabled.value && !extractionError.value
   && !publishingScan.value && !batchLoading.value && !batchStatusError.value)
 const canStartBatch = computed(() => batchEligible.value && batchStartAvailable.value)
 const canStartCloudFormulaReview = computed(() => cloudFormulaEligibleCount.value > 0
   && cloudFormulaAvailable.value && batchStartAvailable.value)
 
-function hasReviewPageIdentity(block) {
-  const unit = docKind.value === 'pdf' ? 'pt' : 'px'
+function validReviewBlockId(block) {
   return Number.isSafeInteger(block.page) && block.page > 0
     && typeof block.id === 'string' && !!block.id.trim() && block.id.length <= 250 && !/[\x00-\x1f\x7f-\x9f]/.test(block.id)
-    && (docKind.value === 'pdf' || docKind.value === 'image') && block.coordinateUnit === unit && !reviewLockMessage(block)
+}
+
+function hasReviewBlockIdentity(block) { return validReviewBlockId(block) && !reviewLockMessage(block) }
+
+function hasReviewPageIdentity(block) {
+  const unit = docKind.value === 'pdf' ? 'pt' : 'px'
+  return (docKind.value === 'pdf' || docKind.value === 'image') && block.coordinateUnit === unit && hasReviewBlockIdentity(block)
 }
 
 function batchRecognizableBlock(block) {
@@ -1673,8 +2125,7 @@ const batchResultQuery = computed(() => {
   if (!batchScope.value || readerTab.value !== 'extraction' || !job || batchReportRefreshing.value || reviewReloadRequired.value) return null
   const { id, ...scope } = batchScope.value
   const artifactRevision = reportExtraction.value.artifactRevision
-  const blocks = visibleExtractionRows.value.filter(block => block.needsReview && batchRecognizableBlock(block))
-    .map(block => ({ page: block.page, blockId: block.id }))
+  const blocks = visibleExtractionRows.value.filter(block => recognizableKeys.value.has(block.key)).map(blockReference)
   if (!blocks.length) return null
   const identity = JSON.stringify([id, scope, artifactRevision, job.id, job.method, blocks])
   return { id, params: { ...scope, artifactRevision, blocks }, identity, progress: job.done }
@@ -1730,13 +2181,14 @@ async function controlBatchRecognition(action, block = null) {
     })
       : action === 'start' ? await fileApi.startBlockRecognitionJob(id, {
         ...scope, artifactRevision: reportExtraction.value.artifactRevision, method: batchMethod.value,
+        blocks: filteredRecognizableRows.value.map(blockReference),
       })
       : await fileApi.stopBlockRecognitionJob(id, scope)
     if (batchAction.value !== request) return
     batchJob.value = job
     if (action !== 'stop') {
       batchPanelOpen.value = false
-      if (!block) blockFilter.value = 'rejected'
+      if (cloudReview && !block) blockFilter.value = 'rejected'
     }
     await nextTick()
     if (batchAction.value === request && readerTab.value === 'extraction') batchProgress.value?.focus({ preventScroll: true })
@@ -1751,9 +2203,118 @@ async function controlBatchRecognition(action, block = null) {
   }
 }
 
+const bulkConfirmSelection = computed(() => {
+  const id = reader.value?.id, report = reportExtraction.value
+  if (!id || readerTab.value !== 'extraction' || !reviewHasRevision.value || !filteredPendingRows.value.length) return null
+  const body = { version: reviewVersion.value, sourceRevision: report.sourceSha256, artifactRevision: report.artifactRevision,
+    blocks: filteredPendingRows.value.map(blockReference),
+    ...(batchJob.value?.explicitSelection && { recognitionJobId: batchJob.value.id }) }
+  return { id, body, key: JSON.stringify([id, body]) }
+})
+const bulkCheckError = ref('')
+const bulkCheck = shallowRef(null)
+const bulkCheckRefresh = ref(0)
+const bulkNotice = shallowRef(null)
+const bulkFailure = ref('')
+const bulkCheckCache = new Map()
+const bulkConfirmReady = computed(() => batchStartAvailable.value && !invalidResultRange.value
+  && !!bulkConfirmSelection.value && bulkCheck.value?.key === bulkConfirmSelection.value.key && bulkCheck.value.confirmable > 0)
+
+function skippedReasons(skipped = []) {
+  const counts = new Map()
+  for (const item of skipped) {
+    const reason = item.reason || '需单项核对'
+    counts.set(reason, (counts.get(reason) || 0) + 1)
+  }
+  return Array.from(counts, ([reason, count]) => ({ reason, count }))
+}
+
+function verifiedBulkPreview(key, body, result) {
+  if (result.version !== body.version || result.artifactRevision !== body.artifactRevision)
+    throw new Error('核对版本已变化，请刷新范围。')
+  const invalid = '无法核实可确认的内容块，请刷新范围。'
+  if (!Array.isArray(result.skipped) || !Number.isSafeInteger(result.confirmable) || !Number.isSafeInteger(result.recognized)
+      || result.recognized < 0 || result.recognized > result.confirmable) throw new Error(invalid)
+  const identity = ref => JSON.stringify([ref.page, ref.blockId])
+  const skipped = new Set(result.skipped.map(identity))
+  const blocks = body.blocks.filter(ref => !skipped.has(identity(ref)))
+  if (blocks.length !== result.confirmable || blocks.length + skipped.size !== body.blocks.length
+      || skipped.size !== result.skipped.length) throw new Error(invalid)
+  return { key, blocks, confirmable: blocks.length, recognized: result.recognized, skipped: result.skipped, reasons: skippedReasons(result.skipped) }
+}
+watch([() => reader.value?.id, reviewVersion], () => {
+  bulkNotice.value = null
+  bulkFailure.value = ''
+  bulkCheckCache.clear()
+})
+watch([() => bulkConfirmSelection.value?.key, batchStartAvailable, bulkCheckRefresh],
+  ([key, available, refresh], previous, onCleanup) => {
+    bulkCheck.value = null
+    bulkCheckError.value = ''
+    if (key !== previous?.[0]) bulkFailure.value = ''
+    if (!key || !available) return
+    if (bulkCheckCache.has(key) && refresh === previous?.[2]) {
+      bulkCheck.value = bulkCheckCache.get(key)
+      return
+    }
+    const { id, body } = bulkConfirmSelection.value
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const result = await fileApi.confirmExtractionBlocks(id, { ...body, dryRun: true }, controller.signal)
+        if (controller.signal.aborted || key !== bulkConfirmSelection.value?.key) return
+        const check = verifiedBulkPreview(key, body, result)
+        if (bulkCheckCache.size >= 8) bulkCheckCache.delete(bulkCheckCache.keys().next().value)
+        bulkCheckCache.set(key, check)
+        bulkCheck.value = check
+      } catch (failure) {
+        if (!controller.signal.aborted) bulkCheckError.value = failure?.message || '无法核验批量确认范围。'
+      }
+    }, 220)
+    onCleanup(() => { clearTimeout(timer); controller.abort() })
+  }, { immediate: true })
+
+async function refreshBulkSelection() {
+  const seq = readerSeq
+  bulkCheckCache.clear()
+  await reloadReviewReport(true, () => seq === readerSeq)
+  if (seq === readerSeq) ++bulkCheckRefresh.value
+}
+async function confirmFilteredResults() {
+  if (!bulkConfirmReady.value) return
+  const { id, body } = bulkConfirmSelection.value, seq = readerSeq
+  const check = bulkCheck.value
+  const operation = { type: 'bulk-confirm', id }
+  const current = () => reviewOperation.value === operation && seq === readerSeq && reader.value?.id === id
+  bulkNotice.value = null
+  bulkFailure.value = ''
+  reviewOperation.value = operation
+  try {
+    const result = await fileApi.confirmExtractionBlocks(id, { ...body, blocks: check.blocks })
+    if (!current()) return
+    const skipped = [...check.skipped, ...(result.skipped || [])]
+    bulkNotice.value = { confirmed: result.confirmed, recognized: result.recognized, skipped: skipped.length, reasons: skippedReasons(skipped) }
+    if (result.confirmed > 0) {
+      invalidateReviewMarkdown()
+      const reloaded = await reloadReviewReport(true, current)
+      if (!current()) return
+      if (!reloaded) reviewReloadRequired.value = true
+      else loadVisibleReviewMarkdown()
+    }
+  } catch (failure) {
+    if (current()) bulkFailure.value = failure?.message || '批量确认未完成，请刷新范围后重试。'
+  } finally {
+    if (current()) {
+      bulkCheckCache.clear()
+      ++bulkCheckRefresh.value
+      reviewOperation.value = null
+    }
+  }
+}
+
 const imageOriginalSource = computed(() => {
   if (!reader.value) return ''
-  const extraction = reportExtraction.value
+  const extraction = formulaCropEditor.value?.source() || locatedFormulaReport(readerLocation.value) || reportExtraction.value
   const validRevision = normalizeSourceLocation({ page: 1, sourceRevision: extraction?.sourceSha256 })?.sourceRevision
   if (validRevision && extraction.pages?.length) {
     const page = Number(readerLocation.value?.page) || 1
@@ -1761,7 +2322,7 @@ const imageOriginalSource = computed(() => {
   }
   return fileApi.rawUrl(reader.value.id)
 })
-const readerSourceHref = computed(() => !reader.value ? '' : ['pdf', 'word', 'markdown', 'image'].includes(docKind.value)
+const readerSourceHref = computed(() => !reader.value ? '' : ['pdf', 'word', 'markdown', 'image', 'epub'].includes(docKind.value)
   ? `/files?read=${encodeURIComponent(reader.value.id)}${sourceLocationQuery({ sourceLocations: [requestedLocation.value] })}`
   : fileApi.rawUrl(reader.value.id))
 watch(imageOriginalSource, () => { imageLoadedSource.value = ''; imageLoadError.value = '' }, { flush: 'sync' })
@@ -1807,8 +2368,9 @@ function splitParas(text) {
 const paragraphs = computed(() =>
   splitParas(markdownSectionSource.value || readerText.value).map((p, i) => ({ key: i, text: p })))
 
-async function openReader(row, location = null) {
+async function openReader(row, location = null, requestedTab = null) {
   if (isExplorerFolder(row)) return
+  clearResultFilters()
   clearFormulaCropEditor()
   manualCropRevisions.value = new Map()
   verifiedFormulaCrops.value = new Set()
@@ -1818,13 +2380,13 @@ async function openReader(row, location = null) {
   readerMarkdown.value = null
   reader.value = row
   cleaningMethodOverride.value = null
+  scanResetError.value = ''
   extractionReportMode.value = 'published'
   extractionViewInitialized = false
   reportSnapshot.value = null
   reviewOperation.value = null
   reviewFailure.value = null
   reviewReloadRequired.value = false
-  readerTab.value = 'doc'
   extractionPanelOpened.value = false
   readerText.value = ''
   markdownVersion.value = location ? 'published' : 'latest'
@@ -1855,7 +2417,13 @@ async function openReader(row, location = null) {
   requestedLocation.value = location
   locationMessage.value = ''
   const linkedMedia = extractionTasksFromRoute(route.query).media
-  if (linkedMedia && String(linkedMedia.fileId) === String(row.id)) switchReaderTab('text')
+  const openMedia = linkedMedia && String(linkedMedia.fileId) === String(row.id)
+  const tab = requestedTab || (location ? 'doc' : openMedia ? 'text' : lastReadingTab(row.id))
+  originalOpened.value = tab === 'doc'
+  markdownPreviewOpened.value = tab === 'text'
+  extractionPanelOpened.value = tab === 'extraction'
+  switchReaderTab(tab)
+  saveReadingTab(row.id, tab)
   loadExtractionCaps()
   if (location?.rect || location?.blockId) ensureExtraction()
   fileApi.translateCaps().then((c) => {
@@ -1877,8 +2445,14 @@ function closeReader() {
 }
 
 function openReaderTab(row, tab) {
-  openReader(row)
-  switchReaderTab(tab)
+  openReader(row, null, tab)
+}
+
+function rememberPdfState(id, { page, scale, mode }) {
+  const position = { readPage: page, readScale: scale, readMode: mode }
+  const row = list.value.find(item => item.id === id)
+  if (row) Object.assign(row, position)
+  if (reader.value?.id === id) Object.assign(reader.value, position)
 }
 
 async function copyReaderText() {
@@ -1983,7 +2557,7 @@ function extractionGuidance(row, coverage) {
       ? '可继续清洗，系统会按页尺寸调整渲染。'
       : '可继续清洗剩余页。'
   }
-  if (hasExtractionLimit(coverage, 'media_limit')) return '可继续处理公式与图片。'
+  if (hasExtractionLimit(coverage, 'media_limit')) return '可在待核对列表中查看剩余的公式与图片。'
   return ''
 }
 
@@ -2126,7 +2700,8 @@ function isStructuring(row) {
 function isProcessingMedia(row) {
   if (!row || isExplorerFolder(row)) return false
   const id = String(row.id)
-  return id === mediaStartingId.value || !!mediaJob.value && String(mediaJob.value.fileId) === id && !extractionTaskFinished(mediaJob.value)
+  const job = mediaJobs.value[id]
+  return id === mediaStartingId.value || !!job && !extractionTaskFinished(job)
 }
 
 function rowPageProgress(row) {
@@ -2140,7 +2715,8 @@ function canStartExtraction(row) {
 }
 
 async function runReaderCleaning() {
-  if (readerCleaningDisabled.value || readerBodyLimited.value) return
+  if (readerCleaningDisabled.value || readerBodyLimited.value && !cleanEpubImages.value) return
+  if (cleanEpubImages.value) return processReaderMedia()
   await onReextract(reader.value, readerCleaningMethod.value)
 }
 
@@ -2177,18 +2753,32 @@ async function onChangeCategory(row, categoryId) {
   load()
 }
 
-const mediaMonitor = createExtractionTaskMonitor({
-  load: id => fileApi.mediaJob(id),
-  onState(job) { mediaJob.value = job; rememberExtractionTask('media', job) },
-  async onFinished(job) {
-    if (job.status === 'failed') return
-    try {
-      if (String(reader.value?.id) === String(job.fileId)) await refreshReaderArtifacts()
-      await load()
-    } catch (error) { mediaTaskError.value = `任务已结束，结果刷新失败：${error?.message || '请重试。'}` }
-  },
-  onError(error) { mediaTaskError.value = `状态查询暂停：${error?.message || '请重试。'} 后台任务仍会继续。` },
-})
+function watchMediaJob(job) {
+  const id = String(job?.fileId)
+  if (libraryUnmounted || !job?.id || !/^[1-9]\d*$/.test(id)) return
+  let monitor = mediaMonitors.get(id)
+  if (!monitor) {
+    monitor = createExtractionTaskMonitor({
+      async load(jobId) {
+        const result = await fileApi.mediaJob(jobId)
+        if (result?.fileId != null && String(result.fileId) !== id) throw new Error('任务不属于这份资料')
+        return { ...result, fileId: id }
+      },
+      onState(result) { mediaJobs.value[id] = result; rememberExtractionTask('media', result) },
+      async onFinished(result) {
+        if (result.status === 'failed') return
+        try {
+          if (String(reader.value?.id) === id) await refreshReaderArtifacts()
+          await load()
+        } catch (error) { mediaTaskErrors.value[id] = `任务已结束，结果刷新失败：${error?.message || '请重试。'}` }
+      },
+      onError(error) { mediaTaskErrors.value[id] = `状态查询暂停：${error?.message || '请重试。'} 后台任务仍会继续。` },
+    })
+    mediaMonitors.set(id, monitor)
+  }
+  delete mediaTaskErrors.value[id]
+  return monitor.watch({ ...job, fileId: id })
+}
 const migrationMonitor = createExtractionTaskMonitor({
   load: id => fileApi.markdownMigration(id),
   onState(job) { migrationJob.value = job; rememberExtractionTask('migration', job) },
@@ -2264,6 +2854,7 @@ function pageJobControlLabel(job) {
 async function controlPageJob(kind, job) {
   if (kind !== 'structure' && kind !== 'extraction') return
   const id = String(job?.fileId)
+  if (reviewOperation.value?.type === 'reset-scan' && String(reviewOperation.value.id) === id) return
   const current = pageJobs.value[id]
   const action = extractionTaskPauseAction(current)
   if (!action || current.id !== job.id || current.kind !== kind || pageJobControls.value[id]) return
@@ -2287,27 +2878,39 @@ async function processReaderMedia() {
     return
   }
   if (!reader.value || mediaBusy.value || isReextracting(reader.value) || isStructuring(reader.value) || batchReviewBusyFor(reader.value)) return
+  const epub = docKind.value === 'epub'
+  if (epub && (epubScanComplete.value || epubScanUnavailable.value)) return
   const id = reader.value.id
   mediaStartingId.value = String(id)
-  mediaTaskError.value = ''
+  delete mediaTaskErrors.value[id]
   try {
-    const job = await fileApi.processMedia(id, false)
-    rememberExtractionTask('media', { ...job, fileId: String(id) })
-    mediaMonitor.watch({ ...job, fileId: String(id) })
-  } catch (error) { mediaTaskError.value = error?.message || '媒体任务未能启动，请重试。' }
+    const job = await fileApi.processMedia(id, false, epub)
+    watchMediaJob({ ...job, fileId: String(id), ...(epub && { localScan: true }) })
+  } catch (error) { mediaTaskErrors.value[id] = error?.message || '媒体任务未能启动，请重试。' }
   finally { mediaStartingId.value = '' }
 }
 
+function openMarkdownMigration() {
+  if (migrationBusy.value || !selectedRows.value.length) return
+  migrationTargets.value = selectedRows.value.map(row => ({ id: row.id, name: row.originName }))
+  migrationMethod.value = 'ocr'
+  migrationStartError.value = ''
+  migrationOptionsOpen.value = true
+  void loadExtractionCaps()
+}
+
 async function startMarkdownMigration() {
-  if (migrationBusy.value) return
+  if (!migrationOptionsOpen.value || !migrationTargets.value.length || migrationBusy.value || !migrationMethodAvailable.value) return
   migrationStarting.value = true
-  migrationTaskError.value = ''
+  migrationStartError.value = ''
   try {
-    const job = await fileApi.migrateMarkdown()
+    const job = await fileApi.migrateMarkdown({ method: migrationMethod.value, fileIds: migrationTargets.value.map(file => file.id) })
+    migrationOptionsOpen.value = false
+    migrationTaskError.value = ''
     rememberExtractionTask('migration', job)
     migrationMonitor.watch(job)
   }
-  catch (error) { migrationTaskError.value = error?.message || '转换任务未能启动，请重试。' }
+  catch (error) { migrationStartError.value = error?.message || '更新任务未能启动，请重试。' }
   finally { migrationStarting.value = false }
 }
 
@@ -2326,8 +2929,8 @@ async function processReaderStructure() {
   } finally { delete pageJobStarts.value[id] }
 }
 
-function resumeDocumentTask(kind, job = readerPageJob.value) {
-  if (kind === 'media' && mediaJob.value) { mediaTaskError.value = ''; mediaMonitor.watch(mediaJob.value) }
+function resumeDocumentTask(kind, job = kind === 'media' ? mediaJob.value : readerPageJob.value) {
+  if (kind === 'media' && job) watchMediaJob(job)
   if (kind === 'migration' && migrationJob.value) { migrationTaskError.value = ''; migrationMonitor.watch(migrationJob.value) }
   if ((kind === 'structure' || kind === 'extraction') && job?.kind === kind) {
     delete pageJobErrors.value[job.fileId]
@@ -2337,7 +2940,18 @@ function resumeDocumentTask(kind, job = readerPageJob.value) {
 
 function sectionPageLabel(section) {
   const first = section.pages[0].page, last = section.pages.at(-1).page
+  if (section.pages[0].coordinateUnit === 'chapter')
+    return first === last ? `原文第 ${first} 节` : `原文第 ${first}–${last} 节`
   return first === last ? `原件第 ${first} 页` : `原件第 ${first}–${last} 页`
+}
+
+async function copyContinuedCode(button) {
+  const code = button.closest('.structured-continued-code')?.querySelector('pre > code')?.textContent
+  if (!code) return
+  try {
+    await navigator.clipboard.writeText(code)
+    ElMessage.success('已复制代码')
+  } catch { ElMessage.error('无法自动复制，请选中代码后复制。') }
 }
 
 function onMarkdownClick(event, reportCandidate = false) {
@@ -2349,11 +2963,25 @@ function onMarkdownClick(event, reportCandidate = false) {
     const { reviewBlock, reviewPage } = reviewButton.dataset
     return reportCandidate ? showExtractionReview(reviewBlock, reviewPage) : openMarkdownReview(reviewBlock, reviewPage)
   }
-  const pageButton = event.target.closest('button[data-source-page]')
-  if (pageButton && article) {
-    const page = Number(pageButton.dataset.sourcePage)
-    if (pageButton.dataset.sourceRevision === artifact.sourceSha256 && verifiedSourcePage(page, artifact)) openOriginalPage(page)
+  const copyButton = event.target.closest('button[data-copy-continued-code]')
+  if (copyButton && article) return copyContinuedCode(copyButton)
+  const continuation = event.target.closest('button[data-continued-group]')
+  if (continuation && article) {
+    const { continuedGroup, continuedStart } = continuation.dataset
+    const sections = reportCandidate ? candidateSections.value : markdownSections.value
+    const index = sections.findIndex(section => section.pages.some(page => Number(page.page) === Number(continuedStart)
+      && page.blocks?.some(block => block.presentation?.groupId === continuedGroup)))
+    const preview = reportCandidate ? candidatePreview.value : markdownPreview.value
+    if (index >= 0) return preview?.jumpToSection(index, continuedGroup)
     return
+  }
+  const pageButton = event.target.closest('button[data-source-page], button[data-code-source-page]')
+  if (pageButton && article) {
+    const page = Number(pageButton.dataset.sourcePage ?? pageButton.dataset.codeSourcePage)
+    if (pageButton.dataset.sourceRevision !== artifact.sourceSha256 || !verifiedSourcePage(page, artifact)) return
+    const blockId = pageButton.dataset.codeSourceBlock
+    const block = blockId && artifact.pages.find(item => Number(item.page) === page)?.blocks?.find(item => item.id === blockId && item.type === 'code')
+    return block && (block.rect || docKind.value === 'epub') ? openExtractionBlock({ ...block, page }, artifact) : openOriginalPage(page)
   }
   const link = event.target.closest('a[href^="#"]')
   if (!link || !article) return
@@ -2394,15 +3022,26 @@ watch(() => [route.query.read, route.query.mediaJob, route.query.migrationJob], 
     if (routeTaskKeys[kind] === key) continue
     const previous = routeTaskKeys[kind]
     routeTaskKeys[kind] = key
-    const monitor = kind === 'media' ? mediaMonitor : migrationMonitor
+    if (kind === 'media') {
+      if (previous) {
+        const [jobId, fileId] = previous.split(':')
+        if (mediaJobs.value[fileId]?.id === jobId) {
+          mediaMonitors.get(fileId)?.dispose()
+          mediaMonitors.delete(fileId)
+          delete mediaJobs.value[fileId]
+          delete mediaTaskErrors.value[fileId]
+        }
+      }
+      if (task) watchMediaJob(task)
+      continue
+    }
     if (task) {
-      if (kind === 'media') mediaTaskError.value = ''
-      else migrationTaskError.value = ''
-      monitor.watch(task)
+      migrationTaskError.value = ''
+      migrationMonitor.watch(task)
     } else if (previous) {
-      monitor.stop()
-      if (kind === 'media') { mediaJob.value = null; mediaTaskError.value = '' }
-      else { migrationJob.value = null; migrationTaskError.value = '' }
+      migrationMonitor.stop()
+      migrationJob.value = null
+      migrationTaskError.value = ''
     }
   }
 }, { immediate: true, flush: 'sync' })
@@ -2426,6 +3065,8 @@ async function restorePageJobs(saved, linked) {
   try {
     const activeJobs = await fileApi.activeCleaningJobs()
     if (Array.isArray(activeJobs)) for (const job of activeJobs) {
+      if (job?.kind === 'media' && job.id && mediaJobs.value[job.fileId]?.id !== job.id
+          && !(linked.media && linked.media.fileId === String(job.fileId))) watchMediaJob(job)
       if (job?.id && ['extraction', 'structure'].includes(job.kind) && /^[1-9]\d*$/.test(String(job.fileId))) pending[job.fileId] = job
     }
   } catch { /* Reconcile saved task IDs individually if discovery is temporarily unavailable. */ }
@@ -2439,7 +3080,7 @@ onMounted(async () => {
   window.addEventListener('pagehide', flushMarkdownReadingProgress)
   const tasks = readExtractionTasks()
   const linked = extractionTasksFromRoute(route.query)
-  if (tasks.media && !linked.media) mediaMonitor.watch(tasks.media)
+  if (!linked.media) for (const task of Object.values(tasks.mediaByFile || {})) watchMediaJob(task)
   if (tasks.migration && !linked.migration) migrationMonitor.watch(tasks.migration)
   void restorePageJobs(tasks.cleaning, linked)
   await Promise.all([loadCats(), loadFolders()])
@@ -2453,7 +3094,8 @@ onBeforeUnmount(() => {
   flushMarkdownReadingProgress()
   window.removeEventListener('pagehide', flushMarkdownReadingProgress)
   readRoute.dispose()
-  mediaMonitor.dispose()
+  for (const monitor of mediaMonitors.values()) monitor.dispose()
+  mediaMonitors.clear()
   migrationMonitor.dispose()
   for (const { monitor } of pageJobMonitors.values()) monitor.dispose()
   pageJobMonitors.clear()
@@ -2468,22 +3110,58 @@ onBeforeUnmount(() => {
   <div class="page file-library">
     <div class="toolbar library-header">
       <div class="library-heading">
-        <h2 class="page-h2">资料库</h2>
+        <h2 ref="libraryTitle" class="page-h2" tabindex="-1">资料库</h2>
         <span class="tip">按文件夹收纳原文，清洗后的正文可参与知识库检索</span>
       </div>
       <div class="library-header-actions">
-      <el-button :loading="migrationStarting" :disabled="migrationBusy" @click="startMarkdownMigration">{{ migrationBusy ? 'Markdown 更新进行中' : '更新已有资料的 MD' }}</el-button>
-      <el-select v-model="uploadCategoryId" class="upload-category" aria-label="上传分类" placeholder="上传分类（可选）" clearable>
-        <el-option v-for="c in categories" :key="c.id" :label="catLabel(c)" :value="c.id" />
-      </el-select>
-      <el-button type="primary" :loading="uploading" :title="`上传到：${selectedFolder > 0 ? currentFolderTitle : '未收纳'}`" @click="pickUpload">
-        <span class="btn-ico"><svg viewBox="0 0 24 24"><path d="M12 16V4.5M6.5 10 12 4.5 17.5 10M4.5 19.5h15" /></svg></span>上传资料
-      </el-button>
-      <input ref="uploadInput" type="file" multiple hidden @change="onFileChosen" />
+        <el-button :loading="migrationStarting" :disabled="migrationBusy || !selectedRows.length"
+          :title="!migrationBusy && !selectedRows.length ? '先勾选要更新的资料' : undefined" @click="openMarkdownMigration">{{ migrationBusy ? '批量更新进行中' : '批量更新' }}</el-button>
+        <el-select v-model="uploadCategoryId" class="upload-category" aria-label="上传分类" placeholder="上传分类" clearable>
+          <el-option v-for="c in categories" :key="c.id" :label="catLabel(c)" :value="c.id" />
+        </el-select>
+        <el-button type="primary" :loading="uploading" :title="`上传到：${selectedFolder > 0 ? currentFolderTitle : '未收纳'}`" @click="pickUpload">
+          <span class="btn-ico"><svg viewBox="0 0 24 24"><path d="M12 16V4.5M6.5 10 12 4.5 17.5 10M4.5 19.5h15" /></svg></span>上传资料
+        </el-button>
+        <input ref="uploadInput" type="file" multiple hidden @change="onFileChosen" />
       </div>
     </div>
 
-    <p class="migration-scope">启用高精度扫描后，PDF 与图片默认逐页识别。更新已有资料会转换旧版本；后台任务在离开页面后继续。</p>
+    <el-dialog v-model="migrationOptionsOpen" title="批量更新" width="min(460px, calc(100vw - 24px))"
+      append-to-body :close-on-click-modal="!migrationStarting" :close-on-press-escape="!migrationStarting" :show-close="!migrationStarting">
+      <details class="migration-targets">
+        <summary>已选 {{ migrationTargets.length }} 份资料</summary>
+        <ul><li v-for="file in migrationTargets" :key="file.id">{{ file.name }}</li></ul>
+      </details>
+      <label class="cleaning-method-field" for="migration-recognition-method">
+        <span>识别方式</span>
+        <el-select id="migration-recognition-method" v-model="migrationMethod" aria-label="识别方式"
+          aria-describedby="migration-recognition-help" :disabled="migrationStarting">
+          <el-option v-for="option in migrationMethods" :key="option.value" :value="option.value"
+            :label="!option.available && !capsLoading ? option.label + '（不可用）' : option.label" :disabled="!option.available" />
+        </el-select>
+      </label>
+      <p id="migration-recognition-help" class="extraction-hint">
+        <template v-if="migrationMethod === 'deepseek_ocr'">
+          所选 PDF 和图片将发送给 {{ deepSeekOcrLabel }}。{{ deepSeekOcrOfficial ? '按成功识别页数计费。' : '费用以所选服务为准。' }}
+        </template>
+        <template v-else-if="migrationMethod === 'vision'">
+          所选 PDF 和图片将交给资料多模态识别档案<template v-if="multimodalLabel">（{{ multimodalLabel }}）</template>。远程档案会接收原文页面图像。
+        </template>
+        <template v-else>使用原生文字解析，扫描内容使用已配置的本地 OCR。</template>
+      </p>
+      <p class="extraction-hint">任务在离开页面后继续运行。</p>
+      <p v-if="capsError" class="extraction-hint" role="status">
+        {{ capsError }}
+        <el-button size="small" text :disabled="capsLoading || migrationStarting" @click="loadExtractionCaps">重新检查识别方式</el-button>
+      </p>
+      <p v-if="migrationStartError" class="task-error" role="alert">{{ migrationStartError }}</p>
+      <template #footer>
+        <el-button :disabled="migrationStarting" @click="migrationOptionsOpen = false">取消</el-button>
+        <el-button type="primary" :loading="migrationStarting" :disabled="migrationBusy || !migrationTargets.length || !migrationMethodAvailable"
+          @click="startMarkdownMigration">开始更新</el-button>
+      </template>
+    </el-dialog>
+
     <p v-if="migrationTaskError && !migrationJob" class="extraction-feedback" role="alert">{{ migrationTaskError }}</p>
     <p v-for="[id, message] in orphanedPageJobErrors" :key="id" class="extraction-feedback" role="alert">资料 {{ id }} · {{ message }}</p>
     <section v-if="documentJobs.length" class="document-tasks" aria-label="资料处理任务">
@@ -2496,6 +3174,9 @@ onBeforeUnmount(() => {
               :type="extractionTaskPaused(task.job) ? 'primary' : 'default'"
               :loading="pageJobControls[task.job.fileId] === task.job.id" :disabled="!extractionTaskPauseAction(task.job)"
               @click="controlPageJob(task.kind, task.job)">{{ pageJobControlLabel(task.job) }}</el-button>
+            <el-button v-if="extractionTaskFinished(task.job)" class="document-task-dismiss" size="small" text circle
+              :icon="Close" :aria-label="`关闭任务提示：${task.title}${task.job.fileId ? ` · 资料 ${task.job.fileId}` : ''}`"
+              title="关闭任务提示" @click="dismissDocumentTask(task.job, $event)" />
           </div>
         </div>
         <template v-if="task.progress">
@@ -2719,7 +3400,7 @@ onBeforeUnmount(() => {
           之前这里是 el-radio-group + el-button，和自研的 PDF 工具条叠在一起像两个拼盘：
           高度、圆角、字号都不一样；统一之后切页签时控件位置也不跳。
         -->
-        <div class="reader-toolbar reader-meta">
+        <div ref="readerTaskFocus" class="reader-toolbar reader-meta" tabindex="-1">
           <span class="reader-hint">{{ (reader.ext || '').toUpperCase() }} · {{ fmtSize(reader.size) }}</span>
           <span v-if="readerTab === 'text'" class="reader-hint">
             · {{ markdownLoading ? '正在加载所选版本…' : markdownVersionLabel }}
@@ -2733,11 +3414,22 @@ onBeforeUnmount(() => {
           </button>
           <button type="button" class="reader-btn" :class="{ on: readerTab === 'extraction' }" :aria-pressed="readerTab === 'extraction'" @click="switchReaderTab('extraction')">数据清洗</button>
           <button v-if="readerTab === 'doc' && publicationRecoverySource" type="button" class="reader-btn" @click="returnToPublicationRecovery">返回公式处理</button>
+          <button v-if="readerTab === 'doc' && !formulaCropEditor && locatedFormulaCrop" type="button" class="reader-btn" @click="reopenLocatedFormulaCrop">调整第 {{ locatedFormulaCrop.page }} 页公式截图</button>
           <span class="reader-spacer" />
           <button type="button" class="reader-btn" @click="onDownload(reader)">下载</button>
           <a class="reader-btn reader-link" :href="readerSourceHref" target="_blank" rel="noreferrer">新标签打开</a>
         </div>
         <p v-if="locationMessage" class="source-location-message" role="status">{{ locationMessage }}</p>
+        <div v-if="docKind === 'epub' && (mediaTaskError || mediaJob && (readerTab === 'doc' || !epubScanComplete))" class="reader-extraction-task document-task" aria-label="图片识别进度">
+          <div v-if="mediaJob" role="status">
+            <strong>图片文字与代码识别</strong> · {{ extractionTaskLabel(mediaJob) }}
+            <template v-if="epubImageStatus"> · {{ epubImageStatus }}</template>
+            <template v-if="mediaJob.error || mediaJob.items?.[0]?.error"> · {{ mediaJob.error || mediaJob.items[0].error }}</template>
+          </div>
+          <p v-if="mediaTaskError" class="task-error" role="alert">{{ mediaTaskError }}
+            <el-button v-if="mediaJob" size="small" @click="resumeDocumentTask('media')">{{ extractionTaskFinished(mediaJob) ? '刷新结果' : '重新查询状态' }}</el-button>
+          </p>
+        </div>
         <section v-if="readerTab === 'doc' && formulaCropEditor" class="reader-toolbar formula-crop-toolbar" aria-label="调整公式裁图">
           <div class="formula-crop-status">
             <strong>调整第 {{ formulaCropEditor.scope.page }} 页的公式裁图</strong>
@@ -2747,10 +3439,11 @@ onBeforeUnmount(() => {
             <p v-else>在原文上拖出一个框，选中整条公式和公式编号。</p>
           </div>
           <el-button size="small" :disabled="formulaCropEditor.saving" @click="cancelFormulaCrop">取消</el-button>
+          <el-button v-if="formulaCropEditor.selection?.rect" size="small" :disabled="formulaCropEditor.saving" @click="redrawFormulaCrop">重新框选</el-button>
           <el-button size="small" type="primary" :loading="formulaCropEditor.saving"
-            :disabled="!formulaCropEditor.selection?.rect || reviewBlocksDisabled" @click="saveFormulaCrop">使用此裁图</el-button>
+            :disabled="!formulaCropEditor.selection?.rect" @click="saveFormulaCrop">使用此裁图</el-button>
         </section>
-        <section v-if="readerPageJob" class="reader-extraction-task document-task" aria-label="数据清洗进度">
+        <section v-if="showReaderPageJob" class="reader-extraction-task document-task" aria-label="数据清洗进度">
           <div class="document-task-heading">
             <strong>{{ pageJobTitle(readerPageJob) }}</strong>
             <div class="document-task-status">
@@ -2759,6 +3452,9 @@ onBeforeUnmount(() => {
                 :type="extractionTaskPaused(readerPageJob) ? 'primary' : 'default'"
                 :loading="pageJobControls[readerPageJob.fileId] === readerPageJob.id" :disabled="!extractionTaskPauseAction(readerPageJob)"
                 @click="controlPageJob(readerPageTaskKind, readerPageJob)">{{ pageJobControlLabel(readerPageJob) }}</el-button>
+              <el-button v-if="extractionTaskFinished(readerPageJob)" class="document-task-dismiss" size="small" text circle
+                :icon="Close" aria-label="关闭数据清洗进度提示" title="关闭任务提示"
+                @click="dismissDocumentTask(readerPageJob, $event)" />
             </div>
           </div>
           <el-progress v-if="readerPageProgress.percentage !== null" class="reader-extraction-progress" :percentage="readerPageProgress.percentage" :show-text="false" :status="readerPageJob.status === 'completed' ? 'success' : readerPageJob.status === 'failed' ? 'exception' : readerPageJob.status === 'partial' ? 'warning' : undefined" aria-label="数据清洗页数进度" />
@@ -2777,8 +3473,8 @@ onBeforeUnmount(() => {
           <el-button v-if="detachedFormulaError" size="small" @click="batchStatusRefresh++">重新查询状态</el-button>
         </section>
 
-        <!-- PDF 保留原版页面；Word / Markdown 从原文件渲染，统一在右侧翻译。 -->
-        <div v-show="readerTab === 'doc'" class="reader-body">
+        <!-- PDF 保留原版页面；流式文档从原文件渲染，共用右侧翻译。 -->
+        <div v-if="originalOpened" v-show="readerTab === 'doc'" class="reader-body">
           <!-- 自己渲染（pdf.js 画到 canvas）：页码/缩放/翻页/适宽都由我们控制，
                不用浏览器内置查看器 —— 那个工具栏拿不到、样式进不去、一压缩就没法看 -->
           <PdfReader
@@ -2793,9 +3489,10 @@ onBeforeUnmount(() => {
             :crop-selection="activeFormulaCropSelection"
             class="reader-frame"
             @crop-change="changeFormulaCrop"
+            @reading-state="rememberPdfState"
           />
           <ReaderTranslation
-            v-else-if="docKind === 'word' || docKind === 'markdown'"
+            v-else-if="['word', 'markdown', 'epub'].includes(docKind)"
             :key="`${reader.id}-original`"
             :file-id="reader.id"
             :source-root="originalSourceRoot"
@@ -2804,10 +3501,10 @@ onBeforeUnmount(() => {
             class="reader-frame"
           >
             <div ref="originalSourceRoot" class="reader-original-source">
-              <OriginalDocumentView :file-id="reader.id" :filename="reader.originName" />
+              <OriginalDocumentView :file-id="reader.id" :kind="docKind" :filename="reader.originName" :source-location="readerLocation" :active="readerTab === 'doc'" />
             </div>
           </ReaderTranslation>
-          <div v-else-if="docKind === 'image'" class="reader-image-scroll">
+          <div v-else-if="docKind === 'image'" class="reader-image-scroll reader-scroll-surface" tabindex="0" role="region" aria-label="图片原文">
             <div ref="imageOriginalRoot" class="reader-image-frame" tabindex="-1" aria-label="原图页面">
               <img :src="imageOriginalSource" :alt="reader.originName" class="reader-img" @load="onImageLoad" @error="imageLoadError = '原文图像加载失败，可下载原文件查看。'; imageLoadedSource = ''" />
               <SourceCropSelection v-if="imageLoadedSource === imageOriginalSource && activeFormulaCropSelection"
@@ -2855,15 +3552,23 @@ onBeforeUnmount(() => {
               <el-button size="small" :disabled="markdownLoading || !readerMarkdown?.markdown || markdownMissing" @click="copyMarkdown">复制全文 MD</el-button>
               <el-button size="small" :loading="markdownDownloading" :disabled="markdownLoading || !readerMarkdown || markdownMissing" @click="downloadMarkdown(false)">下载 MD</el-button>
               <el-button size="small" :disabled="markdownLoading || !readerMarkdown || markdownMissing || markdownDownloading" @click="downloadMarkdown(true)">下载图片包</el-button>
-              <el-button size="small" :loading="mediaStarting" :title="markdownIsCandidate ? '请在待核对标记中确认公式。图片处理适用于已发布版本。' : undefined" :disabled="markdownIsCandidate || markdownLoading || mediaBusy || isReextracting(reader) || isStructuring(reader) || batchReviewBusyFor(reader)" @click="processReaderMedia">{{ mediaPreviouslyProcessed ? '继续处理公式与图片' : '处理公式与图片' }}</el-button>
+              <span v-if="docKind === 'epub' && epubScanComplete" class="epub-cleaning-summary" role="status">{{ epubScanSummary }}</span>
+              <el-button v-else-if="docKind === 'epub'" size="small" :loading="mediaStarting" :title="markdownIsCandidate ? '请先审核并发布清洗结果。' : undefined"
+                aria-describedby="epub-md-image-help"
+                :disabled="markdownIsCandidate || markdownLoading || mediaBusy || isReextracting(reader) || isStructuring(reader) || batchReviewBusyFor(reader) || !!epubScanUnavailable"
+                @click="processReaderMedia">{{ epubMediaAction }}</el-button>
               <template v-if="!markdownMissing && isPartialExtraction(readerCoverage)">
                 <el-button v-if="readerCanContinue" size="small" :disabled="!canStartExtraction(reader)" :title="structureSupported ? automaticFormulaReviewHelp : undefined" @click="onReextract(reader)">{{ extractionActionLabel(reader, readerActionCoverage) }}</el-button>
                 <el-button v-else size="small" @click="switchReaderTab('extraction')">查看清洗报告</el-button>
               </template>
             </div>
             <p v-if="readerMarkdown && !markdownMissing" class="structured-md-hint">阅读 MD {{ readerMarkdown.markdown?.length || 0 }} 字 · 当前检索 MD {{ readerMarkdown.indexedMarkdown?.length || 0 }} 字</p>
+            <p v-if="docKind === 'epub' && !epubScanComplete" id="epub-md-image-help" class="structured-md-hint">{{ epubScanUnavailable || epubScanHelp }}
+              <el-button v-if="!capsLoading && !epubScanAvailable" size="small" @click="loadExtractionCaps">重新检查本地识别服务</el-button>
+              <template v-if="!mediaJob && epubImageStatus"> {{ epubImageStatus }}</template>
+            </p>
             <p v-if="hasVisionContent" class="structured-md-hint">含模型转写或图像描述，请对照原图核对。</p>
-            <p v-if="!markdownIsCandidate && extractionCaps?.vision && (!extractionCaps.vision.enabled || extractionCaps.vision.available === false)" class="structured-md-hint">{{ extractionCaps.vision.reason || '图片模型暂不可用，保留原图。' }}</p>
+            <p v-if="docKind !== 'epub' && !markdownIsCandidate && extractionCaps?.vision && (!extractionCaps.vision.enabled || extractionCaps.vision.available === false)" class="structured-md-hint">{{ extractionCaps.vision.reason || '图片模型暂不可用，保留原图。' }}</p>
           </div>
           <nav v-if="readerTab === 'text' && markdownMode === 'source' && currentMarkdownSection && !markdownMissing" class="structured-md-pager" aria-label="Markdown 源码分页" data-translation-ignore>
             <span class="structured-md-hint" aria-live="polite">第 {{ markdownSectionPage }} / {{ markdownSections.length }} 段 · {{ sectionPageLabel(currentMarkdownSection) }}</span>
@@ -2895,8 +3600,8 @@ onBeforeUnmount(() => {
             这份资料尚未生成结构化 Markdown。
             <el-button size="small" @click="switchReaderTab('extraction')">打开数据清洗</el-button>
           </div>
-          <p v-if="mediaTaskError && (!mediaJob || String(mediaJob.fileId) === String(reader.id))" class="task-error" role="alert">{{ mediaTaskError }}</p>
-          <p v-if="mediaJob && String(mediaJob.fileId) === String(reader.id)" class="structured-md-hint" role="status">媒体任务：{{ extractionTaskLabel(mediaJob) }} · {{ mediaJob.done ?? 0 }} / {{ mediaJob.total ?? 0 }}<template v-if="mediaJob.stage"> · {{ mediaJob.stage }}</template><template v-if="mediaJob.error"> · {{ mediaJob.error }}</template><el-button v-if="mediaTaskError" size="small" @click="resumeDocumentTask('media')">重新查询状态</el-button></p>
+          <p v-if="docKind !== 'epub' && mediaTaskError" class="task-error" role="alert">{{ mediaTaskError }}</p>
+          <p v-if="docKind !== 'epub' && mediaJob" class="structured-md-hint" role="status">媒体任务：{{ extractionTaskLabel(mediaJob) }} · {{ mediaJob.done ?? 0 }} / {{ mediaJob.total ?? 0 }}<template v-if="mediaJob.stage"> · {{ mediaJob.stage }}</template><template v-if="mediaJob.error"> · {{ mediaJob.error }}</template><el-button v-if="mediaTaskError" size="small" @click="resumeDocumentTask('media')">重新查询状态</el-button></p>
           <MarkdownContinuousView
             v-if="markdownPreviewOpened && readerMarkdown && !markdownMissing"
             v-show="showMarkdownPreview"
@@ -2913,7 +3618,7 @@ onBeforeUnmount(() => {
             @visible-section="rememberVisibleMarkdownSection"
             @reading-position="trackMarkdownReadingPosition"
           />
-          <pre v-if="readerTab === 'text' && markdownMode === 'source' && readerMarkdown && !markdownMissing" :key="markdownSectionPage" class="structured-md-source structured-md-content" tabindex="0" aria-label="Markdown 源码">{{ markdownSectionSource }}</pre>
+          <pre v-if="readerTab === 'text' && markdownMode === 'source' && readerMarkdown && !markdownMissing" :key="markdownSectionPage" class="structured-md-source structured-md-content reader-scroll-surface" tabindex="0" aria-label="Markdown 源码">{{ markdownSectionSource }}</pre>
           <div v-if="blockViewOpened" v-show="markdownMode === 'blocks'" class="structured-block-review">
           <p v-if="!readerMarkdown?.selectedVersion && statusHint()" class="warn-line">{{ statusHint() }}</p>
           <p v-if="readerLayout && readerLayout.status === 'failed'" class="warn-line">
@@ -2936,7 +3641,7 @@ onBeforeUnmount(() => {
             :allow-region-recognition="docKind === 'pdf' && !markdownIsCandidate"
             external-translation
             @open-original="openOriginalPage"
-            @open-region="openExtractionBlock"
+            @open-region="openMarkdownBlockSource"
             @persisted="onFormulaPersisted"
             @translate="textTranslator?.translateText($event)"
           />
@@ -2949,7 +3654,7 @@ onBeforeUnmount(() => {
               <el-button size="small" text :disabled="!readerMarkdown?.markdown && !readerText" @click="copyReaderText">复制正文</el-button>
             </div>
             <!-- 按段落翻译：整篇翻会撞输出上限（实测两万字就被截断），读到哪里翻到哪里更稳 -->
-            <div class="reader-paras">
+            <div class="reader-paras reader-scroll-surface" tabindex="0" role="region" aria-label="分段正文">
               <div v-for="p in paragraphs" :key="p.key" class="para">
                 <div class="para-head">
                   <span class="para-no">¶{{ p.key + 1 }}</span>
@@ -2972,17 +3677,34 @@ onBeforeUnmount(() => {
         </div>
         </ReaderTranslation>
 
-        <section v-if="extractionPanelOpened" v-show="readerTab === 'extraction'" class="extraction-panel reader-body" aria-labelledby="document-cleaning-heading" :aria-busy="extractionLoading || !!reviewOperation">
+        <section v-if="extractionPanelOpened" v-show="readerTab === 'extraction'" class="extraction-panel reader-body reader-scroll-surface" aria-labelledby="document-cleaning-heading" :aria-busy="extractionLoading || !!reviewOperation">
           <div class="extraction-heading">
             <div>
-              <h3 id="document-cleaning-heading">数据清洗</h3>
+              <div class="extraction-title-line">
+                <h3 id="document-cleaning-heading">数据清洗</h3>
+                <el-tag v-if="docKind === 'epub' && reportExtraction" size="small" :type="extractionState.type">{{ viewingScanCandidate ? '待审核 · ' : '' }}{{ extractionState.label }}</el-tag>
+                <div v-if="docKind === 'epub' && (!readerBodyLimited || cleanEpubImages) && !extractionLoading" class="epub-cleaning-summary">
+                  <span v-if="cleanEpubImages && epubScanSummary" role="status">{{ epubScanSummary }}</span>
+                  <template v-if="!cleanEpubImages || !epubScanComplete">
+                    <el-button v-if="!readerPageTaskActive" size="small" :loading="mediaBusy || isReextracting(reader)"
+                      :disabled="readerCleaningDisabled" :title="cleanEpubImages ? epubScanHelp : undefined" :aria-description="cleanEpubImages ? epubScanHelp : undefined"
+                      @click="runReaderCleaning">{{ mediaBusy ? '正在识别插图' : readerCleaningAction }}</el-button>
+                    <template v-if="cleanEpubImages && epubScanUnavailable && !mediaBusy">
+                      <span role="status">{{ epubScanUnavailable }}</span>
+                      <el-button v-if="!capsLoading && !epubScanAvailable" size="small" link @click="loadExtractionCaps">重新检查本地识别服务</el-button>
+                    </template>
+                  </template>
+                </div>
+              </div>
               <p>检查识别结果，并回到原文核对。未收录的块不会参与知识检索。</p>
             </div>
-            <div class="structured-md-actions">
-              <el-button :loading="mediaStarting" :disabled="scanAwaitingFirstPublication || viewingScanCandidate || mediaBusy || isReextracting(reader) || isStructuring(reader) || batchReviewBusyFor(reader)" @click="processReaderMedia">{{ mediaPreviouslyProcessed ? '继续处理公式与图片' : '处理公式与图片' }}</el-button>
-            </div>
+            <el-button v-if="scanResetRevision" type="danger" plain size="small"
+              :disabled="!canResetScan" :loading="reviewOperation?.type === 'reset-scan'" @click="resetScanResults">
+              重置扫描结果
+            </el-button>
           </div>
-          <div v-if="!readerBodyLimited" class="document-task cleaning-method">
+          <p v-if="scanResetError" class="task-error" role="alert">{{ scanResetError }}</p>
+          <div v-if="docKind !== 'epub' && !readerBodyLimited" class="document-task cleaning-method">
             <div class="cleaning-method-actions">
               <label v-if="structureSupported || deepSeekOcrSupported" class="cleaning-method-field" for="document-cleaning-method">
                 <span>识别方式</span>
@@ -3026,7 +3748,7 @@ onBeforeUnmount(() => {
             <el-radio-button value="published">已发布正文</el-radio-button>
             <el-radio-button value="candidate">待审核结果</el-radio-button>
           </el-radio-group>
-          <div class="extraction-status-row">
+          <div v-if="docKind !== 'epub'" class="extraction-status-row">
             <el-tag :type="extractionState.type">{{ viewingScanCandidate ? '待审核 · ' : '' }}{{ extractionState.label }}</el-tag>
             <span v-if="reportCleaningMethod !== 'ocr'">{{ cleaningSourceLabel(reportCleaningMethod) }}</span>
             <template v-if="readerCleaningMethod === 'ocr'">
@@ -3034,7 +3756,7 @@ onBeforeUnmount(() => {
               <span v-if="extractionCaps?.engine">{{ extractionCaps.engine }}</span>
             </template>
           </div>
-          <p v-if="capsError || readerCleaningMethod === 'ocr' && extractionCaps?.message" class="extraction-hint">{{ capsError || extractionCaps.message }}</p>
+          <p v-if="docKind !== 'epub' && (capsError || readerCleaningMethod === 'ocr' && extractionCaps?.message)" class="extraction-hint">{{ capsError || extractionCaps.message }}</p>
           <div v-if="readerPendingScan" class="document-task" aria-label="待发布的清洗结果">
             <div class="document-task-heading"><strong>新清洗结果待审核发布</strong><span>{{ readerPendingScanProgress.pages }}</span></div>
             <p>当前检索继续使用已发布正文。<template v-if="readerCanContinue">可继续清洗剩余页。</template>完成核对后可到「结构化 MD」发布。</p>
@@ -3044,10 +3766,10 @@ onBeforeUnmount(() => {
             <el-button v-if="viewingScanCandidate" size="small" :disabled="!!reviewOperation" @click="returnToPublicationDraft">查看发布条件</el-button>
             <ul v-if="extractionLimitHints(readerPendingScan).length"><li v-for="limit in extractionLimitHints(readerPendingScan)" :key="limit.code">{{ limit.text }}</li></ul>
           </div>
-          <p v-if="extractionCaps?.vision" class="extraction-hint">公式与图片模型：{{ extractionCaps.vision.enabled ? [extractionCaps.vision.profile, extractionCaps.vision.model].filter(Boolean).join(' / ') || '已启用' : extractionCaps.vision.reason || '未配置，原图仍保留' }}</p>
-          <p v-if="mediaJob && String(mediaJob.fileId) === String(reader.id)" class="extraction-hint" role="status">媒体任务：{{ extractionTaskLabel(mediaJob) }} · {{ mediaJob.done ?? 0 }} / {{ mediaJob.total ?? 0 }}<template v-if="mediaJob.error"> · {{ mediaJob.error }}</template></p>
-          <p v-if="mediaTaskError" class="task-error" role="alert">{{ mediaTaskError }} <el-button v-if="mediaJob" size="small" @click="resumeDocumentTask('media')">重新查询状态</el-button></p>
-          <el-button v-if="capsError" size="small" @click="loadExtractionCaps">重新检查识别方式</el-button>
+          <p v-if="extractionCaps?.vision && docKind !== 'epub'" class="extraction-hint">公式与图片模型：{{ extractionCaps.vision.enabled ? [extractionCaps.vision.profile, extractionCaps.vision.model].filter(Boolean).join(' / ') || '已启用' : extractionCaps.vision.reason || '未配置，原图仍保留' }}</p>
+          <p v-if="docKind !== 'epub' && mediaJob" class="extraction-hint" role="status">媒体任务：{{ extractionTaskLabel(mediaJob) }} · {{ mediaJob.done ?? 0 }} / {{ mediaJob.total ?? 0 }}<template v-if="mediaJob.error"> · {{ mediaJob.error }}</template></p>
+          <p v-if="docKind !== 'epub' && mediaTaskError" class="task-error" role="alert">{{ mediaTaskError }} <el-button v-if="mediaJob" size="small" @click="resumeDocumentTask('media')">重新查询状态</el-button></p>
+          <el-button v-if="capsError && docKind !== 'epub'" size="small" @click="loadExtractionCaps">重新检查识别方式</el-button>
           <div v-if="structureSupported && readerCleaningMethod === 'ocr' && readerCleaningBaseline === 'ocr'" class="document-task structure-task" :aria-busy="isStructuring(reader)">
             <div class="document-task-heading">
               <strong>高精度扫描</strong>
@@ -3089,47 +3811,52 @@ onBeforeUnmount(() => {
               </template>
             </details>
             <dl v-if="reportExtraction.report" class="extraction-metrics">
-              <div><dt>{{ viewingScanCandidate ? '清洗通过页' : '可用页' }}</dt><dd>{{ coveredPages(reportCoverage) == null ? '待核对' : `${NUM.format(coveredPages(reportCoverage))} / ${NUM.format(reportCoverage.totalPages)}` }}</dd></div>
-              <div v-if="reportCleaningMethod !== 'vision'"><dt>OCR 页</dt><dd>{{ reportExtraction.report.ocrPages ?? 0 }}</dd></div>
-              <div><dt>未通过页</dt><dd>{{ reportExtraction.report.rejectedPages ?? 0 }}</dd></div>
-              <div><dt>平均置信度</dt><dd>{{ confidenceLabel(reportExtraction.report.meanConfidence) }}</dd></div>
+              <div><dt>{{ docKind === 'epub' ? '可用章节' : viewingScanCandidate ? '清洗通过页' : '可用页' }}</dt><dd>{{ coveredPages(reportCoverage) == null ? '待核对' : `${NUM.format(coveredPages(reportCoverage))} / ${NUM.format(reportCoverage.totalPages)}` }}</dd></div>
+              <div v-if="reportCleaningMethod !== 'vision' && docKind !== 'epub'"><dt>OCR 页</dt><dd>{{ reportExtraction.report.ocrPages ?? 0 }}</dd></div>
+              <div><dt>{{ docKind === 'epub' ? '未通过章节' : '未通过页' }}</dt><dd>{{ reportExtraction.report.rejectedPages ?? 0 }}</dd></div>
+              <div v-if="docKind !== 'epub'"><dt>平均置信度</dt><dd>{{ confidenceLabel(reportExtraction.report.meanConfidence) }}</dd></div>
             </dl>
-            <div v-if="reportNeedsAttention || reportExtraction.report?.warnings?.length" class="extraction-diagnostics" :class="{ 'extraction-warnings': reportNeedsAttention }">
+            <div v-if="reportNeedsAttention || reportDiagnostics.warnings.length" class="extraction-diagnostics" :class="{ 'extraction-warnings': reportNeedsAttention }">
               <template v-if="reportNeedsAttention">
                 <strong>质量提示</strong>
                 <ul v-if="reportLimitHints.length"><li v-for="limit in reportLimitHints" :key="limit.code">{{ limit.text }}</li></ul>
                 <p v-if="extractionGuidance(reader, reportCoverage)">{{ extractionGuidance(reader, reportCoverage) }}<template v-if="readerCanContinue">已有可用正文和原文定位会保留。</template></p>
                 <p v-else>可查看待核对内容和未通过的页面。</p>
               </template>
-              <details v-if="reportExtraction.report?.warnings?.length" class="extraction-warning-details">
-                <summary>识别明细（{{ reportExtraction.report.warnings.length }}）</summary>
-                <ul><li v-for="(warning, index) in reportExtraction.report.warnings" :key="index">{{ warning }}</li></ul>
+              <details v-if="reportDiagnostics.warnings.length" class="extraction-warning-details">
+                <summary>识别明细（{{ reportDiagnostics.warnings.length }}）</summary>
+                <ul><li v-for="(warning, index) in reportDiagnostics.warnings" :key="index">{{ warning }}</li></ul>
               </details>
             </div>
+            <details v-if="reportDiagnostics.tablePages.length" :key="extractionReportMode" open
+              class="extraction-diagnostics extraction-table-review" :class="{ 'extraction-warnings': reportDiagnostics.pendingTablePages }">
+              <summary>表格核对页（{{ NUM.format(reportDiagnostics.tablePages.length) }}）</summary>
+              <p>{{ reportDiagnostics.pendingTablePages }} 页待核对 · {{ reportDiagnostics.tablePages.length - reportDiagnostics.pendingTablePages }} 页已核对。此处按原文页计数。</p>
+              <ul role="list">
+                <li v-for="item in reportDiagnostics.tablePages" :key="item.page">
+                  <span class="extraction-table-review-page"><span>第 {{ item.page }} 页</span><el-tag :type="item.type" size="small">{{ item.label }}</el-tag></span>
+                  <el-button size="small" :aria-label="`打开原文第 ${item.page} 页`" @click="openOriginalPage(item.page)">打开原文</el-button>
+                </li>
+              </ul>
+            </details>
             <div class="extraction-block-heading">
-              <h4>结构化内容块 <span>{{ extractionRows.length }}</span></h4>
+              <div class="extraction-block-title">
+                <h4>结构化内容块 <span>{{ extractionRows.length }}</span></h4>
+                <ImageReviewHelp v-if="readerTab === 'extraction'" :candidate="viewingScanCandidate"
+                  :has-formulas="hasReportFormulas"
+                  :has-formula-comparison="publicationFormulaRows.length > 0" :has-image-reviews="hasLocalImageReviews"
+                  :can-recognize="docKind === 'epub' && hasLocalImageReviews" />
+              </div>
               <div class="extraction-block-tools">
                 <el-button
-                  v-if="batchScope && hasPendingFormulaBlocks"
+                  v-if="batchScope && docKind !== 'epub' && hasPendingFormulaBlocks"
                   type="primary"
                   size="small"
                   :loading="batchAction?.action === 'cloud-formula-review'"
                   :disabled="!canStartCloudFormulaReview"
                   aria-describedby="file-cloud-formula-review-hint"
                   @click="controlBatchRecognition('cloud-formula-review')"
-                >云端核对公式</el-button>
-                <el-button
-                  v-if="batchScope && reviewExtractionRows.length"
-                  ref="batchToggle"
-                  type="primary"
-                  size="small"
-                  plain
-                  :disabled="!canStartBatch"
-                  :aria-expanded="batchPanelOpen"
-                  :aria-controls="batchPanelOpen ? 'file-batch-recognition-options' : undefined"
-                  :title="batchEligible ? undefined : '当前待核对内容没有可用于识别的原文裁图'"
-                  @click="toggleBatchOptions"
-                >批量重新识别</el-button>
+                >云端核对公式（整份报告）</el-button>
                 <el-radio-group v-model="blockFilter" size="small" :disabled="!!reviewOperation" aria-label="筛选内容块">
                   <el-radio-button value="indexed">{{ viewingScanCandidate ? '候选已通过' : '已收录' }} {{ indexedExtractionRows.length }}</el-radio-button>
                   <el-radio-button value="rejected">待核对 {{ pendingExtractionRows.length }}</el-radio-button>
@@ -3137,11 +3864,47 @@ onBeforeUnmount(() => {
                 </el-radio-group>
               </div>
             </div>
-            <p v-if="batchScope && hasPendingFormulaBlocks" id="file-cloud-formula-review-hint" class="extraction-hint">
+            <p v-if="batchScope && docKind !== 'epub' && hasPendingFormulaBlocks" id="file-cloud-formula-review-hint" class="extraction-hint">
               <template v-if="!cloudFormulaEligibleCount">待核对公式需要有可定位的原文裁图和完整的 LaTeX。</template>
               <template v-else-if="capsLoading">正在检查云端公式核对能力…</template>
               <template v-else-if="!cloudFormulaAvailable">{{ capsError || cloudFormulaCapability?.reason || '请在设置中为资料多模态识别配置支持图片输入的云端模型。' }}</template>
               <template v-else>将当前报告中最多 {{ cloudFormulaEligibleCount }} 条待核对公式的原文裁图和现有 LaTeX 发给 {{ cloudFormulaTarget }}，一致的公式会自动确认。</template>
+            </p>
+            <ExtractionResultFilters v-if="extractionRows.length || publicationFormulaRows.length" v-model="resultFilters"
+              :active="hasResultFilters" :invalid="invalidResultRange" :disabled="!!reviewOperation || !!batchAction" @clear="clearResultFilters" />
+            <div v-if="extractionRows.length || publicationFormulaRows.length" class="batch-recognition-panel" role="group" aria-label="筛选结果批量操作">
+              <div class="batch-recognition-actions">
+                <strong>匹配 {{ matchingExtractionRows.length }} 项</strong>
+                <span>全部分页合计 · 可重新识别 {{ filteredRecognizableRows.length }} 项 · 可确认 {{ bulkConfirmSelection && !bulkCheck ? '待核验' : (bulkCheck?.confirmable || 0) + ' 项' }}</span>
+                <el-button v-if="batchScope" ref="batchToggle" type="primary" size="small" plain
+                  :disabled="!canStartBatch" :aria-expanded="batchPanelOpen" :aria-controls="batchPanelOpen ? 'file-batch-recognition-options' : undefined"
+                  @click="toggleBatchOptions">批量重新识别</el-button>
+                <el-button type="primary" size="small" plain :disabled="!bulkConfirmReady" :loading="reviewOperation?.type === 'bulk-confirm'"
+                  @click="confirmFilteredResults">一键确认{{ bulkCheck?.confirmable ? '（' + bulkCheck.confirmable + ' 项）' : '' }}</el-button>
+                <template v-if="publicationFormulaRows.length && blockFilter !== 'indexed'">
+                  <el-button size="small" plain :disabled="!canRetainPublishedFormula || !filteredFormulaChoices.published.length"
+                    :loading="publicationRecoveryOperation?.choice === 'published'" @click="resolveFilteredFormulas('published')">批量沿用已发布公式（{{ filteredFormulaChoices.published.length }} 项）</el-button>
+                  <el-button size="small" plain :disabled="!canRetainPublishedFormula || !filteredFormulaChoices.candidate.length"
+                    :loading="publicationRecoveryOperation?.choice === 'candidate'" @click="resolveFilteredFormulas('candidate')">批量采用当前公式（{{ filteredFormulaChoices.candidate.length }} 项）</el-button>
+                </template>
+              </div>
+              <p v-if="bulkCheck?.recognized" class="extraction-hint">确认时将采纳 {{ bulkCheck.recognized }} 项新的识别结果。</p>
+              <details v-if="bulkCheck?.reasons.length" class="bulk-skips">
+                <summary>查看无法批量确认的原因</summary>
+                <ul><li v-for="item in bulkCheck.reasons" :key="item.reason">{{ item.reason }}（{{ item.count }} 项）</li></ul>
+              </details>
+              <p v-if="bulkCheckError || bulkFailure" class="batch-recognition-error" role="alert">
+                {{ bulkFailure || bulkCheckError }}
+                <el-button text size="small" :disabled="!!reviewOperation" @click="refreshBulkSelection">刷新范围</el-button>
+              </p>
+              <div v-if="bulkNotice" role="status">
+                已确认 {{ bulkNotice.confirmed }} 项，其中采纳新结果 {{ bulkNotice.recognized }} 项，跳过 {{ bulkNotice.skipped }} 项。
+                <ul v-if="bulkNotice.reasons.length"><li v-for="item in bulkNotice.reasons" :key="item.reason">{{ item.reason }}（{{ item.count }} 项）</li></ul>
+              </div>
+            </div>
+            <p v-if="publicationRecoveryError" class="batch-recognition-error" role="alert">
+              {{ publicationRecoveryError }}
+              <el-button v-if="publicationRecoveryReloadRequired" size="small" text @click="reloadPublicationRecovery">重新加载报告</el-button>
             </p>
             <div v-if="batchPanelOpen" id="file-batch-recognition-options" class="batch-recognition-panel">
               <label for="file-batch-recognition-method">批量识别方式</label>
@@ -3155,16 +3918,16 @@ onBeforeUnmount(() => {
                   :loading="capsLoading"
                   :disabled="!!batchAction"
                 >
-                  <el-option v-for="method in reviewRecognitionMethods" :key="method.value" :value="method.value"
+                  <el-option v-for="method in batchMethods" :key="method.value" :value="method.value"
                     :label="method.available || capsLoading ? method.label : method.label + '（不可用）'" :disabled="!method.available" />
                 </el-select>
                 <el-button type="primary" size="small" :loading="batchAction?.action === 'start'"
-                  :disabled="!canStartBatch || !batchMethodAvailable" @click="controlBatchRecognition('start')">开始批量识别</el-button>
+                  :disabled="!canStartBatch || !batchMethodAvailable" @click="controlBatchRecognition('start')">开始识别 {{ filteredRecognizableRows.length }} 项</el-button>
                 <el-button size="small" :disabled="!!batchAction" @click="cancelBatchOptions">取消</el-button>
               </div>
-              <p class="extraction-hint">识别当前报告中所有能裁出原文的待核对内容块。返回公式且两次 LaTeX 一致并通过校验时，会自动确认。其余新结果留待核对。</p>
-              <p v-if="batchMethod === 'deepseek_ocr'" class="extraction-hint">开始后会向所选 OCR 服务发送这些内容块的原文裁图。</p>
-              <p v-else-if="batchMethod === 'vision'" class="extraction-hint">若多模态模型档案配置的是远程服务，原文裁图会发送到该服务。</p>
+              <p class="extraction-hint">只识别当前筛选中有可用原图的待核对项，每项生成候选，确认后收录。</p>
+              <p v-if="batchMethod === 'deepseek_ocr' || batchMethod === 'vision'" class="extraction-hint">将逐项向所选{{ batchMethod === 'vision' ? '多模态模型' : 'OCR 服务' }}发送{{ docKind === 'epub' ? '内嵌原图' : '原文裁图' }}。远程服务可能按调用计费。</p>
+              <p v-else-if="batchMethod === 'ocr'" class="extraction-hint">{{ extractionCaps?.localEndpoint === true ? '将使用本地 OCR 逐项识别。' : '将图片逐项提交给已配置的文字 OCR 服务。' }}</p>
             </div>
             <section v-if="batchJob" ref="batchProgress" class="batch-recognition-panel" tabindex="-1"
               :aria-label="cloudFormulaJob ? '云端公式核对进度' : '批量识别进度'">
@@ -3177,7 +3940,7 @@ onBeforeUnmount(() => {
                 <span v-if="cloudFormulaJob && batchJob.held">待人工核对 {{ batchJob.held }} 块</span>
                 <span v-if="!cloudFormulaJob">生成待核对结果 {{ batchJob.ready }} 块</span>
                 <span v-if="batchJob.failed">{{ cloudFormulaJob ? '核对失败' : '识别失败' }} {{ batchJob.failed }} 块</span>
-                <span v-if="batchJob.skipped">{{ cloudFormulaJob ? '未提交核对' : '无可识别裁图' }} {{ batchJob.skipped }} 块</span>
+                <span v-if="batchJob.skipped">{{ cloudFormulaJob ? '未提交核对' : '已跳过' }} {{ batchJob.skipped }} 块</span>
                 <el-button v-if="batchActive && batchJob.status !== 'finalizing'" size="small" :loading="batchAction?.action === 'stop'"
                   :disabled="!batchCanStop" @click="controlBatchRecognition('stop')">{{ cloudFormulaJob ? '停止公式核对' : '停止批量识别' }}</el-button>
               </div>
@@ -3196,19 +3959,6 @@ onBeforeUnmount(() => {
             <p v-if="pendingExtractionRows.length && blockFilter !== 'rejected'" class="extraction-hint">
               <el-button size="small" text @click="showExtractionReview()">查看待核对内容</el-button>
             </p>
-            <div v-if="publicationFormulaRows.length && blockFilter === 'rejected'" class="batch-recognition-panel">
-              <div class="batch-recognition-actions">
-                <strong>公式保留核对 {{ publicationFormulaRows.length }} 项</strong>
-                <el-button v-if="bulkPublicationFormulaCount" type="primary" size="small" plain
-                  :disabled="!canRetainPublishedFormula" :loading="!!publicationRecoveryOperation && !publicationRecoveryOperation.formula"
-                  @click="retainPublishedFormula()">批量沿用可恢复公式（{{ bulkPublicationFormulaCount }}）</el-button>
-              </div>
-              <p class="extraction-hint">对照原文选择保留结果。当前代码已包含的公式标记可合并确认。处理结果会保存到待发布稿。</p>
-            </div>
-            <p v-if="publicationRecoveryError" class="batch-recognition-error" role="alert">
-              {{ publicationRecoveryError }}
-              <el-button v-if="publicationRecoveryReloadRequired" size="small" text @click="reloadPublicationRecovery">重新加载报告</el-button>
-            </p>
             <p v-if="reviewReloadRequired" class="extraction-hint" role="status">
               核对结果已保存。重新加载报告后可继续核对。
               <el-button size="small" text @click="reloadReviewReport()">重新加载报告</el-button>
@@ -3219,32 +3969,38 @@ onBeforeUnmount(() => {
                   <div class="extraction-block-meta">
                     <strong>第 {{ block.page }} 页</strong>
                     <el-tag size="small" type="warning">{{ block.publicationFormula.coveringContent ? '已包含在代码中' : '未保留的公式' }}</el-tag>
+                    <span>{{ block.publicationFormula.confidenceSource === 'candidate' ? '当前识别置信度' : block.publicationFormula.confidenceSource === 'published' ? '已发布置信度' : '置信度' }} {{ confidenceLabel(block.publicationFormula.confidence) }}</span>
                   </div>
                   <PublicationFormulaReview
                     :formula="block.publicationFormula"
                     :formula-crop-url="publicationFormulaCropUrl(block.publicationFormula)"
                     :load-formula-crop="fileApi.formulaCrop"
                     :preview-draft="fileApi.previewExtractionReview"
-                    :evidence-key="`${publicationFormulaReview.candidateSourceRevision}:${publicationFormulaReview.publishedArtifactRevision}`"
-                    :review-key="`${publicationFormulaReview.candidateArtifactRevision}:${publicationFormulaReview.publishedArtifactRevision}`"
+                    :evidence-key="publicationEvidenceKey(block.publicationFormula)"
+                    :manual-crop-revision="manualCropRevisions.get(publicationCropKey(block.publicationFormula)) || ''"
+                    :review-key="`${publicationFormulaReview.candidateArtifactRevision}:${publicationEvidenceKey(block.publicationFormula)}`"
                     :can-open-source="canOpenReviewSource"
-                    :recognize-formula="block.publicationFormula.canRecognize ? method => recognizePublicationFormula(block.publicationFormula, method) : null"
+                    :can-adjust-crop="!!publicationCropBlock(block.publicationFormula)"
+                    :can-open-markdown="!!block.publicationFormula.blockId && isReviewRevision(publicationFormulaReview?.publishedArtifactRevision) && reviewHasRevision"
+                    :recognize-formula="publicationCanRecognize(block.publicationFormula) ? method => recognizePublicationFormula(block.publicationFormula, method) : null"
                     :recognition-methods="reviewRecognitionMethods"
                     :recognition-methods-loading="capsLoading"
                     :saving="publicationRecoveryOperation?.formula === block.publicationFormula"
                     :disabled="!canRetainPublishedFormula"
                     @open-source="openPublishedFormulaSource(block.publicationFormula)"
+                    @open-markdown="openPublishedFormulaMarkdown(block.publicationFormula)"
                     @choose-published="resolvePublicationFormula(block.publicationFormula, 'published')"
                     @choose-candidate="resolvePublicationFormula(block.publicationFormula, 'candidate')"
                     @choose-content="resolvePublicationFormula(block.publicationFormula, 'content')"
                     @keep-both="retainPublishedFormula(block.publicationFormula)"
                     @exclude="resolvePublicationFormula(block.publicationFormula, 'exclude')"
+                    @confirm-code="resolvePublicationFormula(block.publicationFormula, 'code', $event)"
                     @confirm-recognition="resolvePublicationFormula(block.publicationFormula, 'recognized', $event)"
                   />
                 </template>
                 <template v-else>
                 <div class="extraction-block-meta">
-                  <strong>第 {{ block.page }} 页</strong>
+                  <strong>第 {{ block.page }} {{ docKind === 'epub' ? '节' : '页' }}</strong>
                   <span>{{ cleaningSourceLabel(block.method, reportOcrLabel) }}</span>
                   <span>{{ extractionBlockTypeLabel(block.type) }}</span>
                   <span v-if="!block.originalImageOnly && extractionMediaLabel(block)">{{ extractionMediaLabel(block) }}</span>
@@ -3257,7 +4013,7 @@ onBeforeUnmount(() => {
                   <el-tag v-else size="small" type="success">{{ viewingScanCandidate ? '候选已通过' : '已收录' }}</el-tag>
                   <span>置信度 {{ confidenceLabel(block.confidence) }}</span>
                 </div>
-                <p v-if="block.rejected && !block.originalImageOnly" class="extraction-hint">{{ block.quality !== 'deepseek_ocr_truncated' && block.latexStatus === 'needs_review' ? '公式转写待核对' : extractionQualityLabel(block.quality) }}，不参与检索。</p>
+                <p v-if="!block.localImageScanReview && block.rejected && !block.originalImageOnly" class="extraction-hint">{{ block.quality !== 'deepseek_ocr_truncated' && block.latexStatus === 'needs_review' ? '公式转写待核对' : extractionQualityLabel(block.quality) }}，不参与检索。</p>
                 <ExtractionBlockReview
                   v-if="block.needsReview"
                   :block="block"
@@ -3268,12 +4024,14 @@ onBeforeUnmount(() => {
                   :evidence-key="visibleReviewEvidence.get(block.key)?.key"
                   :manual-crop-revision="visibleReviewEvidence.get(block.key)?.cropRevision"
                   :can-open-source="canOpenReviewSource"
+                  :can-adjust-crop="reviewHasRevision && canSelectFormulaCrop(block)"
+                  :can-open-markdown="canOpenReviewMarkdown && !!block.id"
                   :keep-original="visibleReviewEvidence.get(block.key)?.keepOriginal"
                   :insert-image-url="visibleReviewEvidence.get(block.key)?.insertImageUrl"
                   :preview-draft="fileApi.previewExtractionReview"
                   :recognize-block="visibleReviewEvidence.get(block.key)?.recognitionKey ? method => recognizeExtractionItem(block, method) : null"
                   :recognition-key="visibleReviewEvidence.get(block.key)?.recognitionKey"
-                  :recognition-methods="reviewRecognitionMethods"
+                  :recognition-methods="block.localImageScanReview ? imageRecognitionMethods : reviewRecognitionMethods"
                   :recognition-methods-loading="capsLoading"
                   :cloud-formula-target="cloudFormulaAvailable && cloudFormulaReviewableBlock(block) ? cloudFormulaTarget : ''"
                   :cloud-review-disabled="!batchStartAvailable"
@@ -3285,6 +4043,7 @@ onBeforeUnmount(() => {
                   :locked-message="reviewLockMessage(block)"
                   :error="reviewFailure?.key === block.key ? reviewFailure.message : ''"
                   @open-source="openReviewSource(block)"
+                  @open-markdown="openReviewMarkdown(block)"
                   @formula-crop-verified="recordVerifiedFormulaCrop(block)"
                   @cloud-review="controlBatchRecognition('cloud-formula-review', block)"
                   @confirm="reviewExtractionItem(block, 'confirm', $event)"
@@ -3295,13 +4054,13 @@ onBeforeUnmount(() => {
                 <template v-else>
                   <p v-if="block.text || !block.originalImageOnly" class="extraction-block-text">{{ block.text || '（无可展示文字）' }}</p>
                   <details v-if="block.rawText && block.cleanText && block.rawText !== block.cleanText"><summary>查看原始识别文字</summary><p class="extraction-block-text">{{ block.rawText }}</p></details>
-                  <el-button v-if="['pdf', 'image'].includes(docKind)" size="small" plain type="primary" @click="openExtractionBlock(block)">{{ block.rect ? '查看原文区域' : '查看原文页' }}</el-button>
+                  <el-button v-if="['pdf', 'image', 'epub'].includes(docKind)" size="small" plain type="primary" @click="openReviewSource(block)">{{ reviewHasRevision && canSelectFormulaCrop(block) ? '打开原文并调整截图' : docKind === 'epub' ? '查看原文章节' : block.rect ? '查看原文区域' : '查看原文页' }}</el-button>
                   <el-button v-if="block.type === 'formula' && !viewingScanCandidate" size="small" @click="reviewExtractionBlock(block)">核对 / 识别公式</el-button>
                 </template>
                 </template>
               </li>
             </ol>
-            <p v-else class="extraction-hint">{{ blockFilter === 'rejected' ? '没有需要核对的内容。' : extractionRows.length ? '这个筛选下没有内容块。' : '报告中没有结构化内容块，可重新清洗后查看。' }}</p>
+            <p v-else class="extraction-hint">{{ hasResultFilters ? '当前筛选下没有匹配的结果。' : blockFilter === 'rejected' ? '没有需要核对的内容。' : extractionRows.length ? '这个筛选下没有内容块。' : '报告中没有结构化内容块，可重新清洗后查看。' }}</p>
             <el-pagination v-if="matchingExtractionRows.length > 20" :current-page="blockPage" :page-size="20" :total="matchingExtractionRows.length" :pager-count="5" :disabled="!!reviewOperation" layout="prev, pager, next" small aria-label="内容块分页" @update:current-page="changeExtractionPage" />
           </template>
         </section>
@@ -3363,15 +4122,14 @@ onBeforeUnmount(() => {
 }
 /* Keep the final table controls scrollable above the floating agent button. */
 .page.file-library { min-width: 0; padding-bottom: 96px; }
-.library-header { justify-content: space-between; gap: var(--space-md); margin-bottom: var(--space-lg); }
-.library-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-sm) var(--space-md); min-width: 0; }
+.library-header { gap: var(--space-sm) var(--space-md); margin-bottom: var(--space-md); }
+.library-heading { display: flex; align-items: baseline; flex: 1 1 320px; flex-wrap: wrap; gap: var(--space-xs) var(--space-md); min-width: 0; }
 .library-heading .page-h2 { font-size: var(--font-title); line-height: var(--lh-title); }
 .library-heading .tip { font-size: var(--font-caption); line-height: var(--lh-caption); color: var(--app-text-3); }
-.library-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); max-width: 100%; min-width: 0; }
-.upload-category { width: var(--control-w); max-width: 100%; }
+.library-header-actions { display: flex; align-items: center; flex-wrap: wrap; flex: 0 0 auto; gap: var(--space-sm); width: max-content; max-width: 100%; margin-inline-start: auto; }
+.upload-category { flex: 0 0 var(--control-w); width: var(--control-w); max-width: 100%; }
 .library-header-actions :deep(.el-button), .collection-filters :deep(.el-button) { height: var(--control-h); margin-left: 0; font-size: var(--font-body); }
-.library-header-actions > .el-button { width: var(--control-w); max-width: 100%; }
-.library-header-actions > .el-button:first-child { width: auto; min-width: min(100%, var(--control-w)); }
+.library-header-actions > .el-button { flex: 0 0 auto; }
 .collection-filters > .el-button { width: var(--control-w); max-width: 100%; }
 .library-header-actions :deep(.el-select__wrapper), .collection-filters :deep(.el-select__wrapper) { min-height: var(--control-h); font-size: var(--font-body); }
 .collection-filters :deep(.el-input) { --el-component-size: var(--control-h); font-size: var(--font-body); }
@@ -3452,8 +4210,12 @@ onBeforeUnmount(() => {
 .formula-crop-status .task-error { color: var(--el-color-danger); }
 .extraction-panel { overflow: auto; padding: 16px; color: var(--app-text-1); background: var(--app-bg); border: 1px solid var(--app-border); border-radius: var(--radius); }
 .extraction-heading, .extraction-block-heading { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+.extraction-title-line, .epub-cleaning-summary { display: flex; flex-wrap: wrap; align-items: center; }
+.extraction-title-line { gap: 6px 10px; }
+.epub-cleaning-summary { min-width: 0; gap: 4px 8px; font-size: 12.5px; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--app-text-2); }
 .extraction-heading h3, .extraction-block-heading h4 { margin: 0; font-size: 16px; }
 .extraction-heading p, .extraction-hint { margin: 6px 0 12px; font-size: 12.5px; line-height: 1.7; color: var(--app-text-2); overflow-wrap: anywhere; }
+.extraction-block-title { display: flex; align-items: center; gap: 4px; }
 .extraction-status-row, .extraction-block-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--app-text-2); }
 .extraction-panel :deep(.el-tag) { color: var(--app-text-1); }
 .extraction-panel :deep(.el-button--primary.is-plain) { color: var(--app-brand-deep); }
@@ -3467,6 +4229,11 @@ onBeforeUnmount(() => {
 .extraction-diagnostics ul { margin: 6px 0 0; padding-left: 20px; }
 .extraction-warnings .extraction-warning-details { margin-top: 8px; }
 .extraction-warning-details summary { cursor: pointer; width: fit-content; }
+.extraction-table-review summary { cursor: pointer; width: fit-content; font-weight: 600; }
+.extraction-table-review p { margin: 6px 0 0; }
+.extraction-table-review ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 6px 14px; }
+.extraction-table-review li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 4px 8px; border: 1px solid var(--app-border); border-radius: var(--radius); background: var(--app-card); }
+.extraction-table-review-page { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 :global(.extraction-tooltip) { max-width: min(24rem, calc(100vw - 2rem)); white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
 .extraction-block-heading { align-items: center; margin-top: 24px; }
 .extraction-block-heading h4 { font-size: 14px; }
@@ -3490,13 +4257,17 @@ onBeforeUnmount(() => {
 .reader-fallback { padding: 24px; color: var(--app-text-2); }
 .reader-text-wrap { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .reader-text-wrap :deep(.doc-view) { flex: 1 1 auto; height: auto; min-height: 0; }
-.migration-scope { margin: -8px 0 16px; color: var(--app-text-2); font-size: 12px; line-height: 1.7; }
+.migration-targets { margin-bottom: var(--space-md); }
+.migration-targets summary { cursor: pointer; color: var(--app-brand-deep); }
+.migration-targets ul { max-height: 9rem; overflow: auto; margin: var(--space-xs) 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .document-tasks { display: grid; gap: 10px; margin-bottom: 16px; min-width: 0; }
 .document-task { min-width: 0; padding: 12px; border: 1px solid var(--app-border); border-radius: var(--radius); background: var(--app-card); font-size: 12px; overflow-wrap: anywhere; }
 .document-task p { margin: 6px 0; }
 .document-task-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; color: var(--app-text-1); }
 .document-task-heading span { color: var(--app-brand-deep); }
 .document-task-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.document-task-dismiss { width: 28px; height: 28px; margin-left: 0; }
+.document-task-dismiss:focus-visible { outline: 2px solid var(--app-brand-deep); outline-offset: 2px; }
 .document-task summary { cursor: pointer; color: var(--app-brand-deep); margin-top: 8px; }
 .document-task ul { margin: 6px 0 0; padding-left: 18px; }
 .cleaning-method { margin-bottom: var(--space-md); }
@@ -3592,6 +4363,9 @@ onBeforeUnmount(() => {
 .structured-markdown :deep(.structured-page-marker) { margin: 2em 0 1em; padding-top: .8em; border-top: 1px solid var(--app-border); font-size: 12px; font-weight: 500; color: var(--app-text-2); }
 .structured-markdown :deep(.structured-page-button) { border: 0; padding: 3px 0; background: transparent; color: var(--app-brand-deep); font: inherit; text-align: left; cursor: pointer; }
 .structured-markdown :deep(.structured-page-button:focus-visible) { outline: 2px solid var(--app-brand); outline-offset: 3px; }
+.structured-markdown :deep(.structured-code-actions) { display: flex; flex-wrap: wrap; gap: 0 var(--space-md); align-items: center; font-size: var(--font-caption); }
+.structured-markdown :deep(.structured-code-actions button:last-child) { margin-inline-start: auto; }
+.structured-markdown :deep(.structured-continued-code > pre) { margin-top: var(--space-xs); }
 .structured-markdown :deep(a) { color: var(--app-brand-deep); text-decoration: underline; }
 .structured-markdown :deep(pre) { overflow: auto; padding: 12px; background: var(--app-bg); white-space: pre; border-radius: 6px; }
 .structured-markdown :deep(code) { font: 0.9em/1.7 ui-monospace, Consolas, monospace; }
@@ -3614,9 +4388,7 @@ onBeforeUnmount(() => {
   .structured-md-content { padding: 14px; }
 }
 .structured-block-review { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.structured-translation.narrow { overflow: auto; }
-.structured-translation.narrow :deep(.reader-original) { flex: 0 0 max(400px, 70dvh); }
-.structured-translation.narrow :deep(.translation-panel) { flex: 0 0 280px; }
+.structured-translation.narrow :deep(.translation-panel) { flex-basis: min(32%, 260px); }
 .structured-md-content:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -3px; }
 .reader-text-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 8px 8px; }
 .reader-paras { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 24px 0 40px; background: var(--app-bg); border: 1px solid var(--app-border-weak); border-radius: 10px; }
@@ -3629,7 +4401,6 @@ onBeforeUnmount(() => {
 @media (max-width: 800px) {
   .file-library { padding: var(--space-md); }
   .library-heading { flex-direction: column; align-items: flex-start; gap: var(--space-xs); }
-  .library-header-actions { margin-left: auto; }
   .collection-title { flex-basis: 100%; }
   .collection-filters { flex: 1 1 100%; flex-wrap: wrap; }
   .library-content :deep(.el-card__body) { padding: var(--space-sm); }
@@ -3648,10 +4419,8 @@ onBeforeUnmount(() => {
   .extraction-panel { padding: 10px; }
   .extraction-heading > div { flex: 1 1 100%; }
   .extraction-metrics { gap: 6px; }
-  .library-header { gap: var(--space-md); }
-  .library-header-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
-  .library-header-actions > .el-button:first-child { grid-column: 1 / -1; width: 100%; min-width: 0; }
-  .upload-category, .library-header-actions > .el-button:not(:first-child) { width: 100%; min-width: 0; }
+  .library-header-actions { width: 100%; margin-inline-start: 0; }
+  .upload-category { flex-grow: 1; }
   .selection-actions { flex-wrap: wrap; }
 }
 @container file-collection (max-width: 760px) {

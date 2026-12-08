@@ -30,6 +30,16 @@ class DocumentCodeFromFormulaTest {
     }
 
     @Test
+    void acceptsStrongLiteralPythonWithoutReconstructingLossyLatex() {
+        String assignment = "  value = pattern.sub(r\"\\d+\", \" \", value).strip()";
+        assertSnippet(assignment, "\\mathrm{corrupted}", assignment, "python");
+        assertSnippet(null, "if low == high:", "if low == high:", "python");
+        assertNull(DocumentCodeFromFormula.detect("if low = high:", null));
+        assertNull(DocumentCodeFromFormula.detect("value = f(x)", null));
+        assertNull(DocumentCodeFromFormula.detect(null, "\\texttt{if low == high:}"));
+    }
+
+    @Test
     void keepsMathAndAmbiguousOrDamagedTranscriptionReviewable() {
         for (String latex : List.of("x=1;", "f(x);", "f(x)=x+1", "\\cos x=0;", "<x>", "\\langle x \\rangle",
                 "P(A\\mid B)=\\frac{1}{2}", "\\{x \\mid x>0\\}", "<?\\mathrm{x m l}\\quad\\mathrm{version}=1.0?",

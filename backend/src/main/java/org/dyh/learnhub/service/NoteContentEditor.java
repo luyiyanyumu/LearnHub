@@ -40,6 +40,10 @@ public class NoteContentEditor {
     }
 
     public Edit apply(String original, NoteEditRequest request) {
+        return apply(original, request, Integer.MAX_VALUE);
+    }
+
+    Edit apply(String original, NoteEditRequest request, int maxChars) {
         String content = Objects.requireNonNullElse(original, "");
         if (request == null || request.expectedHash() == null || !hash(content).equals(request.expectedHash())) {
             throw new IllegalArgumentException("笔记正文已变化，请重新读取笔记并生成改动预览（本次未修改）");
@@ -47,11 +51,13 @@ public class NoteContentEditor {
         if (request.operations() == null || request.operations().isEmpty() || request.operations().size() > 50) {
             throw new IllegalArgumentException("operations 必须包含 1～50 项改动");
         }
+        checkSize(content.length(), maxChars);
         List<Change> changes = new ArrayList<>();
         for (var op : request.operations()) {
             if (op == null || op.action() == null) throw new IllegalArgumentException("缺少 action");
             if (op.action().equals("insert_toc")) {
                 String after = insertToc(content, op);
+                checkSize(after.length(), maxChars);
                 changes.add(change(op.action(), "生成目录", 1, content, after));
                 content = after;
                 continue;
@@ -85,9 +91,11 @@ public class NoteContentEditor {
                     // 同种 mark 在块编辑器中只有一个实例；把祖先字体样式合并，避免改单字字号时丢掉颜色。
                     next = withInheritedFont(replacement, fonts, r);
                 }
+                checkSize((long) patched.length() + r.from() - cursor + next.length(), maxChars);
                 patched.append(before, cursor, r.from()).append(next);
                 cursor = r.to();
             }
+            checkSize((long) patched.length() + before.length() - cursor, maxChars);
             content = patched.append(before, cursor, before.length()).toString();
             String label = switch (op.action()) {
                 case "delete" -> "删除文字";
@@ -111,6 +119,10 @@ public class NoteContentEditor {
             changes.add(change(op.action(), label, targets.size(), before, content));
         }
         return new Edit(content, List.copyOf(changes));
+    }
+
+    private static void checkSize(long length, int maxChars) {
+        if (length > maxChars) throw new IllegalArgumentException("笔记批量修改后的长度超过处理上限");
     }
 
     /** Explicit generated blocks get paragraph boundaries; ordinary precise edits remain byte-for-byte. */

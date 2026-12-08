@@ -11,15 +11,19 @@ const renderer = vue.createRenderer({ createElement: () => ({}), createText: () 
   insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {}, parentNode: () => null, nextSibling: () => null })
 
 function reader(sectionCount, options = {}) {
-  const rendered = [], pageChanges = [], focused = [], positions = []
+  const rendered = [], targeted = [], pageChanges = [], focused = [], positions = []
   const document = { activeElement: null, getSelection: () => null, removeEventListener() {} }
   const component = makeComponent(vue)
   component.render = () => null
-  const key = vue.ref('initial')
+  const key = vue.shallowRef(options.contentKey ?? 'initial')
   const active = vue.ref(true)
   const initialPosition = vue.shallowRef(options.initialPosition)
   const app = renderer.createApp({ render: () => vue.h(component, {
-    sectionCount, contentKey: key.value, renderSection: index => { rendered.push(index); return { html: String(index) } },
+    sectionCount, contentKey: key.value, renderSection: (index, location) => {
+      rendered.push(index)
+      if (location) targeted.push([index, location])
+      return { html: String(index) }
+    },
     active: active.value, rememberPosition: !!options.rememberPosition, initialPosition: initialPosition.value,
     onVisibleSection: index => pageChanges.push(index),
     onReadingPosition: position => positions.push(position),
@@ -39,21 +43,42 @@ function reader(sectionCount, options = {}) {
     },
     set scrollTop(position) { scrollTop = Math.max(0, Math.min(position, this.scrollHeight - this.clientHeight)) },
   }
-  const sections = () => {
+  function sectionTop(index) {
     let top = -scroller.scrollTop
+    for (const row of state.rows) {
+      if (row.index === index) return top
+      top += rowHeight(row)
+    }
+    return top
+  }
+  const sections = () => {
     return state.rows.flatMap(row => {
-      const at = top
       const height = rowHeight(row)
-      top += height
       if (row.index == null) return []
       const node = { nodeType: 1, dataset: { mdScrollSection: String(row.index) }, closest() { return this },
-        getBoundingClientRect: () => ({ top: at, bottom: at + height, height }),
-        querySelectorAll: selector => selector === 'button[data-source-page]' && options.ordinaryMarkdown ? []
-          : Array.from({ length: 8 }, (_, page) => ({
-          id: `source-page-${row.index * 8 + page + 1}`, dataset: { sourcePage: String(row.index * 8 + page + 1) },
-          getBoundingClientRect: () => ({ top: at + page * height / 8 }),
-          focus: () => { document.activeElement = node; focused.push(row.index) },
-        })) }
+        getBoundingClientRect: () => ({ top: sectionTop(row.index), bottom: sectionTop(row.index) + height, height }),
+        contains: target => target.sectionIndex === row.index,
+        querySelectorAll: selector => {
+          const button = (dataset, offset, id) => ({
+            id, dataset, sectionIndex: row.index,
+            getBoundingClientRect: () => ({ top: sectionTop(row.index) + offset() }),
+            focus: () => { document.activeElement = node; focused.push(row.index) },
+            setAttribute() {}, removeAttribute() {},
+          })
+          if (selector === 'button[data-review-block]' || selector === 'button[data-code-source-block]') {
+            const field = selector.includes('review-block') ? 'reviewBlock' : 'codeSourceBlock'
+            return (options.buttons || []).filter(item => item.sectionIndex === row.index && field in item.dataset)
+              .map(item => button(item.dataset, item.offset))
+          }
+          if (selector === '[data-md-range-block]') return (options.ranges || []).filter(item => item.sectionIndex === row.index)
+            .map(item => ({ dataset: item.dataset, nextElementSibling: button({}, item.offset) }))
+          if (options.ordinaryMarkdown) return []
+          return Array.from({ length: 8 }, (_, i) => {
+            const page = row.index * 8 + i + 1
+            return button({ sourcePage: String(page), sourceRevision: key.value?.sourceSha256 },
+              () => i * sectionHeight(row.index) / 8, `source-page-${page}`)
+          })
+        } }
       return [node]
     })
   }
@@ -61,8 +86,8 @@ function reader(sectionCount, options = {}) {
   state.track = vue.markRaw({ querySelectorAll: sections, contains: node => sections().some(item => item.dataset.mdScrollSection === node.dataset.mdScrollSection),
     querySelector: selector => sections().find(item => selector.includes(`"${item.dataset.mdScrollSection}"`)),
     getBoundingClientRect: () => ({ top: -scroller.scrollTop }) })
-  return { state, rendered, pageChanges, focused, positions, document, scroller, sections, key, active, initialPosition,
-    jump: exposed.jumpToSection, capture: exposed.captureReadingPosition, close: () => app.unmount() }
+  return { state, rendered, targeted, pageChanges, focused, positions, document, scroller, sections, key, active, initialPosition,
+    jump: exposed.jumpToSection, review: exposed.jumpToReviewBlock, capture: exposed.captureReadingPosition, close: () => app.unmount() }
 }
 
 test('the whole document is scrollable from the first paint and only the visible window renders', async () => {
@@ -186,5 +211,106 @@ test('ordinary Markdown keeps its section offset even when a heading resembles a
     await h.state.updateViewport()
     assert.equal(h.scroller.scrollTop, 377)
     assert.deepEqual(h.capture(), { ...saved, anchorId: null })
+  } finally { h.close() }
+})
+
+test('a cold bookmark survives image reflow in the preceding section until the reader scrolls', async () => {
+  let precedingHeight = 35006
+  const saved = { sectionIndex: 7, anchorId: 'source-page-57', offset: 180 }
+  const h = reader(18, { rememberPosition: true, initialPosition: saved,
+    sectionHeight: index => index === 6 ? precedingHeight : 9000 })
+  const anchorOffset = () => {
+    const section = h.sections().find(node => node.dataset.mdScrollSection === '7')
+    return -section.querySelectorAll('button[data-source-page]')[0].getBoundingClientRect().top
+  }
+  try {
+    await h.state.updateViewport()
+    assert.equal(anchorOffset(), 180)
+    const initialTop = h.scroller.scrollTop
+    // Six lazy images in the previous section settle after the first paint.
+    precedingHeight += 1218
+    assert.equal(anchorOffset(), -1038)
+    assert.deepEqual(h.capture(), saved) // pagehide can arrive before ResizeObserver runs
+    await h.state.updateViewport()
+    assert.equal(anchorOffset(), 180)
+    assert.equal(h.scroller.scrollTop, initialTop + 1218)
+    assert.deepEqual(h.positions, [saved])
+    h.state.releaseRestore()
+    h.scroller.scrollTop += 90
+    await h.state.updateViewport()
+    assert.equal(anchorOffset(), 270)
+    assert.deepEqual(h.capture(), { ...saved, offset: 270 })
+  } finally { h.close() }
+})
+
+const reviewLocation = { sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64), page: 321, blockId: 'figure-"b"-scan' }
+const reviewArtifact = { sourceSha256: reviewLocation.sourceRevision, artifactRevision: reviewLocation.artifactRevision,
+  pages: [{ page: 321, blocks: [{ id: reviewLocation.blockId, type: 'para' }] }] }
+const reviewButton = { reviewBlock: reviewLocation.blockId, reviewPage: '321', sourceRevision: reviewLocation.sourceRevision }
+
+test('a far exact review location overrides the old bookmark and follows its figure when images above it load', async () => {
+  let figureOffset = 421
+  const saved = { sectionIndex: 7, anchorId: 'source-page-57', offset: 35 }
+  const h = reader(54, { contentKey: reviewArtifact, rememberPosition: true, initialPosition: saved, buttons: [
+    { sectionIndex: 40, dataset: { ...reviewButton, reviewPage: '320' }, offset: () => 25 },
+    { sectionIndex: 40, dataset: { ...reviewButton, sourceRevision: 'c'.repeat(64) }, offset: () => 55 },
+    { sectionIndex: 40, dataset: reviewButton, offset: () => figureOffset },
+  ] })
+  try {
+    const restoring = h.state.updateViewport()
+    assert.equal(await h.review(40, reviewLocation), 'block')
+    await restoring
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + 421)
+    assert.deepEqual(h.focused, [40])
+    assert.ok(h.rendered.every(index => index >= 6 && index <= 8 || index >= 39 && index <= 41))
+    figureOffset += 330
+    await h.state.updateViewport()
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + 751)
+    assert.deepEqual(h.capture(), { sectionIndex: 40, anchorId: 'source-page-326', offset: 1 })
+    h.state.releaseRestore()
+    figureOffset += 60
+    await h.state.updateViewport()
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + 751)
+  } finally { h.close() }
+})
+
+test('an ambiguous or missing block falls back only to its own unique source page in the selected version', async () => {
+  const buttons = [310, 670].map(y => ({ sectionIndex: 40, dataset: reviewButton, offset: () => y }))
+  const h = reader(54, { contentKey: reviewArtifact, buttons })
+  try {
+    assert.equal(await h.review(40, { ...reviewLocation, artifactRevision: 'x' }), false)
+    assert.equal(await h.review(40, { ...reviewLocation, sourceRevision: 'y' }), false)
+    assert.ok(h.rendered.every(index => index === 0))
+    assert.equal(await h.review(40, reviewLocation), 'page')
+    assert.equal(h.scroller.scrollTop, 40 * 1200)
+    assert.equal(await h.review(41, reviewLocation), false)
+    const pending = h.review(40, reviewLocation)
+    h.key.value = { ...reviewArtifact, artifactRevision: 'c'.repeat(64) }
+    assert.equal(await pending, false)
+    await vue.nextTick()
+    assert.deepEqual(h.focused, [40])
+  } finally { h.close() }
+})
+
+test('a code continuation uses the exact linked source part even when its merged fence is in a different section', async () => {
+  const source = { ...reviewArtifact, pages: [{ page: 321, blocks: [{ id: reviewLocation.blockId, type: 'code' }] }] }
+  const dataset = { codeSourceBlock: reviewLocation.blockId, codeSourcePage: '321', sourceRevision: reviewLocation.sourceRevision }
+  const h = reader(54, { contentKey: source, buttons: [{ sectionIndex: 39, dataset, offset: () => 430 }] })
+  try {
+    assert.equal(await h.review(39, reviewLocation), 'block')
+    assert.equal(h.scroller.scrollTop, 39 * 1200 + 430)
+  } finally { h.close() }
+})
+
+test('whole-document Markdown uses the visible element after its verified range marker without a review button', async () => {
+  const location = { ...reviewLocation, page: 1 }
+  const artifact = { ...reviewArtifact, pages: [{ page: 1, blocks: [{ id: location.blockId, type: 'formula' }] }] }
+  const dataset = { mdRangeBlock: location.blockId, mdRangePage: '1', sourceRevision: location.sourceRevision }
+  const h = reader(1, { contentKey: artifact, ranges: [{ sectionIndex: 0, dataset, offset: () => 426 }] })
+  try {
+    assert.equal(await h.review(0, location), 'block')
+    assert.equal(h.scroller.scrollTop, 426)
+    assert.deepEqual(h.targeted, [[0, location]])
+    assert.deepEqual(h.focused, [0])
   } finally { h.close() }
 })

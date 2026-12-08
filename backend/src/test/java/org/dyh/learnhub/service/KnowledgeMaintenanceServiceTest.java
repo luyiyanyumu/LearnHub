@@ -1,6 +1,7 @@
 package org.dyh.learnhub.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.dyh.learnhub.ai.DeepSeekClient.StreamingHttpException;
 import org.dyh.learnhub.common.KnowledgeChangedEvent;
 import org.dyh.learnhub.entity.AppSetting;
 import org.dyh.learnhub.mapper.AppSettingMapper;
@@ -15,6 +16,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+import static org.dyh.learnhub.service.KnowledgeMaintenanceService.StepProgress;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -31,7 +35,7 @@ class KnowledgeMaintenanceServiceTest {
 
     @BeforeEach void setup() throws Exception {
         when(operations.fingerprint()).thenAnswer(call -> fingerprint.get());
-        when(operations.execute(anyString())).thenReturn(new KnowledgeMaintenanceService.StepResult(true, "合成阶段已完成"));
+        when(operations.execute(anyString(), any())).thenReturn(new KnowledgeMaintenanceService.StepResult(true, "合成阶段已完成"));
         maintenance = new KnowledgeMaintenanceService(operations, store, now::get);
     }
 
@@ -51,14 +55,14 @@ class KnowledgeMaintenanceServiceTest {
 
     @Test void applicationReadyStartsBackgroundWorkWithoutAnyPageOrStatusRead() throws Exception {
         CountDownLatch finished = new CountDownLatch(ORDER.size());
-        when(operations.execute(anyString())).thenAnswer(call -> {
+        when(operations.execute(anyString(), any())).thenAnswer(call -> {
             finished.countDown();
             return new KnowledgeMaintenanceService.StepResult(true, "合成阶段已完成");
         });
         try {
             maintenance.start();
             assertTrue(finished.await(3, TimeUnit.SECONDS));
-            verify(operations).execute("check");
+            verify(operations).execute(eq("check"), any());
         } finally { maintenance.close(); }
     }
 
@@ -75,6 +79,35 @@ class KnowledgeMaintenanceServiceTest {
         verifyNoInteractions(operations);
     }
 
+    @Test void liveProgressIsVisibleWithoutWritesAndClearsWhenStageFinishes() throws Exception {
+        var checkpoint = new StepProgress(2, 4, "批", "分批进度已保存");
+        when(operations.execute(eq("graph"), any())).thenAnswer(call -> {
+            Consumer<StepProgress> report = call.getArgument(1);
+            int saves = store.saves;
+            report.accept(new StepProgress(1, 4, "批", "正在抽取第 2 批"));
+            assertEquals("running", step("graph").get("status"));
+            assertEquals(1, ((StepProgress) step("graph").get("progress")).current());
+            report.accept(checkpoint);
+            assertEquals(checkpoint, step("graph").get("progress"));
+            assertEquals(saves, store.saves);
+            return new KnowledgeMaintenanceService.StepResult(false, "还有待处理来源");
+        }).thenAnswer(call -> {
+            assertFalse(step("graph").containsKey("progress"));
+            Consumer<StepProgress> report = call.getArgument(1);
+            report.accept(new StepProgress(4, 4, "批", "关系已更新"));
+            return new KnowledgeMaintenanceService.StepResult(true, "图谱已同步");
+        });
+
+        maintenance.scan();
+        assertEquals("pending", step("graph").get("status"));
+        assertEquals(checkpoint, step("graph").get("progress"));
+        assertFalse(new ObjectMapper().readTree(store.value).path("steps").path("graph").has("progress"));
+        now.addAndGet(KnowledgeMaintenanceService.SCAN_MS);
+        maintenance.scan();
+        assertEquals("completed", step("graph").get("status"));
+        assertFalse(step("graph").containsKey("progress"));
+    }
+
     @Test void completedFingerprintsSurviveRestartAndUnchangedSourcesNeverRepeatModelWork() throws Exception {
         maintenance.scan();
         String completedAt = maintenance.status().get("lastCompletedAt").toString();
@@ -82,7 +115,7 @@ class KnowledgeMaintenanceServiceTest {
         now.set(50_000);
         KnowledgeMaintenanceService restarted = new KnowledgeMaintenanceService(operations, store, now::get);
         restarted.scan();
-        verify(operations, never()).execute(anyString());
+        verify(operations, never()).execute(anyString(), any());
         assertEquals(completedAt, restarted.status().get("lastCompletedAt"));
         assertEquals(false, restarted.status().get("pending"));
         fingerprint.set("synthetic-source-v2");
@@ -92,7 +125,7 @@ class KnowledgeMaintenanceServiceTest {
     }
 
     @Test void partialBatchDoesNotWriteASuccessWatermarkAndOtherStagesStillGetTheirTurn() throws Exception {
-        when(operations.execute("index")).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "合成批次尚有余项"),
+        when(operations.execute(eq("index"), any())).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "合成批次尚有余项"),
                 new KnowledgeMaintenanceService.StepResult(true, "合成索引已完成"));
         maintenance.scan();
         assertEquals(ORDER, executed());
@@ -102,13 +135,13 @@ class KnowledgeMaintenanceServiceTest {
         assertFalse(new ObjectMapper().readTree(store.value).path("completed").has("index"));
         now.addAndGet(KnowledgeMaintenanceService.SCAN_MS);
         maintenance.scan();
-        verify(operations, times(2)).execute("index");
-        for (String key : ORDER.subList(1, ORDER.size())) verify(operations).execute(key);
+        verify(operations, times(2)).execute(eq("index"), any());
+        for (String key : ORDER.subList(1, ORDER.size())) verify(operations).execute(eq(key), any());
         assertEquals(false, maintenance.status().get("pending"));
     }
 
     @Test void failedStageRetriesWithBackoffWhileSuccessfulStagesAreNotRepeated() throws Exception {
-        when(operations.execute("index")).thenThrow(new IllegalStateException("synthetic-secret"))
+        when(operations.execute(eq("index"), any())).thenThrow(new IllegalStateException("synthetic-secret"))
                 .thenThrow(new IllegalStateException("synthetic-secret"))
                 .thenReturn(new KnowledgeMaintenanceService.StepResult(true, "合成索引已完成"));
         maintenance.scan();
@@ -117,30 +150,30 @@ class KnowledgeMaintenanceServiceTest {
         assertFalse(maintenance.status().toString().contains("synthetic-secret"));
         now.set(29_999);
         maintenance.scan();
-        verify(operations).execute("index");
+        verify(operations).execute(eq("index"), any());
         now.set(30_000);
         maintenance.scan();
-        verify(operations, times(2)).execute("index");
+        verify(operations, times(2)).execute(eq("index"), any());
         now.set(89_999);
         maintenance.scan();
-        verify(operations, times(2)).execute("index");
+        verify(operations, times(2)).execute(eq("index"), any());
         now.set(90_000);
         maintenance.scan();
-        verify(operations, times(3)).execute("index");
-        for (String key : ORDER.subList(1, ORDER.size())) verify(operations).execute(key);
+        verify(operations, times(3)).execute(eq("index"), any());
+        for (String key : ORDER.subList(1, ORDER.size())) verify(operations).execute(eq(key), any());
         assertEquals(false, maintenance.status().get("pending"));
         assertEquals("", maintenance.status().get("lastError"));
     }
 
     @Test void graphBatchesMustFinishBeforeCommunitiesAndTheirSummariesCanAcquireWatermarks() throws Exception {
-        when(operations.execute("graph")).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "合成图谱尚有余项"),
+        when(operations.execute(eq("graph"), any())).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "合成图谱尚有余项"),
                 new KnowledgeMaintenanceService.StepResult(true, "合成图谱已完成"));
         maintenance.scan();
         assertEquals(List.of("index", "wiki", "graph", "documents", "check"), executed());
         assertEquals("waiting", step("communities").get("status"));
         assertEquals("waiting", step("summaries").get("status"));
-        verify(operations, never()).execute("communities");
-        verify(operations, never()).execute("summaries");
+        verify(operations, never()).execute(eq("communities"), any());
+        verify(operations, never()).execute(eq("summaries"), any());
         var firstState = new ObjectMapper().readTree(store.value).path("completed");
         assertFalse(firstState.has("graph"));
         assertFalse(firstState.has("communities"));
@@ -148,16 +181,16 @@ class KnowledgeMaintenanceServiceTest {
         assertEquals("", maintenance.status().get("lastCompletedAt"));
         now.set(KnowledgeMaintenanceService.SCAN_MS);
         maintenance.scan();
-        verify(operations, times(2)).execute("graph");
-        verify(operations).execute("communities");
-        verify(operations).execute("summaries");
+        verify(operations, times(2)).execute(eq("graph"), any());
+        verify(operations).execute(eq("communities"), any());
+        verify(operations).execute(eq("summaries"), any());
         assertEquals(false, maintenance.status().get("pending"));
     }
 
     @Test void aRecoveredStageClearsItsErrorEvenWhileAnotherStageStillHasBatches() throws Exception {
-        when(operations.execute("wiki")).thenThrow(new IllegalStateException("没有与该实体相关的有效正文片段，原页面已保留"))
+        when(operations.execute(eq("wiki"), any())).thenThrow(new IllegalStateException("没有与该实体相关的有效正文片段，原页面已保留"))
                 .thenReturn(new KnowledgeMaintenanceService.StepResult(true, "保留 1 页：缺少相关正文，其余页面已同步"));
-        when(operations.execute("graph")).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "图谱还有待办来源"));
+        when(operations.execute(eq("graph"), any())).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "图谱还有待办来源"));
         maintenance.scan();
         assertTrue(maintenance.status().get("lastError").toString().contains("有效正文片段"));
         assertEquals("1970-01-01T00:00:30Z", step("wiki").get("nextRetryAt"));
@@ -175,15 +208,15 @@ class KnowledgeMaintenanceServiceTest {
     }
 
     @Test void explicitRetryBypassesOnlyTheBackoffAndDoesNotRegenerateCompletedStages() throws Exception {
-        when(operations.execute("wiki")).thenThrow(new IllegalStateException("知识页生成暂时失败"))
+        when(operations.execute(eq("wiki"), any())).thenThrow(new IllegalStateException("知识页生成暂时失败"))
                 .thenReturn(new KnowledgeMaintenanceService.StepResult(true, "知识页已恢复"));
         maintenance.scan();
         now.set(1_000);
         maintenance.requestRun();
         maintenance.scan();
-        verify(operations, times(2)).execute("wiki");
-        verify(operations, times(1)).execute("index");
-        verify(operations, times(1)).execute("documents");
+        verify(operations, times(2)).execute(eq("wiki"), any());
+        verify(operations, times(1)).execute(eq("index"), any());
+        verify(operations, times(1)).execute(eq("documents"), any());
         assertEquals(false, maintenance.status().get("pending"));
     }
 
@@ -219,10 +252,22 @@ class KnowledgeMaintenanceServiceTest {
                 .contains("无法解析模型服务地址"));
     }
 
+    @Test void wikiMaintenanceReportsModelAuthenticationFailure() throws Exception {
+        var modelFailure = new StreamingHttpException(401);
+        String wikiFailure = "AI 调用失败：" + KnowledgeMaintenanceService.failureReason(modelFailure);
+        when(operations.execute(eq("wiki"), any())).thenThrow(new IllegalStateException("维护任务未完成：" + wikiFailure));
+
+        maintenance.scan();
+
+        String error = maintenance.status().get("lastError").toString();
+        assertTrue(error.contains("模型服务鉴权失败（HTTP 401）"));
+        assertTrue(error.contains("检查所选模型档案的 API Key"));
+    }
+
     @Test void safeDomainCausesAreReadableButProviderCredentialsAndArbitraryBodiesAreNotExposed() throws Exception {
         IllegalStateException failure = new IllegalStateException("图谱来源抽取失败，保留已有关系",
                 new IllegalStateException("单个公式或代码块超过图谱抽取批次上限"));
-        when(operations.execute("graph")).thenThrow(failure);
+        when(operations.execute(eq("graph"), any())).thenThrow(failure);
         maintenance.scan();
         String visible = maintenance.status().get("lastError").toString();
         assertTrue(visible.contains("单个公式或代码块"));
@@ -239,7 +284,7 @@ class KnowledgeMaintenanceServiceTest {
     }
 
     @Test void restartPreservesStageBackoffAndItsLastErrorWithoutImmediateModelRetries() throws Exception {
-        when(operations.execute("graph")).thenThrow(new IllegalStateException("synthetic-private-detail"))
+        when(operations.execute(eq("graph"), any())).thenThrow(new IllegalStateException("synthetic-private-detail"))
                 .thenThrow(new IllegalStateException("synthetic-private-detail"))
                 .thenReturn(new KnowledgeMaintenanceService.StepResult(true, "合成图谱已完成"));
         maintenance.scan();
@@ -253,10 +298,10 @@ class KnowledgeMaintenanceServiceTest {
         assertFalse(restarted.status().get("lastError").toString().isBlank());
         assertFalse(restarted.status().toString().contains("synthetic-private-detail"));
         restarted.scan();
-        verify(operations, never()).execute(anyString());
+        verify(operations, never()).execute(anyString(), any());
         now.set(30_000);
         restarted.scan();
-        verify(operations).execute("graph");
+        verify(operations).execute(eq("graph"), any());
         saved = new ObjectMapper().readTree(store.value);
         assertEquals(2, saved.path("steps").path("graph").path("failures").asInt());
         assertEquals(90_000, saved.path("steps").path("graph").path("retryAt").asLong());
@@ -264,18 +309,18 @@ class KnowledgeMaintenanceServiceTest {
         now.set(31_000);
         KnowledgeMaintenanceService restartedAgain = new KnowledgeMaintenanceService(operations, store, now::get);
         restartedAgain.scan();
-        verify(operations, never()).execute(anyString());
+        verify(operations, never()).execute(anyString(), any());
         now.set(90_000);
         restartedAgain.scan();
-        verify(operations).execute("graph");
-        verify(operations).execute("communities");
-        verify(operations).execute("summaries");
+        verify(operations).execute(eq("graph"), any());
+        verify(operations).execute(eq("communities"), any());
+        verify(operations).execute(eq("summaries"), any());
         assertEquals("", restartedAgain.status().get("lastError"));
         assertEquals("", new ObjectMapper().readTree(store.value).path("lastError").asText());
     }
 
     @Test void partialWikiBlocksItsDependentCheckButDoesNotBlockRawSourceGraphOrDocuments() throws Exception {
-        when(operations.execute("wiki")).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "合成Wiki仍在分批"),
+        when(operations.execute(eq("wiki"), any())).thenReturn(new KnowledgeMaintenanceService.StepResult(false, "合成Wiki仍在分批"),
                 new KnowledgeMaintenanceService.StepResult(true, "合成Wiki已完成"));
         maintenance.scan();
         assertEquals(List.of("index", "wiki", "graph", "documents"), executed());
@@ -285,10 +330,10 @@ class KnowledgeMaintenanceServiceTest {
         assertEquals("completed", step("graph").get("status"));
         now.set(KnowledgeMaintenanceService.SCAN_MS);
         maintenance.scan();
-        verify(operations, times(2)).execute("wiki");
-        verify(operations).execute("check");
-        verify(operations).execute("communities");
-        verify(operations).execute("summaries");
+        verify(operations, times(2)).execute(eq("wiki"), any());
+        verify(operations).execute(eq("check"), any());
+        verify(operations).execute(eq("communities"), any());
+        verify(operations).execute(eq("summaries"), any());
         assertEquals(false, maintenance.status().get("pending"));
     }
 
@@ -309,7 +354,7 @@ class KnowledgeMaintenanceServiceTest {
     }
 
     @Test void sourceChangesDuringTheLastStageCannotMarkTheLibraryComplete() throws Exception {
-        when(operations.execute("check")).thenAnswer(call -> {
+        when(operations.execute(eq("check"), any())).thenAnswer(call -> {
             fingerprint.set("synthetic-source-v2");
             maintenance.changed(event());
             return new KnowledgeMaintenanceService.StepResult(true, "旧来源检查已结束");
@@ -320,13 +365,13 @@ class KnowledgeMaintenanceServiceTest {
         assertFalse(new ObjectMapper().readTree(store.value).path("completed").has("check"));
         now.set(10_000);
         maintenance.scan();
-        for (String key : ORDER) verify(operations, times(2)).execute(key);
+        for (String key : ORDER) verify(operations, times(2)).execute(eq(key), any());
         assertEquals(false, maintenance.status().get("pending"));
         assertFalse(maintenance.status().get("lastCompletedAt").toString().isBlank());
     }
 
     @Test void anEventArrivingDuringACompletedPassStillGetsASubsequentFingerprintCheck() throws Exception {
-        when(operations.execute("check")).thenAnswer(call -> {
+        when(operations.execute(eq("check"), any())).thenAnswer(call -> {
             maintenance.changed(event());
             return new KnowledgeMaintenanceService.StepResult(true, "合成检查已完成");
         });
@@ -335,13 +380,13 @@ class KnowledgeMaintenanceServiceTest {
         assertEquals("", maintenance.status().get("lastCompletedAt"));
         now.set(10_000);
         maintenance.scan();
-        for (String key : ORDER) verify(operations).execute(key);
+        for (String key : ORDER) verify(operations).execute(eq(key), any());
         assertEquals(false, maintenance.status().get("pending"));
         assertFalse(maintenance.status().get("lastCompletedAt").toString().isBlank());
     }
 
     @Test void disablingDuringWorkFinishesOnlyTheCurrentStepAndResumeUsesItsSavedWatermark() throws Exception {
-        when(operations.execute("index")).thenAnswer(call -> {
+        when(operations.execute(eq("index"), any())).thenAnswer(call -> {
             maintenance.setEnabled(false);
             return new KnowledgeMaintenanceService.StepResult(true, "合成索引已完成");
         });
@@ -360,6 +405,11 @@ class KnowledgeMaintenanceServiceTest {
     }
 
     @Test void aManualRunIsOnlyQueuedAndCanRunOnceWhileAutomaticMaintenanceIsDisabled() throws Exception {
+        var runIds = new java.util.HashSet<String>();
+        when(operations.execute(anyString(), any())).thenAnswer(call -> {
+            runIds.add(org.dyh.learnhub.ai.ModelUsageRun.currentOrNew(call.getArgument(0)).id());
+            return new KnowledgeMaintenanceService.StepResult(true, "合成阶段已完成");
+        });
         maintenance.setEnabled(false);
         Map<String, Object> queued = maintenance.requestRun();
         assertEquals(false, queued.get("running"));
@@ -367,6 +417,7 @@ class KnowledgeMaintenanceServiceTest {
         verifyNoInteractions(operations);
         maintenance.scan();
         assertEquals(ORDER, executed());
+        assertEquals(1, runIds.size());
         assertFalse(maintenance.enabled());
         clearInvocations(operations);
         now.set(20_000);
@@ -377,7 +428,7 @@ class KnowledgeMaintenanceServiceTest {
     }
 
     @Test void nestedManualRequestsRemainQueuedAndNeverExecuteConcurrentPasses() throws Exception {
-        when(operations.execute("index")).thenAnswer(call -> {
+        when(operations.execute(eq("index"), any())).thenAnswer(call -> {
             maintenance.requestRun();
             maintenance.scan();
             return new KnowledgeMaintenanceService.StepResult(true, "合成索引已完成");
@@ -402,10 +453,10 @@ class KnowledgeMaintenanceServiceTest {
         clearInvocations(operations);
         now.addAndGet(KnowledgeMaintenanceService.SCAN_MS);
         maintenance.scan();
-        verify(operations, never()).execute(anyString());
+        verify(operations, never()).execute(anyString(), any());
         KnowledgeMaintenanceService restarted = new KnowledgeMaintenanceService(operations, store, now::get);
         restarted.scan();
-        verify(operations, never()).execute(anyString());
+        verify(operations, never()).execute(anyString(), any());
         assertEquals(false, restarted.status().get("pending"));
     }
 
@@ -442,7 +493,7 @@ class KnowledgeMaintenanceServiceTest {
 
     private List<String> executed() throws Exception {
         var captured = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(operations, atLeastOnce()).execute(captured.capture());
+        verify(operations, atLeastOnce()).execute(captured.capture(), any());
         return captured.getAllValues();
     }
 

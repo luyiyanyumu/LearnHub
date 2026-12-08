@@ -2,6 +2,7 @@ package org.dyh.learnhub.service;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.dyh.learnhub.ai.EmbeddingClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.entity.KgNode;
 import org.dyh.learnhub.entity.KgRelation;
 import org.dyh.learnhub.mapper.KgNodeMapper;
@@ -683,7 +684,7 @@ public class KgGraphService {
             return out;
         }
         float[] qv;
-        try {
+        try (var usage = ModelUsageContext.open("图谱检索向量化")) {
             qv = embedder.embed(target, question);
             validateEmbedding(qv);
         } catch (Exception e) {
@@ -1064,7 +1065,7 @@ public class KgGraphService {
             String description = descriptionOf(node, wikiTexts == null || node.getWikiKey() == null
                     ? null : wikiTexts.get(node.getWikiKey()));
             if (description.length() < 4) continue;
-            try {
+            try (var usage = ModelUsageContext.open("图谱实体向量化")) {
                 float[] vector = embedder.embed(target, description);
                 validateEmbedding(vector);
                 if (dimension != 0 && dimension != vector.length)

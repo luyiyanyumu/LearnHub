@@ -46,6 +46,7 @@ import { mermaidFrameHtml } from '../utils/mermaidPreview.js'
 import { AGENT_NOTE_UPDATED_EVENT, AGENT_NOTE_PREPARE_EVENT, AGENT_NOTE_INSERT_EVENT, matchesOpenNote } from '../utils/agentNoteEdit'
 import { mergeSectionTargets, generateSectionBatch, composeSectionBatch } from '../utils/noteSectionBatch.js'
 import { replaceSourceContent, insertSourceContent } from '../utils/sourceAgentEdit.js'
+import { TERMINAL_CODE_LANGUAGES } from '../utils/terminalCodeLanguages.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -866,7 +867,8 @@ async function mergeIntoSections({ answer, question, signal, isCurrent = () => t
     const done = await aiApi.mergeSectionStream({ title, outline, heading: target.heading,
       section: target.section?.body || '', question: question + scope,
       answer: target.answer || answer, mode: target.mode },
-      targets.length === 1 ? (event, payload) => { if (isCurrent()) onAiProgress(event, payload) } : () => {}, signal)
+      targets.length === 1 ? (event, payload) => { if (isCurrent()) onAiProgress(event, payload) } : () => {},
+      signal, loc.usageOperationId)
     return fixHtmlQuotes(done?.content || '')
   }, { signal, onProgress(completed, total) {
     if (!isCurrent()) return
@@ -2306,6 +2308,7 @@ const DETAILS_PLACEHOLDER = '折叠内容'
  * 命名与「代码库」页保持一致，避免同一门语言在两个页面叫法不同。
  */
 const CODE_LANGS = [
+  { value: '', label: '自动识别' },
   { value: 'java', label: 'Java' },
   { value: 'python', label: 'Python' },
   { value: 'javascript', label: 'JavaScript' },
@@ -2317,7 +2320,7 @@ const CODE_LANGS = [
   { value: 'yaml', label: 'YAML' },
   { value: 'xml', label: 'XML' },
   { value: 'sql', label: 'SQL' },
-  { value: 'shell', label: 'Shell / Bash' },
+  ...TERMINAL_CODE_LANGUAGES,
   { value: 'go', label: 'Go' },
   { value: 'rust', label: 'Rust' },
   { value: 'c', label: 'C' },
@@ -2703,8 +2706,8 @@ function onPreviewCodeLangClick(e) {
   const index = host && box ? [...host.querySelectorAll('.md-editor-code')].indexOf(box) : -1
   if (index < 0) return true
   askCodeLang('选择代码块语言').then((lang) => {
-    if (!lang) return
-    if (setCodeFenceLang(index, lang)) ElMessage.success(`已把代码块语言改为 ${lang}`)
+    if (lang == null) return
+    if (setCodeFenceLang(index, lang)) ElMessage.success(lang ? `已把代码块语言改为 ${lang}` : '已开启代码块语言自动识别')
     else ElMessage.warning('这个代码块不是围栏写法（可能是内联 HTML），请在源码模式里改')
   })
   return true
@@ -5042,14 +5045,14 @@ html.dark .tbl-danger:hover {
   background: rgba(224, 123, 112, 0.12);
 }
 
-/* 空语言的代码块：给一个可点的占位。
+/* 空语言的代码块：给一个可点的自动识别入口。
    md-editor 渲染语言名用的是 `info.trim()`，所以**没有语言的块渲染出一个空 span（零宽）**，
    用户根本点不到它 —— 于是"插入空代码块、语言以后再选"就没有入口了。
    这条规则只在语言为空时出现占位，有语言的块完全不受影响。
    （`.md-editor-code-lang` 由 md-editor 内部渲染，没有 scoped 属性，所以必须用 :deep） */
 .pane-preview :deep(.md-editor-code-lang:empty)::after,
 .pv-md :deep(.md-editor-code-lang:empty)::after {
-  content: '选择语言';
+  content: '自动识别';
   color: var(--app-brand);
   cursor: pointer;
 }

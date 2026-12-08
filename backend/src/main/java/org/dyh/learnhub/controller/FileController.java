@@ -139,10 +139,26 @@ public class FileController {
                 .body(item.resource());
     }
 
-    /** 从 Word / Markdown 原文件生成阅读预览，不复用检索用的抽取正文。 */
+    /** 从 EPUB、Word 或 Markdown 原文件生成阅读预览。 */
     @GetMapping("/{id}/original-preview")
-    public Result<Map<String, Object>> originalPreview(@PathVariable Long id) {
-        return Result.ok(documentPreviewService.preview(id));
+    public Result<Map<String, Object>> originalPreview(@PathVariable Long id,
+                                                      @RequestParam(required = false) Integer chapter,
+                                                      @RequestParam(defaultValue = "true") boolean outline,
+                                                      @RequestParam(defaultValue = "false") boolean imageAnchors) {
+        return Result.ok(documentPreviewService.preview(id, chapter, outline, imageAnchors));
+    }
+
+    @GetMapping("/{id}/original-preview/image/{token}")
+    public ResponseEntity<byte[]> originalPreviewImage(@PathVariable Long id, @PathVariable String token) {
+        try {
+            byte[] png = documentPreviewService.epubImage(id, token);
+            return ResponseEntity.ok().contentType(MediaType.IMAGE_PNG)
+                    .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(png);
+        } catch (java.io.IOException | IllegalArgumentException invalid) {
+            return ResponseEntity.notFound().build();
+        }
     }
 
     /**

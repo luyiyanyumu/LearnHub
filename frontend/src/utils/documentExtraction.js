@@ -1,5 +1,10 @@
 const IMAGE_ASSET = /^assets\/([a-f\d]{64})\.png$/i
 const IMAGE_TYPES = new Set(['figure', 'image'])
+const LOCAL_SCAN_SUFFIX = '-local-scan'
+const OFFICE_SCAN_PROFILE = 'local-scan:high-quality-v2:'
+const EPUB_SCAN_PROFILE = 'local-scan:epub-image-v1:'
+const LOCAL_SCAN_OUTCOME = /；结果：(accepted|empty|needs_review|request_failed|batch_limit)(?:；|$)/
+const LOCAL_SCAN_REVIEW_DECISIONS = ['；已人工核对', '；已保留原图与已收录文字']
 const IMAGE_ONLY_QUALITY = new Set(['non_text', 'empty', 'vision_unavailable', 'vision_uncertain', 'pending', 'failed'])
 const IMAGE_FRAGMENT = 'review_in_original_image'
 const SCAN_ARTIFACT = 'review_scan_artifact'
@@ -30,6 +35,70 @@ function hasOriginalImage(block, manifest) {
   return markdown.includes(`src="${block.src}"`) || markdown.includes(`](${block.src})`)
 }
 
+function hasLocalImageScanId(block) {
+  return typeof block?.id === 'string' && block.id.length > LOCAL_SCAN_SUFFIX.length && block.id.endsWith(LOCAL_SCAN_SUFFIX)
+}
+
+function hasLocalImageScanSource(block) {
+  if (!hasLocalImageScanId(block) || typeof block.src !== 'string' || !IMAGE_ASSET.test(block.src)) return false
+  const sourceRef = block.presentation?.sourceRef
+  return sourceRef === EPUB_SCAN_PROFILE + block.src && ['para', 'code'].includes(block.type)
+    || sourceRef === OFFICE_SCAN_PROFILE + block.src && block.type === 'para'
+}
+
+export function localImageScanSourceParent(page, block, manifest) {
+  if (!hasLocalImageScanSource(block) || !hasOriginalImage(block, manifest)) return null
+  const parentId = block.id.slice(0, -LOCAL_SCAN_SUFFIX.length)
+  const possible = page.blocks.filter(item => item.id === parentId && (item.page == null || Number(item.page) === Number(page.page)))
+  return possible.length === 1 && IMAGE_TYPES.has(possible[0].type) && possible[0].src === block.src ? possible[0] : null
+}
+
+export function isLocalImageScanReview(block) {
+  if (!hasLocalImageScanSource(block) || ['review_original', 'review_excluded'].includes(block.quality)) return false
+  const message = block.latexMessage
+  return typeof message === 'string' && !LOCAL_SCAN_REVIEW_DECISIONS.some(decision => message.endsWith(decision))
+    && message.match(LOCAL_SCAN_OUTCOME)?.[1] === 'needs_review'
+}
+
+export function localImageScanReviewParents(page, manifest) {
+  const confirmedParents = new Map()
+  const pageNumber = Number(page?.page)
+  if (!manifest?.size || !Array.isArray(page?.blocks) || !Number.isSafeInteger(pageNumber) || pageNumber < 1) return confirmedParents
+  const onPage = block => block.page == null || Number(block.page) === pageNumber
+  const markers = page.blocks.filter(block => isLocalImageScanReview(block) && onPage(block) && hasOriginalImage(block, manifest))
+  if (!markers.length) return confirmedParents
+  const parents = new Map()
+  for (const block of page.blocks) {
+    if (!IMAGE_TYPES.has(block.type) || !onPage(block)) continue
+    parents.set(block.id, parents.has(block.id) ? null : block)
+  }
+  const markerIds = new Set()
+  const duplicateIds = new Set()
+  for (const marker of markers) {
+    if (markerIds.has(marker.id)) duplicateIds.add(marker.id)
+    markerIds.add(marker.id)
+  }
+  for (const marker of markers) {
+    const parent = parents.get(marker.id.slice(0, -LOCAL_SCAN_SUFFIX.length))
+    if (!duplicateIds.has(marker.id) && parent?.src === marker.src) confirmedParents.set(marker, parent)
+  }
+  return confirmedParents
+}
+
+export function isLocalImageScanReviewEntry(block) {
+  return isLocalImageScanReview(block) || block?.quality === 'local_scan_review' && hasLocalImageScanId(block)
+}
+
+// The recognition endpoint resolves both IDs again in the selected artifact.
+export function isRecognizableEpubImageReview(row, report) {
+  if (!row.localImageScanReview || row.coordinateUnit !== 'chapter' || row.presentation?.sourceRef !== EPUB_SCAN_PROFILE + row.src) return false
+  const pages = report.pages.filter(page => Number(page.page) === row.page)
+  if (pages.length !== 1) return false
+  const blocks = pages[0].blocks
+  const parentId = row.id.slice(0, -LOCAL_SCAN_SUFFIX.length)
+  return blocks.filter(block => block.id === row.id).length === 1 && blocks.filter(block => block.id === parentId).length === 1
+}
+
 function needsReview(block, originalImageOnly, originalImageMissing) {
   if (['review_excluded', 'review_original', 'review_decorative', IMAGE_FRAGMENT, SCAN_ARTIFACT].includes(block.quality)) return false
   if (block.latexStatus === 'needs_review' || block.quality === 'uncertain_formula') return true
@@ -39,6 +108,7 @@ function needsReview(block, originalImageOnly, originalImageMissing) {
 }
 
 function blockMethod(block, page) {
+  if (hasLocalImageScanId(block) && block.presentation?.sourceRef === EPUB_SCAN_PROFILE + block.src) return 'epub_image_ocr'
   if (page.method === 'deepseek_ocr') {
     const id = typeof block.id === 'string' ? block.id : ''
     if (id.endsWith('-reused-published')) return 'reused_published'
@@ -51,12 +121,14 @@ function extractionAssetManifest(extraction) {
   return Array.isArray(extraction?.assets) ? new Set(extraction.assets.map(approvedAssetHash).filter(Boolean)) : null
 }
 
-function blockReviewState(block, manifest) {
+function blockReviewState(block, manifest, localScanParents) {
   const isImage = IMAGE_TYPES.has(block.type)
   const hasImage = isImage && hasOriginalImage(block, manifest)
   const originalImageOnly = hasImage && isImageWithoutRecognizedContent(block)
   const originalImageMissing = !!manifest && isImage && IMAGE_ASSET.test(block.src || '') && !hasImage
-  return { originalImageOnly, originalImageMissing, needsReview: needsReview(block, originalImageOnly, originalImageMissing) }
+  const localImageScanReview = localScanParents.has(block)
+  const pending = isLocalImageScanReviewEntry(block) ? localImageScanReview : needsReview(block, originalImageOnly, originalImageMissing)
+  return { originalImageOnly, originalImageMissing, localImageScanReview, needsReview: pending }
 }
 
 export function isPublicationFormulaExclusion(block) {
@@ -67,8 +139,9 @@ export function extractionReviewCount(extraction, includeBlock = () => true) {
   const manifest = extractionAssetManifest(extraction)
   let count = 0
   for (const page of Array.isArray(extraction?.pages) ? extraction.pages : []) {
+    const localScanParents = localImageScanReviewParents(page, manifest)
     for (const block of Array.isArray(page.blocks) ? page.blocks : []) {
-      if (!isPublicationFormulaExclusion(block) && includeBlock(block, page.page) && blockReviewState(block, manifest).needsReview) count++
+      if (!isPublicationFormulaExclusion(block) && includeBlock(block, page.page) && blockReviewState(block, manifest, localScanParents).needsReview) count++
     }
   }
   return count
@@ -76,8 +149,9 @@ export function extractionReviewCount(extraction, includeBlock = () => true) {
 
 export function extractionBlocks(extraction) {
   const manifest = extractionAssetManifest(extraction)
-  return (Array.isArray(extraction?.pages) ? extraction.pages : []).flatMap(page =>
-    (Array.isArray(page.blocks) ? page.blocks : []).flatMap((block, index) => {
+  return (Array.isArray(extraction?.pages) ? extraction.pages : []).flatMap(page => {
+    const localScanParents = localImageScanReviewParents(page, manifest)
+    return (Array.isArray(page.blocks) ? page.blocks : []).flatMap((block, index) => {
       if (isPublicationFormulaExclusion(block)) return []
       return [{ ...block,
         page: Number(block.page || page.page), width: block.width || page.width, height: block.height || page.height,
@@ -85,14 +159,16 @@ export function extractionBlocks(extraction) {
         key: `${page.page}:${block.id || index}`,
         text: String(block.cleanText || block.rawText || block.text || ''),
         rejected: block.quality === 'rejected' || block.indexed !== true,
-        ...blockReviewState(block, manifest),
+        ...blockReviewState(block, manifest, localScanParents),
       }]
-    }))
+    })
+  })
 }
 
 export function extractionSourceLabel(method, ocrLabel = 'OCR') {
   return {
     ocr: ocrLabel,
+    epub_image_ocr: '本地图片识别',
     vision: '多模态大模型',
     deepseek_ocr: 'DeepSeek 官方 OCR',
     vision_fallback: '多模态补读',
@@ -110,8 +186,13 @@ export function extractionStatus(extraction) {
   return { label: '暂无可检索正文', type: 'info' }
 }
 
+export function confidencePercent(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? Math.round(value * 100) : null
+}
+
 export function confidenceLabel(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : '未提供'
+  const percent = confidencePercent(value)
+  return percent === null ? '未提供' : `${percent}%`
 }
 
 const COUNT = new Intl.NumberFormat('zh-CN')
@@ -157,7 +238,7 @@ export function extractionQualityLabel(value) {
 
 export function extractionBlockTypeLabel(value) {
   return { title: '标题', heading: '小节', para: '段落', paragraph: '段落', text: '文字', formula: '公式', table: '表格',
-    code: '代码', figure: '图片', image: '图片', bullet: '列表', markdown: '格式化文字', authors: '作者', meta: '文档信息' }[value] || '文字块'
+    code: '代码', codeblock: '代码', figure: '图片', image: '图片', bullet: '列表', markdown: '格式化文字', authors: '作者', meta: '文档信息' }[value] || '文字块'
 }
 
 export function isManuallyReviewedFormula(block) {
@@ -173,6 +254,7 @@ export function isAutomaticallyReviewedFormula(block) {
 
 export function extractionMediaLabel(block) {
   const state = block?.latexStatus
+  if (block?.localImageScanReview) return ['code', 'codeblock'].includes(block.type) ? '图片代码待核对' : '图片文字待核对'
   if (block?.originalImageOnly) return '原图保留'
   if (block?.originalImageMissing) return '原图不可用'
   if (block?.quality === 'vision_unavailable') return '图片模型不可用，原图保留'

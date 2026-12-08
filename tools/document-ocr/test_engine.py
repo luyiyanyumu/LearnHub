@@ -50,6 +50,35 @@ class EngineTests(unittest.TestCase):
         with patch.object(engine, "run_bounded", side_effect=[b"tesseract 5.3.0\n", b"List of available languages (1):\neng\n"]):
             self.assertFalse(engine.health()["ready"])
 
+    def test_code_mode_restores_indent_and_original_pixel_boxes(self):
+        picture = Image.new("L", (160, 100), 232)
+        picture.paste(20, (20, 15, 72, 39))
+        buffer = BytesIO()
+        picture.save(buffer, format="PNG")
+        # Crop starts at (18,13), glyphs start 2 original pixels later. The
+        # processed input has a 22px margin and a 2x scale.
+        output = tsv(word("func", x=26, y=26, width=40, height=14),
+                     word("x++", line=2, x=66, y=54, width=30, height=20))
+        with patch.object(engine, "run_bounded", return_value=output) as runner:
+            result = recognize(buffer.getvalue(), {"version": "test"}, mode="code")
+        self.assertEqual(runner.call_args.args[0], engine.CODE_COMMAND)
+        self.assertEqual((result["width"], result["height"]), (160, 100))
+        self.assertEqual(result["blocks"][0]["text"], "func\n    x++")
+        self.assertEqual(result["blocks"][0]["rect"], [20, 15, 55, 39])
+
+    def test_dark_code_and_processing_pixel_bound(self):
+        original = Image.new("L", (130, 100), 25)
+        original.paste(230, (10, 5, 120, 95))
+        buffer = BytesIO()
+        original.save(buffer, format="PNG")
+        with patch.object(engine, "MAX_PIXELS", 14_000):
+            out, size, bounds, scale, pad = engine.prepare_code_png(buffer.getvalue())
+        self.assertEqual((bounds, scale, pad), ((8, 3, 122, 97), 1, 0))
+        self.assertLessEqual(size[0] * size[1], 14_000)
+        with Image.open(BytesIO(out)) as paper:
+            self.assertEqual(paper.getpixel((0, 0)), 255)
+            self.assertEqual(paper.getpixel((4, 4)), 0)
+
     def test_unavailable_engine_health_does_not_claim_readiness(self):
         with patch.object(engine, "run_bounded", side_effect=OcrError("engine_unavailable", "missing", 503)):
             runtime = engine.health()

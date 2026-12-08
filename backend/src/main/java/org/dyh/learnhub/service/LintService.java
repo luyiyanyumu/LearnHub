@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.entity.WikiPage;
 import org.dyh.learnhub.mapper.WikiPageMapper;
@@ -122,7 +123,7 @@ public class LintService {
                     只输出严格 JSON：{"issues":[{"kind":"contradiction|outdated|gap","pages":["页标题"],"problem":"问题(≤40字)","suggestion":"怎么改(≤40字)"}]}
                     最多 6 条；没有问题就返回 {"issues":[]}。不要输出 JSON 之外的内容。
                     """;
-            String reply = client.chat(List.of(
+            String reply = ModelUsageContext.call("知识库语义自检", t.label(), () -> client.chat(List.of(
                             Map.of("role", "system", "content", system),
                             Map.of("role", "user", "content", material)),
                     null, t.baseUrl(), t.apiKey(), t.model(), 3000, 0.2,
@@ -130,7 +131,7 @@ public class LintService {
                     // 实测 1500/2500 预算下思考都会把预算吃光 → 空内容（这也是本步骤之前的静默失败源）
                     "disabled",
                     t.separate() ? null : client.reasoningEffortOf(t.id()),
-                    java.time.Duration.ofMinutes(3)).path("content").asText("");
+                    java.time.Duration.ofMinutes(3))).path("content").asText("");
             if (reply.isBlank()) {
                 // 空内容时 readTree("") 返回 MissingNode，遍历它 0 条且不抛异常 ——
                 // 结果会被写成"语义检查 0 问题"，等于把失败伪装成"很干净"。必须显式抛错走下面的 catch。

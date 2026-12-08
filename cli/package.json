@@ -1,6 +1,6 @@
 {
   "name": "@luyiyanyumu/learnhub",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Install and update the LearnHub knowledge workspace with Docker Compose",
   "type": "module",
   "bin": {

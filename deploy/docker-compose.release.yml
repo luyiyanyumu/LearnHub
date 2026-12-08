@@ -42,6 +42,7 @@ services:
       SPRING_SQL_INIT_CONTINUE_ON_ERROR: "false"
       SPRING_CONFIG_ADDITIONAL_LOCATION: optional:file:/app/backend/config/
       LEARNHUB_SKILLS_DIR: /app/skills
+      LEARNHUB_SOURCE_TOKEN: ${LEARNHUB_SOURCE_TOKEN:-}
       KB_EMBED_BASE_URL: ${KB_EMBED_BASE_URL:-http://ollama:11434}
       KB_EMBED_MODEL: ${KB_EMBED_MODEL:-bge-m3}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}

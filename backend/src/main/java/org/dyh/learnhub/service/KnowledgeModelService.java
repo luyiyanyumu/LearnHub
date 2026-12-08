@@ -10,6 +10,7 @@ import org.dyh.learnhub.entity.FileInfo;
 import org.dyh.learnhub.entity.KnowledgeModelOutbox;
 import org.dyh.learnhub.mapper.FileInfoMapper;
 import org.dyh.learnhub.mapper.KnowledgeModelOutboxMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -50,6 +51,7 @@ public class KnowledgeModelService {
     private final KnowledgeModelOutboxMapper outbox;
     private final ObjectMapper json;
     private final HttpClient client;
+    private final ModelUsageService usage;
     private final AtomicBoolean draining = new AtomicBoolean();
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "knowledge-model-outbox");
@@ -60,10 +62,17 @@ public class KnowledgeModelService {
 
     public KnowledgeModelService(SettingsService settings, FileInfoMapper files,
                                  KnowledgeModelOutboxMapper outbox, ObjectMapper json) {
+        this(settings, files, outbox, json, null);
+    }
+
+    @Autowired
+    public KnowledgeModelService(SettingsService settings, FileInfoMapper files,
+                                 KnowledgeModelOutboxMapper outbox, ObjectMapper json, ModelUsageService usage) {
         this.settings = settings;
         this.files = files;
         this.outbox = outbox;
         this.json = json;
+        this.usage = usage;
         this.client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(2))
                 .followRedirects(HttpClient.Redirect.NEVER)
@@ -274,18 +283,24 @@ public class KnowledgeModelService {
     private Map<String, Object> request(String method, String path, Object body, int timeoutSeconds) {
         // Keep validation outside the transport catch: an unsafe configuration is a client error.
         URI target = baseUri().resolve(path);
+        boolean query = "/v1/query".equals(path);
+        boolean requested = false;
+        Map<String, Object> result = null;
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder(target).timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Accept", "application/json");
             if ("POST".equals(method)) request.header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body), StandardCharsets.UTF_8));
             else request.GET();
-            HttpResponse<String> response = client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpRequest outbound = request.build();
+            requested = true;
+            HttpResponse<String> response = client.send(outbound, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 // Do not echo arbitrary trainer response bodies or document text into UI/logs.
                 throw new ServiceUnavailableException("本地训练服务返回 HTTP " + response.statusCode());
             }
-            return json.readValue(response.body(), MAP);
+            result = json.readValue(response.body(), MAP);
+            return result;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new ServiceUnavailableException("本地训练服务请求已中断");
@@ -293,6 +308,12 @@ public class KnowledgeModelService {
             throw unavailable;
         } catch (Exception unavailable) {
             throw new ServiceUnavailableException("无法连接本地训练服务，已入队的资料将自动重试");
+        } finally {
+            if (query && requested && usage != null) {
+                Object version = result == null ? null : result.get("model_version");
+                usage.record("本地知识模型问答", version instanceof String value ? value : "",
+                        "learnhub-knowledge", null, null, null);
+            }
         }
     }
 

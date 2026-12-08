@@ -26,6 +26,19 @@ import katex from 'katex'
 import mdCallout from './mdCallout'
 import mdAnchor from './mdAnchor'
 import { mermaidAdapter, mermaidConfig as createMermaidConfig, readMermaidTheme } from './mermaidPreview.js'
+import { detectTerminalCodeLanguage } from './terminalCodeLanguages.js'
+
+const automaticLanguage = language => !language || language.toLowerCase() === 'auto'
+const codeHighlight = {
+  ...hljs,
+  getLanguage(language) {
+    return hljs.getLanguage(automaticLanguage(language) ? 'plaintext' : language)
+  },
+  highlight(code, options) {
+    if (!automaticLanguage(options.language)) return hljs.highlight(code, options)
+    return hljs.highlight(code, { ...options, language: detectTerminalCodeLanguage(code) || 'plaintext' })
+  },
+}
 
 config({
   mermaidConfig(base) {
@@ -40,11 +53,10 @@ config({
   },
   // ★ 注入高亮器：md-editor-v3 不自带 highlight.js，不传 instance 时
   //   代码块走 escapeHtml 分支，渲染出来是纯文本（2026-09-11 实测踩到）。
-  //   用完整版 highlight.js（与 mdToHtml.js 同一份依赖）：语言注册表只有一份，
-  //   未知语言内部会回落 highlightAuto，不会抛错。
+  //   保留显式语言及原围栏，只为未标注的代码选择高亮规则。
   editorExtensions: {
     mermaid: { instance: mermaidAdapter, enableZoom: false },
-    highlight: { instance: hljs },
+    highlight: { instance: codeHighlight },
     // ★ 数学公式（LaTeX）：必须给**本地** katex 实例。md-editor 的默认配置指向
     //   https://unpkg.com/katex@0.16.33/…（见其 config.mjs），而本应用是自托管/离线部署
     //   （Docker 内网），线上一拉不到整块公式就不渲染；传了 instance 后它的加载分支

@@ -3,6 +3,7 @@ package org.dyh.learnhub.service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.mapper.KgCommunityMapper;
 import org.springframework.stereotype.Service;
@@ -257,9 +258,12 @@ public class KgCommunitySummaryService {
             if (!Boolean.TRUE.equals(source.get("missing"))) user.append('[').append(text(source, "ref"))
                     .append("] ").append(text(source, "title")).append('\n');
         }
-        var result = client.chatFull(List.of(Map.of("role", "system", "content", PROMPT),
-                        Map.of("role", "user", "content", user.toString())), null,
-                target.baseUrl(), target.apiKey(), target.model(), MAX_TOKENS, 0.0, "disabled", null, Duration.ofSeconds(120));
+        DeepSeekClient.ChatResult result;
+        try (var usage = ModelUsageContext.open("社区摘要", target.label())) {
+            result = client.chatFull(List.of(Map.of("role", "system", "content", PROMPT),
+                            Map.of("role", "user", "content", user.toString())), null,
+                    target.baseUrl(), target.apiKey(), target.model(), MAX_TOKENS, 0.0, "disabled", null, Duration.ofSeconds(120));
+        }
         String text = result.message().path("content").asText("").trim();
         if (text.isBlank()) throw new IllegalStateException("模型没有返回摘要");
         if ("length".equals(result.finishReason())) throw new IllegalStateException("摘要达到输出上限，未保存不完整内容");

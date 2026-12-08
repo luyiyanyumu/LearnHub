@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue'
 import { MAX_EXTRACTED_LATEX_CHARS, renderExtractedMath } from '../utils/extractedMath.js'
 import { renderExtractedMarkdown } from '../utils/extractedMarkdown.js'
+import { TERMINAL_CODE_LANGUAGES, detectTerminalCodeLanguage, terminalCodeLanguage } from '../utils/terminalCodeLanguages.js'
 
 const props = defineProps({
   block: { type: Object, required: true },
@@ -14,6 +15,8 @@ const props = defineProps({
   manualCropRevision: { type: String, default: '' },
   sourceLabel: { type: String, default: '原文裁图' },
   canOpenSource: { type: Boolean, default: true },
+  canAdjustCrop: Boolean,
+  canOpenMarkdown: Boolean,
   keepOriginal: Boolean,
   insertImageUrl: { type: String, default: '' },
   busy: Boolean,
@@ -29,17 +32,28 @@ const props = defineProps({
   recognitionMethods: { type: Array, default: () => [] },
   recognitionMethodsLoading: Boolean,
   formulaContentOnly: Boolean,
+  allowCodeCorrection: Boolean,
 })
-const emit = defineEmits(['open-source', 'confirm', 'exclude', 'keep-original', 'insert-image', 'cloud-review', 'formula-crop-verified'])
+const emit = defineEmits(['open-source', 'open-markdown', 'confirm', 'confirm-code', 'exclude', 'keep-original', 'insert-image', 'cloud-review', 'formula-crop-verified'])
 
 const MAX_REVIEW_CONTENT_CHARS = 32000
 const TYPE_LABELS = { text: '正文', code: '代码', formula: '公式', table: '表格' }
+const EDITOR_LABELS = { formula: '修正后的 LaTeX', table: '修正后的 Markdown 表格', markdown: '修正后的 Markdown', code: '修正后的代码' }
 const SOURCE_FENCE = /^(`{3,}|~{3,})([\w+-]*)[^\r\n]*\r?\n([\s\S]*?)\r?\n\1[^\S\r\n]*$/
 const LANGUAGE = /^[A-Za-z\d_+-]{0,32}$/
+const CODE_LANGUAGE_OPTIONS = [...TERMINAL_CODE_LANGUAGES, { value: 'plaintext', label: '纯文本' }]
+
+function suggestCodeLanguages(query, respond) {
+  const search = query.trim().toLowerCase()
+  const language = terminalCodeLanguage(search)
+  respond(CODE_LANGUAGE_OPTIONS.filter(option => option.value.includes(search) || option.label.includes(search) || option.value === language))
+}
+
 const HEADING_DIVIDER = /^:?-+:?$/
 
 const inputId = useId()
 const previewHeadingId = useId()
+const languageHintId = useId()
 const methodId = useId()
 const cloudHelpId = useId()
 const editButton = ref(null)
@@ -84,6 +98,7 @@ const originalUrl = computed(() => hasFormulaCrop.value
   : fallbackUrl.value)
 const originalHref = computed(() => formulaCrop.value?.url || refreshedEvidenceUrl.value || originalUrl.value)
 const effectiveSourceLabel = computed(() => formulaCrop.value?.url ? '原文裁图' : props.sourceLabel)
+const sourcePageLabel = computed(() => `第 ${props.block.page} ${props.block.coordinateUnit === 'chapter' ? '节' : '页'}`)
 const originalLoaded = computed(() => Boolean(originalUrl.value) && loadedUrl.value === originalUrl.value)
 const formulaCropReady = computed(() => formulaCrop.value?.status === 'complete' && originalLoaded.value)
 const canCompare = computed(() => (hasFormulaCrop.value ? formulaCropReady.value : originalLoaded.value) || openedSource.value)
@@ -98,12 +113,25 @@ const mayInsertImage = computed(() => {
   return evidenceUrlIdentity(originalHref.value) === evidenceUrlIdentity(props.insertImageUrl)
 })
 const typeOptions = computed(() => {
-  if (props.formulaContentOnly) return { formula: '公式', markdown: '正文与公式' }
+  if (props.formulaContentOnly) return {
+    formula: '公式', markdown: '正文与公式', ...(props.allowCodeCorrection ? { code: TYPE_LABELS.code } : {}),
+  }
+  if (props.block.localImageScanReview) return props.block.type === 'code' ? { code: '图片内代码' } : { text: '图片内文字' }
   if (['figure', 'image'].includes(props.block.type)) return { text: '正文' }
   return props.block.type === 'formula' ? { ...TYPE_LABELS, markdown: '正文与公式' } : TYPE_LABELS
 })
+const manualCodeCorrection = computed(() => props.allowCodeCorrection && editing.value && !recognitionDraft.value)
 const recognitionSupported = computed(() => !!props.recognizeBlock && !!props.recognitionKey)
 const selectedRecognitionMethod = computed(() => props.recognitionMethods.find(option => option.value === recognitionMethod.value && option.available))
+const imageRecognitionHint = computed(() => {
+  switch (recognitionMethod.value) {
+    case 'ocr': return selectedRecognitionMethod.value?.localEndpoint === true
+      ? '使用本地 OCR 识别这张内嵌原图。' : '将这张内嵌原图提交给已配置的文字 OCR 服务。'
+    case 'deepseek_ocr': return '将这张内嵌原图提交给所选 OCR 服务。'
+    case 'vision': return '将这张内嵌原图发送给已配置的多模态模型。'
+    default: return '选择一种方式重新识别这张内嵌原图。'
+  }
+})
 const mayRecognize = computed(() => recognitionSupported.value && recognitionOpen.value && !editing.value
   && !controlsDisabled.value && !props.readonly && !!selectedRecognitionMethod.value && (!hasFormulaCrop.value || formulaCropReady.value))
 const mayCloudReview = computed(() => !!props.cloudFormulaTarget && formulaCropReady.value && !editing.value
@@ -195,12 +223,28 @@ function openSource() {
   emit('open-source')
 }
 
+function openCropFromPreview(event) {
+  if (!props.canAdjustCrop || !props.canOpenSource) return
+  event.preventDefault()
+  openSource()
+}
+
 function cloudReview() {
   if (mayCloudReview.value) emit('cloud-review')
 }
 
-const candidateType = computed(() => props.block.latexStatus === 'needs_review' ? 'formula'
-  : props.block.type === 'codeblock' ? 'code' : Object.hasOwn(TYPE_LABELS, props.block.type) ? props.block.type : 'text')
+const candidateType = computed(() => {
+  if (props.block.localImageScanReview) return props.block.type === 'code' ? 'code' : 'text'
+  if (props.block.latexStatus === 'needs_review') return 'formula'
+  return props.block.type === 'codeblock' ? 'code' : Object.hasOwn(TYPE_LABELS, props.block.type) ? props.block.type : 'text'
+})
+const resultTypeLabel = computed(() => {
+  const type = editing.value ? draftType.value : candidateType.value
+  if (!editing.value && type === 'text' && props.block.type === 'markdown') return '格式化文字'
+  if (type === 'text') return '文字'
+  if (type === 'markdown') return '正文与公式'
+  return TYPE_LABELS[type]
+})
 const candidateText = computed(() => {
   const block = props.block
   if (candidateType.value === 'formula') return block.latex || ''
@@ -220,6 +264,10 @@ const candidateHtml = computed(() => {
 })
 const hasCandidate = computed(() => Boolean(candidateText.value.trim() || candidateHtml.value))
 const draftLimit = computed(() => draftType.value === 'formula' ? MAX_EXTRACTED_LATEX_CHARS : MAX_REVIEW_CONTENT_CHARS)
+const detectedDraftLanguage = computed(() => editing.value && draftType.value === 'code' && !draftLanguage.value
+  ? detectTerminalCodeLanguage(draftText.value) : '')
+const detectedLanguageLabel = computed(() => TERMINAL_CODE_LANGUAGES.find(option => option.value === detectedDraftLanguage.value)?.label)
+const effectiveDraftLanguage = computed(() => draftType.value === 'code' ? draftLanguage.value || detectedDraftLanguage.value : '')
 const draftMath = computed(() => editing.value && draftType.value === 'formula' && draftText.value.trim()
   ? renderExtractedMath(draftText.value) : null)
 
@@ -250,7 +298,7 @@ const draftPreviewInput = computed(() => {
     inlineFormula: props.block.presentation?.placement === 'inline',
     contentType: draftType.value,
     content: draftType.value === 'formula' ? draftMath.value.latex : draftText.value,
-    ...(draftType.value === 'code' && draftLanguage.value ? { language: draftLanguage.value } : {}),
+    ...(effectiveDraftLanguage.value ? { language: effectiveDraftLanguage.value } : {}),
   }
 })
 
@@ -293,6 +341,7 @@ async function openEditor(type, content, language = '', fromRecognition = false,
 }
 
 async function beginEdit() {
+  if (props.allowCodeCorrection) return openEditor('code', '')
   const type = candidateType.value
   const content = type === 'table' && !tableSourceIsEditable(candidateText.value) ? '' : candidateText.value
   await openEditor(type, content, sourceFence.value?.[2] || '')
@@ -318,7 +367,8 @@ function hasRecognitionContent(result) {
 
 async function openRecognitionResult(result, fromBatch = false) {
   const code = result.contentType === 'code' ? result.content.trim().match(SOURCE_FENCE) : null
-  await openEditor(result.contentType, code?.[3] ?? result.content, code?.[2], true, fromBatch ? result : null)
+  const originalLanguage = props.block.localImageScanReview && result.contentType === 'code' ? sourceFence.value?.[2] : ''
+  await openEditor(result.contentType, code?.[3] ?? result.content, code?.[2] || result.language || originalLanguage, true, fromBatch ? result : null)
 }
 
 async function openBatchCandidate() {
@@ -352,7 +402,10 @@ async function startRecognition() {
     const result = await props.recognizeBlock(method)
     if (seq !== recognitionSeq || !result) return
     if (!hasRecognitionContent(result) || result.method !== method) {
-      throw new Error(props.formulaContentOnly ? '没有识别到可核对的公式。请尝试其他识别方式，或打开原文核对。' : '这次识别没有返回可核对的内容。')
+      if (props.block.localImageScanReview)
+        throw new Error(`这次未得到可替换的图片${candidateType.value === 'code' ? '代码' : '文字'}，可更换识别方式或对照原图修改。`)
+      throw new Error(props.formulaContentOnly && !props.allowCodeCorrection
+        ? '没有识别到可核对的公式。请尝试其他识别方式，或打开原文核对。' : '这次识别没有返回可核对的内容。')
     }
     recognizing.value = false
     await openRecognitionResult(result)
@@ -366,11 +419,11 @@ async function startRecognition() {
 function confirm() {
   if (!mayConfirm.value) return
   submittedAction.value = 'confirm'
-  if (!editing.value) emit('confirm', {})
-  else emit('confirm', {
+  if (!editing.value) emit('confirm', props.block.localImageScanReview ? { contentType: candidateType.value } : {})
+  else emit(manualCodeCorrection.value ? 'confirm-code' : 'confirm', {
     content: draftType.value === 'formula' ? draftMath.value.latex : draftText.value,
     contentType: draftType.value,
-    ...(draftType.value === 'code' && draftLanguage.value ? { language: draftLanguage.value } : {}),
+    ...(effectiveDraftLanguage.value ? { language: effectiveDraftLanguage.value } : {}),
   })
 }
 
@@ -396,19 +449,20 @@ function insertImage() {
 <template>
   <div class="review-comparison" :aria-busy="busy">
     <div ref="formulaCropFrame" class="review-column">
-      <h5>{{ effectiveSourceLabel }} <span>第 {{ block.page }} 页</span></h5>
+      <h5>{{ effectiveSourceLabel }} <span>{{ sourcePageLabel }}</span></h5>
       <a
         v-if="originalUrl"
         :key="originalUrl"
         :href="originalHref"
         class="review-original"
-        target="_blank"
+        :target="canAdjustCrop && canOpenSource ? undefined : '_blank'"
         rel="noopener noreferrer"
-        :aria-label="`在新标签中打开第 ${block.page} 页${effectiveSourceLabel}`"
+        :aria-label="canAdjustCrop && canOpenSource ? `打开${sourcePageLabel}原文并调整截图` : `在新标签中打开${sourcePageLabel}${effectiveSourceLabel}`"
+        @click.exact="openCropFromPreview"
       >
         <img
           :src="originalUrl"
-          :alt="`第 ${block.page} 页${effectiveSourceLabel}`"
+          :alt="`${sourcePageLabel}${effectiveSourceLabel}`"
           loading="lazy"
           decoding="async"
           @load="onImageResult"
@@ -416,24 +470,30 @@ function insertImage() {
         />
       </a>
       <p v-if="formulaCrop?.status === 'possible-clipping'" class="review-hint review-crop-warning" role="status">
-        裁图可能不全，请打开原文核对。
+        {{ canAdjustCrop && canOpenSource ? '裁图可能不全，可打开原文重新框选。' : '裁图可能不全，请打开原文核对。' }}
       </p>
       <p v-else-if="formulaCrop && formulaCrop.status !== 'complete'" class="review-hint review-crop-warning" role="status">
-        无法核验裁图范围，请打开原文核对。
+        {{ canAdjustCrop && canOpenSource ? '当前截图范围不可用，可在原文页上重新框选。' : '无法核验裁图范围，请打开原文核对。' }}
       </p>
       <p v-else-if="originalUrl && !originalLoaded || hasFormulaCrop && !formulaCrop" class="review-hint">正在加载原文…</p>
+      <p v-else-if="!originalUrl && block.localImageScanReview" class="review-hint">内嵌原图未能加载。<template v-if="canOpenSource">可打开原文对照。</template></p>
       <p v-else-if="!originalUrl" class="review-hint">
         {{ canOpenSource ? '当前区域无法生成图片，可打开原文对照。' : '当前区域暂无可用的原文图片。' }}
       </p>
-      <el-button v-if="canOpenSource" size="small" plain @click="openSource">打开原文</el-button>
+      <div v-if="canOpenSource || canOpenMarkdown" class="review-actions">
+        <el-button v-if="canOpenSource" size="small" plain @click="openSource">{{ canAdjustCrop ? '打开原文并调整截图' : '打开原文' }}</el-button>
+        <el-button v-if="canOpenMarkdown" size="small" plain @click="emit('open-markdown')">打开结构化 MD</el-button>
+      </div>
     </div>
 
     <div class="review-column">
-      <h5>识别结果</h5>
+      <h5>{{ editing ? (recognitionDraft ? '待替换结果' : '修改后类型') : '识别结果' }}
+        <el-tag v-if="editing || (hasCandidate && !$slots.results)" size="small" effect="plain">{{ resultTypeLabel }}</el-tag>
+      </h5>
       <template v-if="editing">
         <p v-if="recognitionDraft" class="review-hint" role="status">已生成新的识别结果，请对照原文后确认替换。</p>
         <div class="review-editor-options">
-          <label v-if="Object.keys(typeOptions).length > 1">
+          <label v-if="!manualCodeCorrection && Object.keys(typeOptions).length > 1">
             <span>内容类型</span>
             <el-select v-model="draftType" size="small" :disabled="controlsDisabled" aria-label="选择修正后的内容类型">
               <el-option v-for="(label, value) in typeOptions" :key="value" :label="label" :value="value" />
@@ -441,11 +501,18 @@ function insertImage() {
           </label>
           <label v-if="draftType === 'code'">
             <span>编程语言</span>
-            <el-input v-model="draftLanguage" size="small" maxlength="32" placeholder="例如 Java" :disabled="controlsDisabled" aria-label="编程语言" />
+            <el-autocomplete v-model="draftLanguage" :fetch-suggestions="suggestCodeLanguages" size="small"
+              maxlength="32" placeholder="留空自动识别" :disabled="controlsDisabled" aria-label="编程语言"
+              :aria-describedby="detectedLanguageLabel ? languageHintId : undefined">
+              <template #default="{ item }">{{ item.label }}</template>
+            </el-autocomplete>
           </label>
         </div>
+        <p v-if="detectedLanguageLabel" :id="languageHintId" class="review-hint" role="status">
+          自动识别为 {{ detectedLanguageLabel }}
+        </p>
         <label :for="inputId" class="review-editor-label">
-          {{ draftType === 'formula' ? '修正后的 LaTeX' : draftType === 'table' ? '修正后的 Markdown 表格' : draftType === 'markdown' ? '修正后的 Markdown' : '修正后的内容' }}
+          {{ EDITOR_LABELS[draftType] || '修正后的内容' }}
         </label>
         <el-input
           :id="inputId"
@@ -488,7 +555,7 @@ function insertImage() {
       <p v-if="batchError && !editing" class="review-hint">{{ batchError }}</p>
       <p v-if="readonly" class="review-hint">{{ lockedMessage }}</p>
       <template v-else>
-        <p v-if="!canCompare && !originalUrl && canOpenSource" class="review-hint">打开原文对照后即可确认。</p>
+        <p v-if="!$slots.actions && !canCompare && !originalUrl && canOpenSource" class="review-hint">打开原文对照后即可确认。</p>
         <div class="review-actions">
           <slot v-if="!editing && $slots.actions" name="actions" :can-compare="canCompare" :disabled="controlsDisabled || recognitionOpen" />
           <template v-else>
@@ -509,7 +576,7 @@ function insertImage() {
               @click="confirm"
             >{{ recognitionDraft ? '确认替换' : editing ? '保存并确认' : '确认无误' }}</el-button>
             <el-button v-if="editing" size="small" :disabled="controlsDisabled" @click="cancelEdit">{{ recognitionDraft ? '取消' : '取消修改' }}</el-button>
-            <el-button v-else ref="editButton" size="small" :disabled="controlsDisabled" @click="beginEdit">修改</el-button>
+            <el-button v-else-if="!allowCodeCorrection" ref="editButton" size="small" :disabled="controlsDisabled" @click="beginEdit">修改</el-button>
             <el-button
               v-if="!editing && hasRecognitionContent(batchCandidate)"
               ref="batchCandidateButton"
@@ -540,8 +607,15 @@ function insertImage() {
               :disabled="controlsDisabled"
               :loading="busy && submittedAction === 'exclude'"
               @click="exclude"
-            >排除</el-button>
+            >{{ block.localImageScanReview ? '排除识别文字' : '排除' }}</el-button>
           </template>
+          <el-button
+            v-if="allowCodeCorrection && !editing"
+            ref="editButton"
+            size="small"
+            :disabled="controlsDisabled || recognitionOpen"
+            @click="beginEdit"
+          >改为代码</el-button>
           <el-button
             v-if="recognitionSupported && !editing"
             ref="recognitionButton"
@@ -585,9 +659,11 @@ function insertImage() {
             />
           </el-select>
           <p v-if="recognitionMethodsLoading" class="review-hint" role="status">正在检查识别方式…</p>
-          <p v-else-if="!recognitionMethods.some(option => option.available)" class="review-hint">暂无可用的识别方式，请检查模型设置。</p>
+          <p v-else-if="!recognitionMethods.some(option => option.available)" class="review-hint" role="status">暂无可用的识别方式，请检查 OCR 服务或模型设置。</p>
           <p v-else class="review-hint">
-            <template v-if="recognitionMethod === 'deepseek_ocr'">仅将当前内容块的原文裁图提交给云端 OCR。</template>
+            <template v-if="block.localImageScanReview">{{ imageRecognitionHint }}</template>
+            <template v-else-if="recognitionMethod === 'deepseek_ocr'">仅将当前内容块的原文裁图提交给云端 OCR。</template>
+            <template v-else-if="allowCodeCorrection">只识别当前原文裁图，按识别到的公式或代码预览。</template>
             <template v-else-if="formulaContentOnly">只识别当前原文裁图。图中的多条公式按原图顺序预览。</template>
             <template v-else-if="recognitionMethod === 'vision' && block.type === 'formula'">只识别当前裁图，并按原图顺序预览其中的正文和公式。</template>
             <template v-else>只识别当前内容块。</template>
@@ -699,7 +775,6 @@ function insertImage() {
 }
 .review-editor-label, .review-actions { margin-top: 8px; }
 .review-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.review-column > :deep(.el-button) { display: flex; }
 .review-recognition {
   display: grid;
   justify-items: start;

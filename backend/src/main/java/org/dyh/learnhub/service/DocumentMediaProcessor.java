@@ -1,5 +1,7 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.apache.pdfbox.Loader;
@@ -34,9 +36,13 @@ public class DocumentMediaProcessor {
     private static final Set<String> IMAGES = Set.of("png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp");
     private static final Pattern WORD_IMAGE = Pattern.compile("!\\[([^]]*)]\\((?:word|ppt|xlsx):[^)\\r\\n]+\\)");
     private static final String LOCAL_SCAN_NOTICE="本次要求 Office 图片使用高精度扫描：";
-    private static final Pattern LOCAL_ATTEMPTS=Pattern.compile("；尝试次数：([0-9]{1,9})$");
+    private static final String EPUB_SCAN_NOTICE="本次要求 EPUB 插图使用本地 OCR：" + EpubImageOcr.PROFILE;
+    private static final Pattern LOCAL_ATTEMPTS=Pattern.compile("；尝试次数：([0-9]{1,9})(?:；|$)");
+    private static final Pattern LOCAL_SCAN_ASSET = Pattern.compile("assets/[a-f0-9]{64}\\.png");
     private static final Pattern LOCAL_TASK_ATTEMPTS=Pattern.compile("；本任务尝试次数：([0-2])(?:；|$)");
     private static final Pattern LOCAL_OUTCOME=Pattern.compile("；结果：(accepted|empty|needs_review|request_failed|batch_limit)(?:；|$)");
+    private static final Pattern LOCAL_COUNTS=Pattern.compile("；合格块：([0-9]{1,6})；待核对块：([0-9]{1,6})");
+    private static final String EPUB_POLICY="；置信规则："+EpubOcrConfidence.VERSION;
     private final PdfLayoutExtractor layout;
     private final DocumentOcrClient ocr;
     private final DocumentVisionClient vision;
@@ -53,6 +59,10 @@ public class DocumentMediaProcessor {
 
     @org.springframework.beans.factory.annotation.Autowired
     public void setStructureClient(DocumentStructureClient structure) { this.structure = structure; }
+
+    public boolean epubImageOcrConfigured() {
+        return EpubImageOcr.configured(ocr, structure) != null;
+    }
 
     public Extraction process(Long fileId, Path source, String ext, Extraction input, boolean force) {
         return process(fileId,source,ext,input,force,true);
@@ -79,6 +89,7 @@ public class DocumentMediaProcessor {
 
     public Extraction process(Long fileId,Path source,String ext,Extraction input,boolean force,boolean allowVision,
                               boolean forceLocalScan,LocalScanSession session) {
+        if (forceLocalScan && "epub".equalsIgnoreCase(ext)) input = upgradeEpubImageReviews(input);
         return process(fileId,source,ext,input,force,allowVision,forceLocalScan,null,session);
     }
 
@@ -90,20 +101,29 @@ public class DocumentMediaProcessor {
     private Extraction process(Long fileId, Path source, String ext, Extraction input, boolean force, boolean allowVision,
                                boolean forceLocalScan, Set<Integer> pageNumbers,LocalScanSession session) {
         if (input == null) throw new IllegalArgumentException("缺少抽取结果");
-        boolean localScan=allowVision && structure!=null && structure.configured()
+        boolean epub = "epub".equalsIgnoreCase(ext);
+        if (epub) allowVision = false;
+        boolean localScan=epub ? forceLocalScan : allowVision && structure!=null && structure.configured()
                 && DocumentFormatAdapter.structured(ext==null?"":ext.toLowerCase(java.util.Locale.ROOT))
                 && (forceLocalScan || pendingLocalScans(input)>0);
-        Context context = new Context(input, allowVision, pageNumbers, localScan,session);
+        Context context = new Context(input, allowVision, pageNumbers, localScan,session, epub);
+        if (epub && localScan) {
+            context.epubOcr = EpubImageOcr.configured(ocr, structure);
+            if (context.epubOcr == null) {
+                context.warn("未配置本地 EPUB 插图 OCR，已保留插图，配置后可继续识别。", true);
+                return context.result();
+            }
+        }
         if (!slots.tryAcquire()) { context.warn("图片处理繁忙，原图及未处理范围已保留，请稍后重试", true); return context.result(); }
         Future<Extraction> future;
         try {
-            future = workers.submit(() -> {
+            future = workers.submit(ModelUsageRun.wrapCallable("资料图片处理", () -> {
                 try { run(fileId, source, ext == null ? "" : ext.toLowerCase(java.util.Locale.ROOT), input, force, context); }
                 catch (Stopped stopped) { context.warn("图片处理达到 180 秒预算，剩余区域待处理；再次处理可复用缓存继续", true); }
                 catch (Exception failed) { context.warn("图片资源未能处理，已保留原件；请检查文件格式或派生目录", false); }
                 finally { slots.release(); }
                 return context.result();
-            });
+            }));
         } catch (RuntimeException unavailable) {
             slots.release(); context.warn("图片处理服务不可用", true); return context.result();
         }
@@ -148,6 +168,10 @@ public class DocumentMediaProcessor {
         Set<String> reviewedLocalImages = context.localScan ? page.blocks().stream()
                 .filter(block -> localScanBlock(block) && DocumentBlockReview.hasLocalScanDecision(block))
                 .map(DocumentMediaProcessor::localScanParent).collect(java.util.stream.Collectors.toSet()) : Set.of();
+        Map<String,Block> epubMarkers = new LinkedHashMap<>();
+        if (context.epubOcr != null) for (Block block : page.blocks()) {
+            if (currentLocalMarker(block)) epubMarkers.put(localScanParent(block), block);
+        }
         // Legacy successful annotations are separate reliable evidence, not proof of the new review outcome.
         if (context.localScan) for (Block old:page.blocks()) if (localScanBlock(old) && reliable(old)
                 && !DocumentBlockReview.hasLocalScanDecision(old)
@@ -185,13 +209,26 @@ public class DocumentMediaProcessor {
             }
             boolean picture = DocumentBlockReview.isFigure(block);
             boolean physicalPicture = picture && physicalPage;
-            if (!(physicalPicture || "figure".equals(block.type()) || "formula".equals(block.type())) || whole && picture) {
+            if (!(physicalPicture || context.epub && picture || "figure".equals(block.type()) || "formula".equals(block.type())) || whole && picture) {
                 result.add(block); continue;
+            }
+            if (context.epubOcr != null && picture) {
+                Block marker = epubMarkers.get(block.id());
+                if (marker != null && java.util.Objects.equals(marker.src(), block.src())
+                        && (DocumentBlockReview.hasLocalScanDecision(marker) || Set.of("accepted","empty","needs_review").contains(localOutcome(marker))
+                        || "request_failed".equals(localOutcome(marker)) && (context.hasFreshLocalWork || context.localSession.attempts(block.src()) >= 2))) {
+                    result.add(block);
+                    continue;
+                }
+                if (context.localCalls >= context.maxLocalRegions() && !context.localResults.containsKey(block.src())) {
+                    result.add(block);
+                    continue;
+                }
             }
             try {
                 Region region = region(source, page, block, document, assets, context);
                 Block retained = physicalPicture ? retainStandalonePicture(page, region, block) : null;
-                List<Block> processed = retained == null
+                List<Block> processed = context.epub && picture && context.epubOcr == null ? List.of(locatedBlock(region, block)) : retained == null
                         ? processRegion(region, block, assets, force, context, !reviewedLocalImages.contains(block.id()))
                         : List.of(retained);
                 result.addAll(processed);
@@ -274,6 +311,8 @@ public class DocumentMediaProcessor {
             return new Region(assets.presentation(source, block.src()), null, 0, 0, false);
         if (block.src() != null && block.src().startsWith("xlsx:"))
             return new Region(assets.spreadsheet(source, block.src()), null, 0, 0, false);
+        if (block.src() != null && block.src().startsWith("epub:"))
+            return new Region(assets.save(EpubDocumentReader.image(source, block.src())), null, 0, 0, false);
         if (document == null && context.structured && "px".equals(page.coordinateUnit())) {
             if (block.rect() == null) throw new IllegalArgumentException();
             return new Region(assets.raster(source, page.page() - 1, block.rect()), block.rect(), page.width(), page.height(), false);
@@ -305,7 +344,7 @@ public class DocumentMediaProcessor {
     private List<Block> processRegion(Region region, Block original, DocumentMediaAssets assets, boolean force,
                                       Context context, boolean localOcr) throws Exception {
         boolean retainedQuestion = original.presentation() != null && original.presentation().questionText() != null;
-        LocalScan scanned=context.localScan && localOcr && !retainedQuestion ? scanOfficeImage(region,assets,context) : null;
+        LocalScan scanned=context.localScan && localOcr && (context.epub || !retainedQuestion) ? scanImage(region,assets,context) : null;
         List<Block> result;
         try { result=processRegionVisual(region,original,assets,force,context,localOcr && scanned==null); }
         catch (Stopped stopped) { throw stopped; }
@@ -318,15 +357,18 @@ public class DocumentMediaProcessor {
         if (scanned==null) return result;
         context.locallyProcessed.add(original.id());
         var output=new ArrayList<>(result);
-        String quality=!scanned.text().isBlank()?"accepted":scanned.complete()?"empty"
+        boolean code = scanned.language() != null;
+        String quality=scanned.acceptedBlocks() > 0 && !scanned.text().isBlank()?"accepted":scanned.complete()?"empty"
                 : "needs_review".equals(scanned.outcome())?"local_scan_review"
                 : "request_failed".equals(scanned.outcome())?"local_scan_failed":"pending";
-        output.add(new Block(original.id()+"-local-scan","para",scanned.text(),scanned.text(),original.page(),region.rect(),
+        output.add(new Block(original.id()+"-local-scan",code ? "code" : "para",scanned.text(),scanned.text(),original.page(),region.rect(),
                 region.width(),region.height(),scanned.confidence(),quality,"accepted".equals(quality),-1,-1,0,
-                region.asset().src(),null,null,"本地高精度扫描："+DocumentStructureClient.PROFILE+"；结果："+scanned.outcome()
+                region.asset().src(),null,null,(context.epub ? "本地图片扫描：" : "本地高精度扫描：")+scanned.profile()+"；结果："+scanned.outcome()
                         +"；合格块："+scanned.acceptedBlocks()+"；待核对块："+scanned.rejectedBlocks()
-                        +"；本任务尝试次数："+context.localSession.attempts(region.asset().src())+"；尝试次数："+scanned.attempts(),null,-1,-1,
-                new Presentation(null,"annotation",null,null,null,"local-scan:"+DocumentStructureClient.PROFILE+":"+region.asset().src())));
+                        +"；本任务尝试次数："+context.localSession.attempts(region.asset().src())+"；尝试次数："+scanned.attempts()
+                        +(context.epub ? EPUB_POLICY + reviewReason(scanned.reason()) : ""),
+                code ? DocumentMarkdownWriter.fenced(scanned.text(), scanned.language()) : null,-1,-1,
+                new Presentation(null,code ? "block" : "annotation",null,null,null,"local-scan:"+scanned.profile()+":"+region.asset().src())));
         return List.copyOf(output);
     }
 
@@ -337,7 +379,7 @@ public class DocumentMediaProcessor {
         Presentation presentation = located.presentation();
         String image = "![原图](" + region.asset().src() + ")";
         if (presentation != null && presentation.questionText() != null) return List.of(located);
-        if (context.structured && (!context.allowVision || "formula".equals(original.type()))) return List.of(located);
+        if (context.epub || context.structured && (!context.allowVision || "formula".equals(original.type()))) return List.of(located);
         if ("formula".equals(original.type()) && original.latex() != null && "restored".equals(original.latexStatus()))
             return List.of(copy(located, region.asset().src(), original.quality(), original.indexed(), original.cleanText(),
                     original.latex(), original.latexStatus(), original.latexMessage(), image + "\n\n$$\n" + original.latex() + "\n$$"));
@@ -472,76 +514,99 @@ public class DocumentMediaProcessor {
     }
 
     private record LocalScan(String profile,String image,String text,Double confidence,boolean complete,String outcome,int attempts,
-                             int acceptedBlocks,int rejectedBlocks) { }
+                             int acceptedBlocks,int rejectedBlocks,String language,int assessmentVersion,String reason) {
+        LocalScan(String profile,String image,String text,Double confidence,boolean complete,String outcome,int attempts,
+                  int acceptedBlocks,int rejectedBlocks) {
+            this(profile,image,text,confidence,complete,outcome,attempts,acceptedBlocks,rejectedBlocks,null,0,null);
+        }
+    }
 
-    private LocalScan scanOfficeImage(Region region,DocumentMediaAssets assets,Context context) throws Exception {
+    private LocalScan scanImage(Region region,DocumentMediaAssets assets,Context context) throws Exception {
         String image=region.asset().src();
         if (context.localResults.containsKey(image)) return context.localResults.get(image);
         Path directory=assets.root.resolve("local-scan");
         if (Files.isSymbolicLink(directory)) throw new IllegalStateException("本地扫描缓存目录无效");
         Files.createDirectories(directory);
-        Path cache=directory.resolve(DocumentVisionClient.hash(image+"\n"+DocumentStructureClient.PROFILE+"\n"+STRUCTURED_PIPELINE_VERSION)+".json");
+        String profile = context.epub ? EpubImageOcr.PROFILE : DocumentStructureClient.PROFILE;
+        String cacheIdentity = context.epub ? context.epubOcr.cacheIdentity() : profile;
+        Path cache=directory.resolve(DocumentVisionClient.hash(image+"\n"+cacheIdentity+"\n"+STRUCTURED_PIPELINE_VERSION)+".json");
         LocalScan result=null;
         try {
             if (!Files.isSymbolicLink(cache) && Files.isRegularFile(cache,LinkOption.NOFOLLOW_LINKS) && Files.size(cache)<=LOCAL_CACHE_BYTES) {
                 var saved=json.readValue(Files.readAllBytes(cache),LocalScan.class);
-                if (DocumentStructureClient.PROFILE.equals(saved.profile()) && image.equals(saved.image())
+                if (profile.equals(saved.profile()) && image.equals(saved.image())
                         && (saved.complete() && Set.of("accepted","empty").contains(String.valueOf(saved.outcome()))
                             || !saved.complete() && Set.of("request_failed","needs_review").contains(String.valueOf(saved.outcome())))
                         && saved.attempts()>0 && saved.attempts()<999_999_999
                         && saved.text()!=null && saved.text().length()<=60_000
-                        && (saved.confidence()==null || Double.isFinite(saved.confidence()) && saved.confidence()>=.65 && saved.confidence()<=1))
+                        && (saved.language()==null || context.epub && saved.language().matches("[a-zA-Z0-9_+\\-]{0,24}")
+                                && ("needs_review".equals(saved.outcome()) || saved.complete() && saved.assessmentVersion()==EpubOcrConfidence.VERSION
+                                    && "accepted".equals(saved.outcome())))
+                        && (saved.confidence()==null || Double.isFinite(saved.confidence()) && saved.confidence()>=(context.epub?0:.65) && saved.confidence()<=1))
                     result=new LocalScan(saved.profile(),saved.image(),saved.text(),saved.confidence(),saved.complete(),
                             saved.complete()?saved.text().isBlank()?"empty":"accepted":saved.outcome(),Math.max(1,saved.attempts()),
-                            saved.acceptedBlocks(),saved.rejectedBlocks());
+                            saved.acceptedBlocks(),saved.rejectedBlocks(),saved.language(),saved.assessmentVersion(),saved.reason());
             }
         } catch (Exception invalid) { /* Invalid or older generations never suppress a fresh local scan. */ }
+        if (context.epub && result != null && result.assessmentVersion()<EpubOcrConfidence.VERSION && "needs_review".equals(result.outcome())) {
+            result=reassess(result);
+            writeLocalScan(cache,directory,result);
+        }
         boolean retry=result!=null && !result.complete() && "request_failed".equals(result.outcome())
                 && context.localSession.attempts(image)<2 && !context.hasFreshLocalWork;
         if (result==null || retry) {
-            if (context.localCalls>=MAX_REGIONS) context.warn("图片本地扫描达到本批 12 个区域上限，剩余图片可继续扫描",true);
+            if (context.localCalls>=context.maxLocalRegions()) context.warn("图片本地扫描达到本批 "+context.maxLocalRegions()+" 个区域上限，剩余图片可继续扫描",true);
             else try {
                 Duration allowed=remaining(context);
                 context.localCalls++;
                 context.localSession.attempted(image);
                 int attempts=result==null?1:result.attempts()+1;
                 // Record the request before entering the client, so exceptions are an attempted failure, not a batch skip.
-                result=new LocalScan(DocumentStructureClient.PROFILE,image,"",null,false,"request_failed",attempts,0,0);
-                var response=structure.recognize(region.asset().png(),allowed); check(context);
-                List<String> text=new ArrayList<>(); List<Double> scores=new ArrayList<>(); int rejected=0;
-                for (var block:response.blocks()) {
-                    if ("formula".equals(block.type())) { rejected++; continue; }
-                    if ("figure".equals(block.type())) continue;
-                    String raw="table".equals(block.type())?block.rows().stream().map(row -> String.join("\t",row))
-                            .collect(java.util.stream.Collectors.joining("\n")):block.text();
-                    String clean=DocumentTextService.tidy(raw);
-                    if (clean.isBlank()) continue;
-                    if (block.confidence()!=null && block.confidence()>=.65 && "accepted".equals(quality(clean,block.confidence()))) {
-                        text.add(clean); scores.add(block.confidence());
-                    } else rejected++;
-                }
-                String joined=String.join("\n\n",text);
-                Double confidence=scores.stream().mapToDouble(Double::doubleValue).average().stream().boxed().findFirst().orElse(null);
-                if (rejected==0 && joined.length()<=60_000) {
-                    result=new LocalScan(DocumentStructureClient.PROFILE,image,joined,confidence,true,joined.isBlank()?"empty":"accepted",attempts,scores.size(),0);
-                    context.info("Office 图片文字已通过本地高精度扫描，视觉缓存未替代本轮扫描");
-                } else {
-                    boolean fits=joined.length()<=60_000;
-                    result=new LocalScan(DocumentStructureClient.PROFILE,image,fits?joined:"",fits?confidence:null,false,"needs_review",attempts,
-                            fits?scores.size():0,rejected+(fits?0:scores.size()));
-                    context.warn("图片本地扫描含未通过质量检查的文字，旧正文和原图保留",false);
-                }
+                result=new LocalScan(profile,image,"",null,false,"request_failed",attempts,0,0);
+                if (context.epub) {
+                    var transcript=context.epubOcr.recognize(region.asset().png(),allowed);
+                    boolean complete=transcript.rejected()==0;
+                    result=new LocalScan(profile,image,transcript.text(),transcript.confidence(),complete,
+                            complete ? transcript.text().isBlank()?"empty":"accepted" : "needs_review",
+                            attempts,transcript.accepted(),transcript.rejected(),transcript.language(),EpubOcrConfidence.VERSION,transcript.reason());
+                } else result = scanOfficeImage(region, allowed, attempts, context);
             } catch (Stopped stopped) { throw stopped; }
             catch (Exception failed) { context.warn("图片本地高精度扫描未完成，旧正文和原图保留",false); }
             finally {
                 if (result!=null && result.attempts()>0) writeLocalScan(cache,directory,result);
             }
         }
-        if (result==null) result=new LocalScan(DocumentStructureClient.PROFILE,image,"",null,false,"batch_limit",0,0,0);
+        if (result==null) result=new LocalScan(profile,image,"",null,false,"batch_limit",0,0,0);
         if ("needs_review".equals(result.outcome()) || "request_failed".equals(result.outcome()))
             context.warn("本地图片扫描仍有需核对或请求失败区域，已保留合格文字与原图",false);
         context.localResults.put(image,result);
         return result;
+    }
+
+    private LocalScan scanOfficeImage(Region region, Duration allowed, int attempts, Context context) {
+        var response=structure.recognize(region.asset().png(),allowed); check(context);
+        List<String> text=new ArrayList<>(); List<Double> scores=new ArrayList<>(); int rejected=0;
+        for (var block:response.blocks()) {
+            if ("formula".equals(block.type())) { rejected++; continue; }
+            if ("figure".equals(block.type())) continue;
+            String raw="table".equals(block.type())?block.rows().stream().map(row -> String.join("\t",row))
+                    .collect(java.util.stream.Collectors.joining("\n")):block.text();
+            String clean=DocumentTextService.tidy(raw);
+            if (clean.isBlank()) continue;
+            if (block.confidence()!=null && block.confidence()>=.65 && "accepted".equals(quality(clean,block.confidence()))) {
+                text.add(clean); scores.add(block.confidence());
+            } else rejected++;
+        }
+        String joined=String.join("\n\n",text), image=region.asset().src();
+        Double confidence=scores.stream().mapToDouble(Double::doubleValue).average().stream().boxed().findFirst().orElse(null);
+        boolean fits=joined.length()<=60_000;
+        if (rejected==0 && fits) {
+            context.info("Office 图片文字已通过本地高精度扫描，视觉缓存未替代本轮扫描");
+            return new LocalScan(DocumentStructureClient.PROFILE,image,joined,confidence,true,joined.isBlank()?"empty":"accepted",attempts,scores.size(),0);
+        }
+        context.warn("图片本地扫描含未通过质量检查的文字，旧正文和原图保留",false);
+        return new LocalScan(DocumentStructureClient.PROFILE,image,fits?joined:"",fits?confidence:null,false,"needs_review",attempts,
+                fits?scores.size():0,rejected+(fits?0:scores.size()));
     }
 
     private void writeLocalScan(Path cache,Path directory,LocalScan result) throws Exception {
@@ -555,12 +620,38 @@ public class DocumentMediaProcessor {
         } finally { Files.deleteIfExists(temporary); }
     }
 
-    private static boolean localScanBlock(Block block) {
+    static boolean localScanBlock(Block block) {
         return block.id()!=null && block.id().endsWith("-local-scan") && block.presentation()!=null && block.presentation().sourceRef()!=null
                 && block.presentation().sourceRef().startsWith("local-scan:");
     }
 
-    private static String localScanParent(Block block) { return block.id().substring(0,block.id().length()-"-local-scan".length()); }
+    private static boolean currentLocalMarker(Block block) {
+        if (!localScanBlock(block) || block.src() == null || !LOCAL_SCAN_ASSET.matcher(block.src()).matches()) return false;
+        String ref=block.presentation().sourceRef();
+        return ref.equals("local-scan:"+DocumentStructureClient.PROFILE+":"+block.src())
+                || ref.equals("local-scan:"+EpubImageOcr.PROFILE+":"+block.src());
+    }
+
+    static String localScanParent(Block block) { return block.id().substring(0,block.id().length()-"-local-scan".length()); }
+
+    static boolean localScanNeedsReview(Block block) {
+        return currentLocalMarker(block) && ("para".equals(block.type()) && "annotation".equals(block.presentation().placement())
+                || "code".equals(block.type()) && block.presentation().sourceRef().startsWith("local-scan:"+EpubImageOcr.PROFILE+":")
+                    && "block".equals(block.presentation().placement()))
+                && (block.indexed() ? "accepted".equals(block.quality()) : "local_scan_review".equals(block.quality()))
+                && !DocumentBlockReview.hasLocalScanDecision(block) && "needs_review".equals(localOutcome(block))
+                && localAttempts(block) > 0;
+    }
+
+    static boolean epubImageNeedsReview(Block block) {
+        return localScanNeedsReview(block) && block.presentation().sourceRef().equals("local-scan:"+EpubImageOcr.PROFILE+":"+block.src());
+    }
+
+    static boolean officeScanRegion(Block block) {
+        return Set.of("figure","image","formula").contains(String.valueOf(block.type()))
+                && block.id() != null && !block.id().contains("-vision-formula-")
+                && (officeSource(block.src()) || block.src() != null && (block.src().startsWith("assets/") || block.src().startsWith("epub:")));
+    }
 
     public record LocalScanProgress(boolean requested,int regions,int completed,int actualAttempted,int unattempted,
                                     int needsReview,int failed,int retryableFailures,int acceptedTextRegions,int acceptedTextChars) {
@@ -587,24 +678,79 @@ public class DocumentMediaProcessor {
         return "unknown";
     }
 
+    private static String reviewReason(String reason) {
+        return reason == null || reason.isBlank() ? "" : "；核对原因："+reason;
+    }
+
+    private static LocalScan reassess(LocalScan scan) {
+        String reason=scan.language()!=null ? EpubOcrConfidence.codeReason(scan.text(),scan.confidence(),false,false,false)
+                : EpubOcrConfidence.legacyTextReason(scan.text(),scan.confidence(),scan.acceptedBlocks(),scan.rejectedBlocks());
+        boolean complete=reason.isEmpty();
+        int accepted=complete&&!scan.text().isBlank()?Math.max(1,scan.acceptedBlocks()):scan.acceptedBlocks();
+        return new LocalScan(scan.profile(),scan.image(),scan.text(),scan.confidence(),complete,
+                complete?(scan.text().isBlank()?"empty":"accepted"):"needs_review",scan.attempts(),accepted,
+                complete?0:Math.max(1,scan.rejectedBlocks()),scan.language(),EpubOcrConfidence.VERSION,reason);
+    }
+
+    /** Reassess existing EPUB markers without touching the archive, the OCR services or unrelated edits. */
+    public static Extraction upgradeEpubImageReviews(Extraction input) {
+        if (input==null) return null;
+        List<Page> pages=new ArrayList<>(input.pages().size());
+        boolean changed=false;
+        for (Page page:input.pages()) {
+            if (!"chapter".equals(page.coordinateUnit())) { pages.add(page); continue; }
+            Map<String,Block> parents=new LinkedHashMap<>();
+            Set<String> duplicates=new java.util.HashSet<>();
+            for (Block block:page.blocks()) {
+                if (parents.putIfAbsent(block.id(),block)!=null) duplicates.add(block.id());
+            }
+            List<Block> updated=null;
+            for (int i=0;i<page.blocks().size();i++) {
+                Block old=page.blocks().get(i);
+                if (!currentLocalMarker(old) || old.cleanText()==null || !old.presentation().sourceRef().startsWith("local-scan:"+EpubImageOcr.PROFILE+":")
+                        || !localScanNeedsReview(old) || old.latexMessage().contains(EPUB_POLICY)
+                        || duplicates.contains(old.id()) || duplicates.contains(localScanParent(old))) continue;
+                Block image=parents.get(localScanParent(old));
+                if (image==null || !DocumentBlockReview.isFigure(image) || !old.src().equals(image.src())
+                        || image.page()!=page.page() || old.page()!=page.page()) continue;
+                var counts=LOCAL_COUNTS.matcher(old.latexMessage());
+                if (!counts.find()) continue;
+                boolean code="code".equals(old.type());
+                LocalScan scan=reassess(new LocalScan(EpubImageOcr.PROFILE,old.src(),old.cleanText(),old.confidence(),false,"needs_review",
+                        localAttempts(old),Integer.parseInt(counts.group(1)),Integer.parseInt(counts.group(2)),code?"":null,0,null));
+                String message=old.latexMessage().replace("；结果：needs_review","；结果："+scan.outcome());
+                message=LOCAL_COUNTS.matcher(message).replaceFirst("；合格块："+scan.acceptedBlocks()+"；待核对块："+scan.rejectedBlocks())
+                        + EPUB_POLICY + reviewReason(scan.reason());
+                boolean indexed=scan.acceptedBlocks()>0 && !scan.text().isBlank();
+                String quality=indexed?"accepted":scan.complete()?"empty":"local_scan_review";
+                Block replacement=copy(old,old.src(),quality,indexed,old.cleanText(),old.latex(),old.latexStatus(),message,old.markdown());
+                if (updated==null) updated=new ArrayList<>(page.blocks());
+                updated.set(i,replacement);
+            }
+            changed|=updated!=null;
+            pages.add(updated==null ? page : new Page(page.page(),page.width(),page.height(),page.coordinateUnit(),page.method(),List.copyOf(updated),page.label()));
+        }
+        if (!changed) return input;
+        return DocumentMarkdownWriter.render(new Extraction(input.status(),input.text(),input.chars(),input.error(),
+                input.sourceSha256(),input.pipelineVersion(),List.copyOf(pages),input.report()));
+    }
+
     static LocalScanProgress localScanProgress(Extraction extraction) {
-        boolean requested=extraction.report().warnings().contains(LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE);
+        boolean requested=extraction.report().warnings().contains(LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE)
+                || extraction.report().warnings().contains(EPUB_SCAN_NOTICE);
         int regions=0,completed=0,attempted=0,unattempted=0,review=0,failed=0,retryable=0,textRegions=0,textChars=0;
         for (var page:extraction.pages()) {
             Map<String,Block> markers=new java.util.HashMap<>();
-            for (var block:page.blocks()) if (localScanBlock(block)
-                    && block.presentation().sourceRef().startsWith("local-scan:"+DocumentStructureClient.PROFILE+":")) {
+            for (var block:page.blocks()) if (currentLocalMarker(block)) {
                 // Older reports could fill the warning budget before saving the request notice.
                 requested=true;
                 markers.put(localScanParent(block),block);
             }
             for (var block:page.blocks()) {
-                if (!Set.of("figure","image","formula").contains(String.valueOf(block.type())) || block.id()==null || block.id().contains("-vision-formula-")
-                        || !(officeSource(block.src()) || block.src()!=null && block.src().startsWith("assets/"))) continue;
+                if (!officeScanRegion(block)) continue;
                 regions++;
                 Block marker=markers.get(block.id());
-                if (marker==null || !java.util.Objects.equals(block.src(),marker.src())
-                        || !marker.presentation().sourceRef().equals("local-scan:"+DocumentStructureClient.PROFILE+":"+block.src())) {
+                if (marker==null || !java.util.Objects.equals(block.src(),marker.src())) {
                     unattempted++; continue;
                 }
                 String outcome=localOutcome(marker);
@@ -694,6 +840,8 @@ public class DocumentMediaProcessor {
         final Extraction input;
         final boolean allowVision;
         final boolean localScan;
+        final boolean epub;
+        EpubImageOcr epubOcr;
         final Set<Integer> pageNumbers;
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
         final List<Page> pages;
@@ -710,9 +858,10 @@ public class DocumentMediaProcessor {
         boolean skippedFailures, retryFailures;
         int calls,localCalls;
         final boolean structured;
-        Context(Extraction input, boolean allowVision, Set<Integer> pageNumbers, boolean localScan,LocalScanSession session) {
+        Context(Extraction input, boolean allowVision, Set<Integer> pageNumbers, boolean localScan,LocalScanSession session, boolean epub) {
             this.allowVision=allowVision;
             this.localScan=localScan;
+            this.epub=epub;
             this.localSession=session;
             hasFreshLocalWork=localScan && localScanProgress(input).unattempted()>0;
             this.pageNumbers = pageNumbers;
@@ -723,17 +872,20 @@ public class DocumentMediaProcessor {
             // Historical media-only failures can be repaired by this run; assess remaining blocks again below.
             partial = (structured || pageNumbers != null) && input.report().partial(); truncated = input.report().truncated();
         }
+        int maxLocalRegions() { return epub ? 48 : MAX_REGIONS; }
         boolean selected(Page page) {
-            return !"blank".equals(page.method()) && (pageNumbers == null || pageNumbers.contains(page.page()));
+            return (!"blank".equals(page.method()) || epub && page.blocks().stream().anyMatch(DocumentMediaProcessor::officeScanRegion))
+                    && (pageNumbers == null || pageNumbers.contains(page.page()));
         }
         synchronized void warn(String value, boolean limited) { info(value); partial = true; }
         synchronized void info(String value) {
-            int ordinary=warnings.size()-(warnings.contains(LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE)?1:0);
+            int ordinary=warnings.size()-(warnings.contains(LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE)?1:0)
+                    -(warnings.contains(EPUB_SCAN_NOTICE)?1:0);
             if (ordinary<200 && !warnings.contains(value)) warnings.add(value);
         }
         // Reserve one control notice alongside the 200 ordinary warnings; never evict capacity/failure evidence.
         private synchronized void retainLocalScanNotice() {
-            String notice=LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE;
+            String notice=epub ? EPUB_SCAN_NOTICE : LOCAL_SCAN_NOTICE+DocumentStructureClient.PROFILE;
             if (localScan && !warnings.contains(notice)) warnings.addFirst(notice);
         }
         synchronized List<Page> snapshotPages() { return List.copyOf(pages); }
@@ -791,7 +943,7 @@ public class DocumentMediaProcessor {
                 for (Block block : page.blocks()) {
                     if (localScan && localScanBlock(block) && !DocumentBlockReview.hasLocalScanDecision(block)
                             && "request_failed".equals(localOutcome(block))
-                            && block.presentation().sourceRef().equals("local-scan:"+DocumentStructureClient.PROFILE+":"+block.src())) {
+                            && currentLocalMarker(block)) {
                         // A new explicit task grants failed requests a new budget, including untouched checkpoint tails.
                         String message=LOCAL_TASK_ATTEMPTS.matcher(block.latexMessage()).replaceAll("；");
                         message=message.replace("；尝试次数：","；本任务尝试次数："+localSession.attempts(block.src())+"；尝试次数：");

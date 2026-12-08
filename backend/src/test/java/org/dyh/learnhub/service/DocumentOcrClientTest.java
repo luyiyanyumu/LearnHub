@@ -54,6 +54,8 @@ class DocumentOcrClientTest {
         assertEquals(2, result.blocks().getFirst().words());
         assertArrayEquals(new double[]{1, 2, 119, 78}, result.blocks().getFirst().rect());
         assertTrue((Boolean) client.capabilities().get("available"));
+        assertEquals(true,client.capabilities().get("localEndpoint"));
+        assertEquals(false,client.capabilities(null).get("localEndpoint"));
         assertEquals(java.util.List.of("eng", "chi_sim"), client.capabilities().get("languages"));
     }
 

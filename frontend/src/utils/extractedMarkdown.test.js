@@ -23,6 +23,57 @@ test('structured Markdown preserves headings, lists, tables, code and validated 
   assert.deepEqual(output.errors, [])
 })
 
+test('escaped brackets in stored simple Python type annotations remain literal', () => {
+  const source = String.raw`参数 values: list\[int\]，索引 dict\[str, int\]，返回 typing.Optional\[int | None\]。`
+  const output = render(source)
+  assert.equal(output.root.querySelector('p').textContent, '参数 values: list[int]，索引 dict[str, int]，返回 typing.Optional[int | None]。')
+  assert.equal(output.root.querySelectorAll('math').length, 0)
+  assert.deepEqual(output.errors, [])
+})
+
+test('preserving Python type brackets leaves genuine display math and fenced code unchanged', () => {
+  const literalCode = String.raw`list\[int\]`
+  const source = [String.raw`\[\frac{a}{b}\]`, String.raw`上下文：list \[int\]，list\[x_i\]，以及 \(y+1\)。`,
+    '$$z^2$$', '```python\n' + literalCode + '\n```'].join('\n\n')
+  const output = render(source)
+  assert.deepEqual(Array.from(output.root.querySelectorAll('math annotation'), node => node.textContent), [
+    String.raw`\frac{a}{b}`, 'int', 'x_i', 'y+1', 'z^2',
+  ])
+  assert.equal(output.root.querySelector('pre > code').textContent, `${literalCode}\n`)
+  assert.deepEqual(output.errors, [])
+})
+
+test('structured Markdown highlights terminal scripts without modifying or interpreting their content', () => {
+  const scripts = [
+    ['cmd', '@echo off\nset SAMPLE=42\necho %SAMPLE%'],
+    ['bash', '# sample\nexport SAMPLE="<tag>"\necho "$SAMPLE"'],
+    ['powershell', '$Sample = "<tag>"\nWrite-Output $Sample'],
+    ['batch', 'rem sample\necho sample'],
+    ['sh', '# sample\necho "$HOME"'],
+    ['ps1', '$Sample = 42\nWrite-Output $Sample'],
+  ]
+  for (const [language, script] of scripts) {
+    const output = render('```' + language + '\n' + script + '\n' + '```')
+    const code = output.root.querySelector(`pre.structured-terminal-code > code.language-${language}`)
+    assert.equal(code.textContent, script + '\n')
+    assert.ok(code.querySelector('span[class^="hljs-"]'), language)
+    assert.equal(code.querySelectorAll('tag').length, 0)
+  }
+})
+
+test('structured Markdown detects only unlabelled terminal snippets', () => {
+  const code = 'Write-Output $env:SAMPLE'
+  const markdown = (language, source) => '```' + language + '\n' + source + '\n```'
+  const result = render([markdown('', code), markdown('plaintext', code), markdown('', 'echo hello')].join('\n\n'))
+  const blocks = [...result.root.querySelectorAll('pre code')]
+  assert.equal(blocks[0].className, 'language-powershell')
+  assert.equal(blocks[0].textContent, code + '\n')
+  assert.ok(blocks[0].querySelector('span'))
+  assert.equal(blocks[1].className, 'language-plaintext')
+  assert.equal(blocks[1].querySelectorAll('span').length, 0)
+  assert.equal(blocks[2].querySelectorAll('span').length, 0)
+})
+
 test('structured Markdown renders formulas after the former document-wide limit', () => {
   const output = render(`${'合成 $x^2$\n\n'.repeat(1000)}最后一项 $y^3$`)
   assert.equal(output.root.querySelectorAll('math').length, 1001)
@@ -305,4 +356,89 @@ test('hidden image scan review is marked at the source image and attributes stay
   assert.equal(output.root.querySelectorAll('[onclick]').length, 0)
   assert.equal(output.root.querySelectorAll('img').length, 1)
   assert.equal(render(source, { pages: [{ page: 2, blocks: [{ ...marker, page: 2 }, imageBlock] }] }).reviewCount, 0)
+})
+
+test('EPUB code review links point to the fenced OCR candidate next to its retained image', () => {
+  const src = `assets/${hash}.png`
+  const figureMarkdown = `![合成截图](${src})`
+  const code = '~~~c\nif (ready) {\n    run();\n}\n~~~'
+  const source = figureMarkdown + '\n\n' + code
+  const figure = reviewBlock(source, figureMarkdown, { id: 'screenshot', type: 'figure', quality: 'non_text', src })
+  const candidate = reviewBlock(source, code, { id: 'screenshot-local-scan', type: 'code', quality: 'local_scan_review', src,
+    indexed: false, presentation: { placement: 'block', sourceRef: 'local-scan:epub-image-v1:' + src },
+    latexMessage: '图片识别；结果：needs_review；尝试次数：1' })
+  const output = render(source, { pages: [{ page: 1, blocks: [figure, candidate] }] })
+  assert.equal(output.reviewItems[0].blockId, candidate.id)
+  assert.equal(output.reviewItems[0].label, '图片代码')
+  assert.equal(output.root.querySelectorAll('img').length, 1)
+  assert.match(output.root.querySelector('pre code').textContent, /\n    run\(\)/)
+})
+
+test('indexed image-scan review marks follow each parent ID when two Word images share one PNG', () => {
+  const src = `assets/${hash}.png`
+  const firstMarkup = `![合成图甲](${src})`, secondMarkup = `![合成图乙](${src})`
+  const source = `${firstMarkup}\n\n合成间隔\n\n${secondMarkup}`
+  const figure = (id, markup) => reviewBlock(source, markup, { id, type: 'figure', quality: 'non_text', src })
+  const scan = id => ({ id: `${id}-local-scan`, type: 'para', page: 1, indexed: true, quality: 'accepted', src,
+    cleanText: '保留已识别合成内容', markdown: '', markdownStart: -1, markdownEnd: -1,
+    presentation: { placement: 'annotation', sourceRef: `local-scan:high-quality-v2:${src}` },
+    latexMessage: '本地高精度扫描：high-quality-v2；结果：needs_review；待核对块：1' })
+  const first = figure('image-a', firstMarkup), second = figure('image-b', secondMarkup)
+  const firstScan = scan(first.id), secondScan = scan(second.id)
+  const view = blocks => render(source, { pages: [{ page: 1, coordinateUnit: 'chapter', blocks }] })
+  const output = view([first, secondScan, second, firstScan])
+  assert.deepEqual(output.reviewItems.map(({ blockId, label }) => [blockId, label]), [
+    [firstScan.id, '图片文字'], [secondScan.id, '图片文字'],
+  ])
+  assert.deepEqual(Array.from(output.root.querySelectorAll('.structured-review-notice'), notice => [
+    notice.querySelector('button').getAttribute('data-review-block'),
+    notice.nextElementSibling.querySelector('img').getAttribute('alt'),
+  ]), [[firstScan.id, '合成图甲'], [secondScan.id, '合成图乙']])
+
+  const withoutMatch = view([{ ...first, id: 'unrelated' }, firstScan, { ...second, markdownStart: 0 }, secondScan])
+  assert.equal(withoutMatch.reviewCount, 0)
+  for (const decision of ['已人工核对', '已保留原图与已收录文字']) {
+    const decided = view([first, { ...firstScan, latexMessage: `${firstScan.latexMessage}；${decision}` }])
+    assert.equal(decided.reviewCount, 0)
+  }
+})
+
+test('a requested accepted formula maps only to its saved range among repeated formulas and untrusted markup', () => {
+  const formula = '$$a^2$$'
+  const spoof = '<span hidden data-md-range-block="formula-2"></span>'
+  const source = [spoof, formula, '第二处', formula].join('\n\n')
+  const block = reviewBlock(source, formula, { id: 'formula-2', type: 'formula', quality: 'recognized', indexed: true,
+    markdownStart: source.lastIndexOf(formula), markdownEnd: source.length })
+  const artifactRevision = 'c'.repeat(64)
+  const location = { sourceRevision: revision, artifactRevision, page: 1, blockId: block.id }
+  const view = (blocks, request) => render(source, { artifactRevision, pages: [{ page: 1, blocks }] }, { reviewLocation: request })
+  const output = view([block], location)
+  assert.equal(output.reviewCount, 0)
+  const markers = output.root.querySelectorAll('[data-md-range-block]')
+  assert.equal(markers.length, 1)
+  assert.equal(markers[0].previousElementSibling.textContent, '第二处')
+  assert.equal(markers[0].nextElementSibling.querySelector('math annotation').textContent, 'a^2')
+  for (const other of [view([block], null), view([block], { ...location, artifactRevision: 'd'.repeat(64) }),
+    view([block, block], location), view([{ ...block, markdown: '过期' }], location)]) {
+    assert.equal(other.root.querySelectorAll('[data-md-range-block]').length, 0)
+  }
+})
+
+test('a resolved OCR annotation locates only its own parent image when another figure uses the same PNG', () => {
+  const src = `assets/${hash}.png`
+  const first = `![图甲](${src})`, second = `![图乙](${src})`
+  const source = [first, second].join('\n\n')
+  const figure = (id, markup) => reviewBlock(source, markup, { id, type: 'figure', quality: 'non_text', src })
+  const parent = figure('image-b', second)
+  const block = { id: 'image-b-local-scan', type: 'para', quality: 'accepted', indexed: true, src,
+    presentation: { placement: 'annotation', sourceRef: `local-scan:epub-image-v1:${src}` }, markdownStart: -1, markdownEnd: -1 }
+  const artifactRevision = 'c'.repeat(64)
+  const reviewLocation = { sourceRevision: revision, artifactRevision, page: 1, blockId: block.id }
+  const view = blocks => render(source, { artifactRevision, pages: [{ page: 1, blocks }] }, { reviewLocation })
+  const output = view([figure('image-a', first), block, parent])
+  assert.equal(output.reviewCount, 0)
+  assert.equal(output.root.querySelector('[data-md-range-block]').nextElementSibling.querySelector('img').getAttribute('alt'), '图乙')
+  assert.equal(view([figure('image-a', first), block]).root.querySelectorAll('[data-md-range-block]').length, 0)
+  const unbound = { ...block, id: 'legacy', quality: 'local_scan_review', type: 'text', indexed: false, presentation: {} }
+  assert.equal(view([figure('image-a', first), unbound, parent]).reviewCount, 0)
 })

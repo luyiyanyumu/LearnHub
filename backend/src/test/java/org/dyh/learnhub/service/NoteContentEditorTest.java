@@ -69,6 +69,15 @@ class NoteContentEditorTest {
                 """));
     }
 
+    @Test void boundedBatchEditRejectsGrowthBeforeExpandingTheWholeNote() throws Exception {
+        String source = "旧".repeat(90);
+        var request = request(source, """
+                [{"action":"replace","text":"旧","value":"新的文字","all":true}]
+                """);
+        assertThrows(IllegalArgumentException.class, () -> editor.apply(source, request, 300));
+        assertEquals("新的文字".repeat(90), editor.apply(source, request, 360).content());
+    }
+
     @Test void contextAndOccurrenceWorkTogether() throws Exception {
         assertEquals("甲的例子，乙的例子，甲例子", edit("甲的例子，乙的例子，甲的例子", """
                 [{"action":"delete","text":"的","prefix":"甲","occurrence":2}]

@@ -24,7 +24,7 @@ import { createKnowledgeSearchLoader } from '../utils/knowledgeSearch'
 import { findWikiHeading, wikiHeadingId, wikiRouteTarget } from '../utils/wikiNavigation'
 import { createWikiDependencyLoader, wikiDependencyView } from '../utils/wikiDependencyDisplay'
 import { MODEL_CONFIGURATION_CHANGED_EVENT } from '../utils/modelProfileView'
-import { createKnowledgeMaintenanceLoader, createKnowledgeStatusLoader, knowledgeIndexView, maintenanceTime } from '../utils/knowledgeIndexView'
+import { createKnowledgeMaintenanceLoader, createKnowledgeStatusLoader, knowledgeIndexView, maintenanceProgress, maintenanceTime } from '../utils/knowledgeIndexView'
 
 /**
  * 知识库：三个视图
@@ -152,6 +152,7 @@ let probeGeneration = 0
 const maintenanceState = ref({ status: null, loading: false, submitting: false, error: '' })
 const maintenance = computed(() => maintenanceState.value.status)
 const maintenanceStepLabels = { pending: '待执行', partial: '尚未完成', queued: '已排队', waiting: '等待处理', running: '进行中', fresh: '已维护', completed: '已完成', done: '已完成', failed: '失败', error: '失败', skipped: '已跳过', blocked: '待处理' }
+const maintenanceSteps = computed(() => (maintenance.value?.steps || []).map(step => ({ ...step, progress: maintenanceProgress(step.progress) })))
 const maintenanceLoader = createKnowledgeMaintenanceLoader({
   load: signal => knowledgeMaintenanceApi.status(signal),
   onState(state) {
@@ -168,8 +169,8 @@ async function runMaintenance() {
   await maintenanceLoader.submit(() => knowledgeMaintenanceApi.run())
 }
 watch(maintenanceOpen, open => {
+  maintenanceLoader.setLive(open)
   if (!open) return
-  maintenanceLoader.refresh()
   if (!conceptLoaded || !communitiesLoaded) void loadConcept()
   void loadCommunitySummaryStatus()
 })
@@ -1696,11 +1697,27 @@ onBeforeUnmount(() => {
       <div class="maintenance-content">
         <section class="maintenance-auto" aria-labelledby="maintenance-auto-title" :aria-busy="maintenanceState.submitting">
           <div class="maintenance-auto-heading"><div><h3 id="maintenance-auto-title">后台自动维护</h3><p class="hint">合并内容变更后，在后台更新索引、Wiki、图谱、社区、摘要与自检。关闭页面后继续执行。</p></div><el-switch :model-value="maintenance?.enabled === true" :disabled="!maintenance || maintenanceState.submitting || !!maintenanceState.error" :loading="maintenanceState.submitting" aria-label="后台自动维护知识库" @change="setMaintenanceEnabled" /></div>
-          <div v-if="maintenance" class="maintenance-live" role="status" aria-live="polite">
-            <b>{{ maintenance.phaseLabel || (maintenance.running ? '后台维护中' : maintenance.pending ? '等待后台执行' : maintenance.enabled ? '自动维护已开启' : '自动维护已关闭') }}</b>
-            <p>{{ maintenance.message || '后台尚未提供本次维护说明。' }}</p>
+          <div v-if="maintenance" class="maintenance-live">
+            <div class="maintenance-phase" role="status" aria-live="polite">
+              <b>{{ maintenance.phaseLabel || (maintenance.running ? '后台维护中' : maintenance.pending ? '等待后台执行' : maintenance.enabled ? '自动维护已开启' : '自动维护已关闭') }}</b>
+              <p v-if="!maintenance.message || maintenance.message !== maintenance.phaseLabel">{{ maintenance.message || '后台尚未提供本次维护说明。' }}</p>
+            </div>
             <dl class="maintenance-times"><div><dt>上次开始</dt><dd>{{ maintenanceTime(maintenance.lastStartedAt) }}</dd></div><div><dt>上次结束</dt><dd>{{ maintenanceTime(maintenance.lastCompletedAt) }}</dd></div><div><dt>下次计划</dt><dd>{{ maintenanceTime(maintenance.nextRunAt) }}</dd></div></dl>
-            <ol v-if="maintenance.steps?.length" class="maintenance-steps" aria-label="后台实际维护步骤"><li v-for="step in maintenance.steps" :key="step.key"><div><b>{{ step.label }}</b><span>{{ maintenanceStepLabels[step.status] || step.status || '状态待确认' }}</span></div><p v-if="step.message">{{ step.message }}</p></li></ol>
+            <ol v-if="maintenanceSteps.length" class="maintenance-steps" aria-label="后台实际维护步骤">
+              <li v-for="step in maintenanceSteps" :key="step.key">
+                <div class="maintenance-step-heading">
+                  <b>{{ step.label }}</b>
+                  <span>{{ maintenanceStepLabels[step.status] || step.status || '状态待确认' }}</span>
+                </div>
+                <div v-if="step.progress?.label" class="maintenance-progress">
+                  <el-progress :percentage="step.progress.percentage" :stroke-width="6" :show-text="false"
+                    :aria-label="`${step.label}进度`" :aria-valuetext="step.progress.label" />
+                  <span aria-hidden="true">{{ step.progress.label }}</span>
+                </div>
+                <p v-if="step.progress?.detail">{{ step.progress.detail }}</p>
+                <p v-if="step.message && step.message !== step.progress?.detail && !(step.status === 'running' && step.progress?.detail)">{{ step.message }}</p>
+              </li>
+            </ol>
           </div>
           <p v-else class="hint" role="status">{{ maintenanceState.loading ? '正在读取后台维护状态…' : '尚未读取后台维护状态' }}</p>
           <el-alert v-if="maintenance?.lastError" :title="maintenance.lastError" type="error" :closable="false" show-icon />
@@ -1838,15 +1855,18 @@ onBeforeUnmount(() => {
 .maintenance-auto h3 { margin: 0 0 8px; font-size: 16px; }
 .maintenance-auto .hint, .maintenance-live p { font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
 .maintenance-live { margin: 20px 0 16px; }
-.maintenance-live > p { color: var(--app-text-2); }
+.maintenance-phase p { color: var(--app-text-2); }
 .maintenance-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; font-size: 12px; }
 .maintenance-times dt { color: var(--app-text-3); }
 .maintenance-times dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .maintenance-steps { list-style: none; padding: 0; margin: 16px 0; }
 .maintenance-steps li { padding: 10px 0; border-top: 1px solid var(--app-border-weak); font-size: 13px; }
-.maintenance-steps li > div { display: flex; justify-content: space-between; gap: 12px; }
-.maintenance-steps li > div b { min-width: 0; overflow-wrap: anywhere; }
-.maintenance-steps li span { color: var(--app-text-3); flex: none; }
+.maintenance-step-heading { display: flex; justify-content: space-between; gap: 12px; }
+.maintenance-step-heading b { min-width: 0; overflow-wrap: anywhere; }
+.maintenance-step-heading span { color: var(--app-text-3); flex: none; }
+.maintenance-progress { display: flex; align-items: center; gap: 10px; margin-top: 7px; }
+.maintenance-progress .el-progress { flex: 1; min-width: 0; }
+.maintenance-progress span { color: var(--app-text-2); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; text-align: end; }
 .maintenance-steps li p { margin: 5px 0 0; color: var(--app-text-2); }
 .maintenance-section > summary:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -3px; border-radius: var(--radius-lg); }
 .maintenance-section { border: 1px solid var(--app-border); border-radius: var(--radius-lg); margin-bottom: 16px; color: var(--app-text-1); background: var(--app-card); }

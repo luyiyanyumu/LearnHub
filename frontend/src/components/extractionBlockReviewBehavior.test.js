@@ -2,43 +2,194 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolveObjectURL } from 'node:buffer'
-import { parse, compileScript } from '@vue/compiler-sfc'
+import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 import * as vue from 'vue'
 import * as extractedMath from '../utils/extractedMath.js'
 import * as extractedMarkdown from '../utils/extractedMarkdown.js'
+import * as terminalCodeLanguages from '../utils/terminalCodeLanguages.js'
 
-const { descriptor } = parse(readFileSync(new URL('./ExtractionBlockReview.vue', import.meta.url), 'utf8'))
-const script = compileScript(descriptor, { id: 'extraction-review-test' }).content
-const build = new Function('modules', script
-  .replace(/^import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?\r?$/gm,
-    (_, names, from) => `const ${names.trim()} = modules[${JSON.stringify(from)}]`)
-  .replace('export default', 'return'))
+function compileFixture(filename) {
+  const { descriptor } = parse(readFileSync(new URL(filename, import.meta.url), 'utf8'))
+  const script = compileScript(descriptor, { id: 'extraction-review-test' })
+  const build = new Function('modules', script.content
+    .replace(/^import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?\r?$/gm,
+      (_, names, from) => `const ${names.trim()} = modules[${JSON.stringify(from)}]`)
+    .replace('export default', 'return'))
+  const render = new Function('Vue', compileTemplate({
+    source: descriptor.template.content, filename, id: 'extraction-review-test',
+    compilerOptions: { mode: 'function', prefixIdentifiers: true, bindingMetadata: script.bindings },
+  }).code)(vue)
+  return { build, render }
+}
+const fixture = compileFixture('./ExtractionBlockReview.vue')
 const renderer = vue.createRenderer({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
   insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {}, parentNode: () => null, nextSibling: () => null,
 })
 
-function setup(block, options = {}) {
+function setup(block, options = {}, buttons = null) {
   const events = []
   const props = vue.reactive({ block, originalUrls: [], ...options })
-  const component = build({ vue, '../utils/extractedMath.js': extractedMath, '../utils/extractedMarkdown.js': extractedMarkdown })
-  component.render = () => null
+  const component = fixture.build({ vue, '../utils/extractedMath.js': extractedMath, '../utils/extractedMarkdown.js': extractedMarkdown,
+    '../utils/terminalCodeLanguages.js': terminalCodeLanguages })
+  component.render = buttons ? fixture.render : () => null
   const host = renderer.createApp({
     setup: () => () => vue.h(component, {
       ...props,
       onConfirm: payload => events.push(['confirm', payload]),
+      onConfirmCode: payload => events.push(['confirm-code', payload]),
       onExclude: () => events.push(['exclude']),
       onKeepOriginal: () => events.push(['keep-original']),
       onInsertImage: payload => events.push(['insert-image', payload]),
       onOpenSource: () => events.push(['open-source']),
+      onOpenMarkdown: () => events.push(['open-markdown']),
       onCloudReview: () => events.push(['cloud-review']),
     }),
   })
+  if (buttons) {
+    host.component('el-button', (attrs, { slots }) => {
+      const label = slots.default().map(node => node.children).join('').trim()
+      buttons.set(label, attrs.onClick)
+      return vue.h('button', attrs, label)
+    })
+    for (const name of ['el-input', 'el-option', 'el-select', 'el-autocomplete', 'el-tag']) host.component(name, () => null)
+  }
   host.mount({})
   const state = host._instance.subTree.component.setupState
   const image = (type, url) => state.onImageResult({ type, currentTarget: { getAttribute: () => url } })
-  return { events, state, props, image, close: () => host.unmount() }
+  return { events, state, props, image, rendered: () => host._instance.subTree.component.subTree, close: () => host.unmount() }
 }
+
+test('the result heading identifies the displayed content type and leaves an empty result unlabelled', () => {
+  for (const [block, label] of [
+    [{ type: 'para', cleanText: '示例文字' }, '文字'],
+    [{ type: 'code', cleanText: 'return count;' }, '代码'],
+    [{ type: 'codeblock', cleanText: 'return count;' }, '代码'],
+    [{ type: 'formula', latex: 'a+b' }, '公式'],
+    [{ type: 'markdown', markdown: '**示例**' }, '格式化文字'],
+    [{ type: 'table', cleanText: '| a |' }, '表格'],
+    [{ type: 'para', cleanText: '' }, undefined],
+  ]) {
+    const { rendered, close } = setup({ page: 1, ...block }, {}, new Map())
+    try {
+      const heading = rendered().children[1].children.find(node => node.type === 'h5')
+      const tag = heading.children.find(node => node.props?.effect === 'plain')
+      assert.equal(tag?.children.default()[0].children, label)
+    } finally { close() }
+  }
+})
+
+test('evidence heading, image link and alternative text all use the source coordinate unit', () => {
+  for (const [coordinateUnit, expected] of [['chapter', '第 4 节'], ['pt', '第 4 页'], [undefined, '第 4 页']]) {
+    const { rendered, close } = setup({ page: 4, type: 'para', coordinateUnit }, {
+      sourceLabel: '原图', originalUrls: ['/api/synthetic-image'],
+    }, new Map())
+    try {
+      const column = rendered().children[0]
+      const heading = column.children.find(node => node.type === 'h5')
+      const link = column.children.find(node => node.type === 'a')
+      assert.equal(heading.children.find(node => node.type === 'span').children, expected)
+      assert.equal(link.props['aria-label'], `在新标签中打开${expected}原图`)
+      assert.equal(link.children[0].props.alt, expected + '原图')
+    } finally { close() }
+  }
+})
+
+test('source and Markdown navigation follow their own targets and only source navigation unlocks comparison', () => {
+  for (const options of [{}, { canOpenSource: false }, { canOpenMarkdown: true }, { canOpenMarkdown: true, canOpenSource: false }]) {
+    const buttons = new Map()
+    const { state, events, close } = setup({ type: 'para', page: 2, cleanText: '待核对的合成文字' }, options, buttons)
+    try {
+      assert.equal(buttons.has('打开结构化 MD'), !!options.canOpenMarkdown)
+      assert.equal(buttons.has('打开原文'), options.canOpenSource !== false)
+      if (options.canOpenMarkdown) {
+        buttons.get('打开结构化 MD')()
+        assert.deepEqual(events, [['open-markdown']])
+        assert.equal(state.canCompare, false)
+      }
+      if (options.canOpenSource !== false) {
+        buttons.get('打开原文')()
+        assert.deepEqual(events.at(-1), ['open-source'])
+        assert.equal(state.canCompare, true)
+      }
+    } finally { close() }
+  }
+})
+
+test('publication formula forwards Markdown navigation independently of source and review decisions', async () => {
+  const wrapper = compileFixture('./PublicationFormulaReview.vue')
+  const review = { props: ['canOpenSource', 'canOpenMarkdown'], emits: ['open-source', 'open-markdown', 'confirm'], render: () => null }
+  const component = wrapper.build({ vue, './ExtractionBlockReview.vue': review, '../utils/extractedMath.js': extractedMath })
+  component.render = wrapper.render
+  const options = vue.reactive({ canOpenSource: false })
+  const events = []
+  const host = renderer.createApp({ render: () => vue.h(component, {
+    formula: { page: 3, latex: 'x' }, ...options,
+    onOpenSource: () => events.push('source'), onOpenMarkdown: () => events.push('markdown'),
+    onConfirmRecognition: result => events.push(result),
+  }) })
+  host.component('el-button', () => null)
+  host.mount({})
+  try {
+    const child = host._instance.subTree.component.subTree.component
+    assert.equal(child.props.canOpenSource, false)
+    assert.equal(child.props.canOpenMarkdown, false)
+    options.canOpenMarkdown = true
+    await vue.nextTick()
+    assert.equal(child.props.canOpenSource, false)
+    assert.equal(child.props.canOpenMarkdown, true)
+    child.emit('open-markdown')
+    assert.deepEqual(events, ['markdown'])
+    child.emit('confirm', { content: 'x+1' })
+    assert.deepEqual(events, ['markdown', { content: 'x+1' }])
+  } finally { host.unmount() }
+})
+
+test('an editable formula preview and its source button both open the crop editor', () => {
+  const buttons = new Map()
+  const { rendered, events, close } = setup({ type: 'formula', page: 5 }, {
+    originalUrls: ['/api/synthetic-crop'], canAdjustCrop: true,
+  }, buttons)
+  try {
+    const link = rendered().children[0].children.find(node => node.type === 'a')
+    assert.equal(link.props['aria-label'], '打开第 5 页原文并调整截图')
+    let prevented = false
+    link.props.onClick({ preventDefault() { prevented = true } })
+    buttons.get('打开原文并调整截图')()
+    assert.equal(prevented, true)
+    assert.deepEqual(events, [['open-source'], ['open-source']])
+  } finally { close() }
+})
+
+test('a clipped source preview permits choosing either saved formula while a write still locks the controls', async () => {
+  const wrapper = compileFixture('./PublicationFormulaReview.vue')
+  const comparison = { inheritAttrs: false, props: ['disabled'], setup(props, { slots }) {
+    return () => vue.h('div', slots.actions({ canCompare: false, disabled: props.disabled }))
+  } }
+  const component = wrapper.build({ vue, './ExtractionBlockReview.vue': comparison, '../utils/extractedMath.js': extractedMath })
+  component.render = wrapper.render
+  const locked = vue.ref(false), events = [], buttons = new Map()
+  const host = renderer.createApp({ render: () => vue.h(component, {
+    formula: { page: 5, latex: 'x+1', candidateLatex: 'x+2', canUsePublished: true, canUseCandidate: true },
+    disabled: locked.value, onChoosePublished: () => events.push('published'), onChooseCandidate: () => events.push('candidate'),
+  }) })
+  host.component('el-button', (attrs, { slots }) => {
+    const label = slots.default().map(node => node.children).join('').trim()
+    buttons.set(label, attrs)
+    return vue.h('button', attrs, label)
+  })
+  host.mount({})
+  try {
+    for (const label of ['沿用已发布公式', '采用当前公式']) {
+      assert.equal(buttons.get(label).disabled, false)
+      buttons.get(label).onClick()
+    }
+    assert.deepEqual(events, ['published', 'candidate'])
+    locked.value = true
+    await vue.nextTick()
+    assert.equal(buttons.get('采用当前公式').disabled, true)
+  } finally { host.unmount() }
+})
 
 test('rendered draft uses the canonical Markdown, updates formulas and drops stale responses without saving', async () => {
   let onPreview
@@ -69,6 +220,24 @@ test('rendered draft uses the canonical Markdown, updates formulas and drops sta
     assert.deepEqual(events, [])
     await state.cancelEdit()
     assert.equal(state.draftPreview, null)
+  } finally { close() }
+})
+
+test('image code candidates preserve indentation and confirm as code after checking the embedded raster', async () => {
+  const code = 'if (ready) {\n    run();\n}'
+  const { state, image, events, close } = setup({ type: 'code', page: 2, localImageScanReview: true,
+    cleanText: code, markdown: '~~~c\n' + code + '\n~~~' }, { originalUrls: ['/api/synthetic-image'] })
+  try {
+    assert.deepEqual(state.typeOptions, { code: '图片内代码' })
+    assert.equal(state.candidateText, code)
+    state.confirm()
+    assert.deepEqual(events, [])
+    image('load', '/api/synthetic-image')
+    state.confirm()
+    assert.deepEqual(events, [['confirm', { contentType: 'code' }]])
+    await state.beginEdit()
+    assert.equal(state.draftType, 'code')
+    assert.equal(state.draftLanguage, 'c')
   } finally { close() }
 })
 
@@ -266,6 +435,55 @@ test('recognizing one crop uses the selected method and waits for explicit confi
   } finally { close() }
 })
 
+test('embedded image recognition requires a matching text or code result and permits editing or discarding before replacement', async () => {
+  for (const type of ['text', 'code']) {
+    const url = '/api/synthetic-embedded-image'
+    const content = type === 'code' ? '  run_again();\n    finish();' : '合成图片新文字'
+    const block = { page: 3, coordinateUnit: 'chapter', type: type === 'text' ? 'para' : type, localImageScanReview: true,
+      cleanText: '原始识别', ...(type === 'code' && { markdown: '~~~c\nold();\n~~~' }) }
+    let responseType = type === 'text' ? 'code' : 'text'
+    const { state, events, image, close } = setup(block, {
+      originalUrls: [url], recognitionKey: 'synthetic image identity', recognitionMethods: syntheticMethods,
+      recognizeBlock: async method => ({ method, contentType: responseType, content }),
+    })
+    try {
+      image('load', url)
+      await state.openRecognition()
+      state.recognitionMethod = 'ocr'
+      await state.startRecognition()
+      assert.match(state.recognitionError, /未得到可替换的图片/)
+      assert.equal(state.editing, false)
+      responseType = type
+      await state.startRecognition()
+      assert.equal(state.draftType, type)
+      assert.equal(state.draftText, content)
+      const original = state.candidateText
+      await state.cancelEdit()
+      assert.equal(state.candidateText, original)
+      assert.deepEqual(events, [])
+      await state.openRecognition()
+      await state.startRecognition()
+      state.draftText += type === 'code' ? '\n  verify();' : '（校正）'
+      state.confirm()
+      assert.deepEqual(events, [['confirm', { contentType: type, content: state.draftText, ...(type === 'code' && { language: 'c' }) }]])
+    } finally { close() }
+  }
+})
+
+test('the embedded-image OCR disclosure describes on-device processing only for a known local endpoint', async () => {
+  const ocr = { value: 'ocr', label: '文字 OCR', available: true }
+  const { state, props, close } = setup({ type: 'para', page: 1, localImageScanReview: true }, { recognitionMethods: [ocr] })
+  try {
+    state.recognitionMethod = 'ocr'
+    assert.match(state.imageRecognitionHint, /提交给已配置的文字 OCR 服务/)
+    for (const localEndpoint of [true, false]) {
+      props.recognitionMethods = [{ ...ocr, localEndpoint }]
+      await vue.nextTick()
+      assert.equal(state.imageRecognitionHint, localEndpoint ? '使用本地 OCR 识别这张内嵌原图。' : '将这张内嵌原图提交给已配置的文字 OCR 服务。')
+    }
+  } finally { close() }
+})
+
 test('a mixed formula crop keeps prose and math together and requires the current rendered preview', async () => {
   let onPreview
   const nextPreview = () => new Promise(resolve => { onPreview = resolve })
@@ -379,6 +597,128 @@ test('a pending publication formula previews multiple equations with their label
     assert.match(state.draftPreview.html, /合成目标[\s\S]*<math\b[\s\S]*合成约束[\s\S]*<math\b/)
     state.confirm()
     assert.deepEqual(events, [['confirm', { content, contentType: 'markdown' }]])
+  } finally { close() }
+})
+
+test('manual publication code correction starts blank and preserves the source and literal code', async () => {
+  let receivePreview
+  const source = '/api/crop'
+  const code = 'if sample > 0:\n    print(sample)'
+  const markdown = `\`\`\`python\n${code}\n\`\`\``
+  const { state, events, image, close } = setup({ type: 'formula', page: 4, latex: 'x' }, {
+    formulaContentOnly: true, allowCodeCorrection: true, originalUrls: [source],
+    previewDraft: input => new Promise(resolve => receivePreview({ input, resolve })),
+  })
+  try {
+    image('load', source)
+    await state.beginEdit()
+    assert.equal(state.manualCodeCorrection, true)
+    assert.equal(state.draftType, 'code')
+    assert.equal(state.draftText, '')
+    assert.equal(state.originalUrl, source)
+
+    const nextPreview = new Promise(resolve => { receivePreview = resolve })
+    state.draftLanguage = 'python'
+    state.draftText = code
+    state.confirm()
+    assert.deepEqual(events, [])
+    const preview = await nextPreview
+    assert.deepEqual(preview.input, {
+      blockType: 'formula', blockLevel: 0, inlineFormula: false, contentType: 'code', content: code, language: 'python',
+    })
+    preview.resolve({ markdown })
+    await vue.nextTick()
+    assert.match(state.draftPreview.html, /<pre>.*<code\b/s)
+    state.confirm()
+    assert.deepEqual(events, [['confirm-code', { content: code, contentType: 'code', language: 'python' }]])
+  } finally { close() }
+})
+
+test('publication re-recognition returns literal code to the usual confirmation event', async () => {
+  let receivePreview
+  const code = String.raw`result = sample.replace("\\", "")`
+  const markdown = `\`\`\`python\n${code}\n\`\`\``
+  const { state, events, image, close } = setup({ type: 'formula', page: 4, latex: 'x' }, {
+    formulaContentOnly: true, allowCodeCorrection: true, originalUrls: ['/api/crop'], recognitionKey: 'synthetic revisions',
+    recognitionMethods: [{ value: 'vision', label: '多模态大模型', available: true }],
+    recognizeBlock: async method => ({ method, contentType: 'code', content: markdown }),
+    previewDraft: input => new Promise(resolve => receivePreview({ input, resolve })),
+  })
+  try {
+    image('load', '/api/crop')
+    await state.openRecognition()
+    state.recognitionMethod = 'vision'
+    const nextPreview = new Promise(resolve => { receivePreview = resolve })
+    await state.startRecognition()
+    assert.equal(state.manualCodeCorrection, false)
+    assert.equal(state.draftType, 'code')
+    assert.equal(state.draftText, code)
+    assert.equal(state.draftLanguage, 'python')
+    const preview = await nextPreview
+    assert.equal(preview.input.content, code)
+    preview.resolve({ markdown })
+    await vue.nextTick()
+    assert.match(state.draftPreview.html, /<pre>.*<code\b/s)
+    state.confirm()
+    assert.deepEqual(events, [['confirm', { content: code, contentType: 'code', language: 'python' }]])
+  } finally { close() }
+})
+
+test('an untagged terminal draft detects a language once for preview and confirmation', async () => {
+  const code = '#!/usr/bin/env bash\nprintf "%s\\n" "$HOME"'
+  const requests = []
+  let receivePreview
+  const { state, events, image, close } = setup({ type: 'formula', page: 4, latex: 'x' }, {
+    formulaContentOnly: true, allowCodeCorrection: true, originalUrls: ['/api/crop'],
+    previewDraft: input => new Promise(resolve => {
+      requests.push(input)
+      receivePreview(resolve)
+    }),
+  })
+  try {
+    image('load', '/api/crop')
+    await state.beginEdit()
+    const nextPreview = new Promise(resolve => { receivePreview = resolve })
+    state.draftText = '@echo off\necho %PATH%'
+    await vue.nextTick()
+    state.draftText = code
+    assert.equal(state.draftLanguage, '')
+    assert.equal(state.detectedLanguageLabel, 'Bash')
+    state.confirm()
+    assert.deepEqual(events, [])
+    const finish = await nextPreview
+    assert.deepEqual(requests, [{
+      blockType: 'formula', blockLevel: 0, inlineFormula: false, contentType: 'code', content: code, language: 'bash',
+    }])
+    finish({ markdown: '```bash\n' + code + '\n```' })
+    await vue.nextTick()
+    state.confirm()
+    assert.deepEqual(events, [['confirm-code', { content: code, contentType: 'code', language: 'bash' }]])
+  } finally { close() }
+})
+
+test('manual language and ambiguous terminal drafts retain their intended language behavior', async () => {
+  const { state, events, close } = setup({ type: 'formula', page: 4, latex: 'x' }, {
+    formulaContentOnly: true, allowCodeCorrection: true,
+  })
+  try {
+    await state.beginEdit()
+    state.openSource()
+    const powershell = 'Write-Output $env:HOME'
+    state.draftText = powershell
+    assert.equal(state.detectedLanguageLabel, 'PowerShell')
+    state.draftLanguage = 'plaintext'
+    assert.equal(state.detectedLanguageLabel, undefined)
+    state.confirm()
+    state.draftLanguage = ''
+    state.draftText = 'echo hello'
+    assert.equal(state.detectedLanguageLabel, undefined)
+    state.confirm()
+    assert.deepEqual(events, [
+      ['open-source'],
+      ['confirm-code', { content: powershell, contentType: 'code', language: 'plaintext' }],
+      ['confirm-code', { content: 'echo hello', contentType: 'code' }],
+    ])
   } finally { close() }
 })
 

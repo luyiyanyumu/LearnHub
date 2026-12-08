@@ -5,12 +5,13 @@ from collections import OrderedDict
 from io import BytesIO
 import math
 import re
+from statistics import median
 import subprocess
 import threading
 import time
 import warnings
 
-from PIL import Image, PngImagePlugin, UnidentifiedImageError
+from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError
 
 MAX_INPUT_BYTES = 12 * 1024 * 1024
 MAX_PIXELS = 16_000_000
@@ -21,6 +22,8 @@ MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 TIMEOUT_SECONDS = 60
 OCR_COMMAND = ("tesseract", "stdin", "stdout", "-l", "chi_sim+eng", "--psm", "3", "tsv")
+CODE_COMMAND = ("tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6",
+                "-c", "load_system_dawg=0", "-c", "load_freq_dawg=0", "tsv")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 TSV_HEADER = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
@@ -161,7 +164,21 @@ def join_words(words):
     return result
 
 
-def parse_tsv(raw, width, height):
+def code_line(words, left, pitch):
+    # The TSV has word boxes but omits leading whitespace. Keep monospace indentation
+    # and gaps without guessing or rewriting the recognized identifiers and operators.
+    parts = []
+    previous_x, previous_chars = left, 0
+    for word in words:
+        x = word["rect"][0]
+        # Ink boxes around punctuation are narrower than the occupied cells.
+        spaces = max(0, min(128, round((x - previous_x) / pitch) - previous_chars))
+        parts.extend((" " * spaces, word["text"]))
+        previous_x, previous_chars = x, len(word["text"])
+    return "".join(parts)
+
+
+def parse_tsv(raw, width, height, *, code=False):
     try:
         lines = raw.decode("utf-8").splitlines()
     except UnicodeError:
@@ -202,24 +219,73 @@ def parse_tsv(raw, width, height):
         paragraphs[key].setdefault(row, []).append({"text": text, "rect": [left, top, left + box_width, top + box_height],
                                                   "confidence": max(0, min(100, confidence)) / 100})
     result = []
+    if code and paragraphs:
+        all_words = [word for rows in paragraphs.values() for line in rows.values() for word in line]
+        left = min(word["rect"][0] for word in all_words)
+        min_length = min(6, max(len(word["text"]) for word in all_words))
+        pitch = max(1, median((word["rect"][2] - word["rect"][0]) / len(word["text"])
+                              for word in all_words if len(word["text"]) >= min_length))
     # Never sort globally by y/x: that interleaves neighboring columns.
     for (page, block, paragraph), rows in paragraphs.items():
         words = [word for row_words in rows.values() for word in row_words]
         weight = sum(len(word["text"].replace(" ", "")) for word in words)
         confidence = sum(word["confidence"] * len(word["text"].replace(" ", "")) for word in words) / weight
         result.append({"id": f"p{page}-b{block}-p{paragraph}", "type": "para",
-                       "text": "\n".join(join_words(row_words) for row_words in rows.values()),
+                       "text": "\n".join(code_line(row_words, left, pitch) if code else join_words(row_words)
+                                        for row_words in rows.values()),
                        "rect": [min(w["rect"][0] for w in words), min(w["rect"][1] for w in words),
                                 max(w["rect"][2] for w in words), max(w["rect"][3] for w in words)],
                        "confidence": round(confidence, 6), "words": len(words)})
     return result
 
 
-def recognize(raw, runtime, timeout=TIMEOUT_SECONDS):
+def prepare_code_png(png):
+    with Image.open(BytesIO(png)) as image:
+        gray = image.convert("L")
+    w, h = gray.size
+    corners = [gray.getpixel(p) for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+    if median(corners) < 128:
+        gray = ImageOps.invert(gray)
+    # A light paper margin can consume most of a code screenshot. Retain a small
+    # margin around the ink, including isolated braces on the last line.
+    bounds = gray.point(lambda p: 255 if p < 115 else 0).getbbox()
+    if bounds:
+        x0, y0, x1, y1 = bounds
+        bounds = max(0, x0 - 2), max(0, y0 - 2), min(w, x1 + 2), min(h, y1 + 2)
+        gray = gray.crop(bounds)
+    else:
+        bounds = (0, 0, w, h)
+        gray = ImageOps.autocontrast(gray)
+    w, h = gray.size
+    pad = 22 if (w + 44) * (h + 44) <= MAX_PIXELS else 0
+    scale = 2 if (2 * w + 2 * pad) * (2 * h + 2 * pad) <= MAX_PIXELS else 1
+    if scale == 2:
+        gray = gray.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
+    gray = gray.point(lambda p: min(255, max(0, round((p - 45) * 255 / 178))))
+    paper = ImageOps.expand(gray, border=pad, fill=255)
+    buffer = BytesIO()
+    paper.save(buffer, format="PNG", dpi=(300, 300))
+    return buffer.getvalue(), paper.size, bounds, scale, pad
+
+
+def recognize(raw, runtime, timeout=TIMEOUT_SECONDS, *, mode=None):
     deadline = time.monotonic() + min(TIMEOUT_SECONDS, timeout)
     png, width, height = normalize_png(raw)
-    tsv = run_bounded(OCR_COMMAND, png, timeout=deadline - time.monotonic())
-    blocks = parse_tsv(tsv, width, height)
+    if mode == "code":
+        png, size, (x0, y0, x1, y1), scale, pad = prepare_code_png(png)
+        tsv = run_bounded(CODE_COMMAND, png, timeout=deadline - time.monotonic())
+        blocks = parse_tsv(tsv, *size, code=True)
+        for block in blocks:
+            left, top, right, bottom = block["rect"]
+            block["rect"] = [max(x0, x0 + (left - pad) // scale),
+                             max(y0, y0 + (top - pad) // scale),
+                             min(x1, x0 + math.ceil((right - pad) / scale)),
+                             min(y1, y0 + math.ceil((bottom - pad) / scale))]
+        blocks = [block for block in blocks if block["rect"][0] < block["rect"][2]
+                  and block["rect"][1] < block["rect"][3]]
+    else:
+        tsv = run_bounded(OCR_COMMAND, png, timeout=deadline - time.monotonic())
+        blocks = parse_tsv(tsv, width, height)
     if time.monotonic() > deadline:
         raise OcrError("ocr_timeout", "OCR processing exceeded 60 seconds", 504)
     notes = ["ocr_text_only: formulas and table semantics are not reconstructed"]

@@ -6,10 +6,13 @@ import { renderExtractedMath } from '../utils/extractedMath.js'
 const props = defineProps({
   formula: { type: Object, required: true },
   formulaCropUrl: { type: String, default: '' },
+  manualCropRevision: { type: String, default: '' },
   loadFormulaCrop: { type: Function, default: null },
   evidenceKey: { type: String, default: '' },
   reviewKey: { type: String, default: '' },
   canOpenSource: { type: Boolean, default: true },
+  canAdjustCrop: Boolean,
+  canOpenMarkdown: Boolean,
   disabled: Boolean,
   saving: Boolean,
   error: { type: String, default: '' },
@@ -18,14 +21,14 @@ const props = defineProps({
   recognitionMethods: { type: Array, default: () => [] },
   recognitionMethodsLoading: Boolean,
 })
-const emit = defineEmits(['open-source', 'choose-published', 'choose-candidate', 'choose-content', 'keep-both', 'exclude', 'confirm-recognition'])
+const emit = defineEmits(['open-source', 'open-markdown', 'formula-crop-verified', 'choose-published', 'choose-candidate', 'choose-content', 'keep-both', 'exclude', 'confirm-recognition', 'confirm-code'])
 
 const block = computed(() => ({ type: 'formula', page: props.formula.page, latex: props.formula.latex }))
 const published = computed(() => renderExtractedMath(props.formula.latex))
 const coveringContent = computed(() => props.formula.coveringContent)
 const candidateLatex = computed(() => props.formula.candidateResolutionLatex || props.formula.candidateLatex || '')
 const candidate = computed(() => candidateLatex.value ? renderExtractedMath(candidateLatex.value) : null)
-const recognitionKey = computed(() => !coveringContent.value && props.formula.canRecognize && props.formulaCropUrl ? props.reviewKey : '')
+const recognitionKey = computed(() => !coveringContent.value && props.recognizeFormula && props.formulaCropUrl ? props.reviewKey : '')
 const submittedChoice = ref('')
 watch(() => props.saving, saving => { if (!saving) submittedChoice.value = '' })
 
@@ -40,8 +43,11 @@ function choose(choice) {
     :block="block"
     :formula-crop-url="formulaCropUrl"
     :load-formula-crop="loadFormulaCrop"
+    :manual-crop-revision="manualCropRevision"
     :evidence-key="evidenceKey"
     :can-open-source="canOpenSource"
+    :can-adjust-crop="canAdjustCrop"
+    :can-open-markdown="canOpenMarkdown"
     :disabled="disabled"
     :busy="saving"
     :error="error"
@@ -50,9 +56,13 @@ function choose(choice) {
     :recognition-key="recognitionKey"
     :recognition-methods="recognitionMethods"
     :recognition-methods-loading="recognitionMethodsLoading"
+    :allow-code-correction="!coveringContent && !!recognizeFormula"
     formula-content-only
     @open-source="$emit('open-source')"
+    @open-markdown="$emit('open-markdown')"
+    @formula-crop-verified="$emit('formula-crop-verified')"
     @confirm="$emit('confirm-recognition', $event)"
+    @confirm-code="$emit('confirm-code', $event)"
   >
     <template #results>
       <div class="publication-formula-options">
@@ -66,6 +76,10 @@ function choose(choice) {
           <pre class="publication-formula-code" tabindex="0" aria-label="当前清洗代码"><code>{{ coveringContent.text }}</code></pre>
           <p v-if="coveringContent.count > 1">{{ coveringContent.count }} 条旧公式标记对应同一段代码，可一次确认。</p>
           <p v-else>当前代码已包含这段公式。</p>
+        </section>
+        <section v-else-if="formula.candidateLiteralText" class="publication-formula-option">
+          <h6>当前清洗文本</h6>
+          <pre class="publication-formula-code" tabindex="0" aria-label="当前清洗文本">{{ formula.candidateLiteralText }}</pre>
         </section>
         <section v-else class="publication-formula-option">
           <h6>当前清洗公式</h6>
@@ -84,10 +98,10 @@ function choose(choice) {
         :loading="saving && submittedChoice === 'choose-content'" @click="choose('choose-content')">确认保留当前内容</el-button>
       <template v-else>
         <el-button v-if="formula.canUsePublished" size="small" type="primary" plain
-          :disabled="actionDisabled || !canCompare || !published.ok"
-          :loading="saving && submittedChoice === 'choose-published'" @click="choose('choose-published')">沿用已发布公式</el-button>
+          :disabled="actionDisabled || !published.ok"
+          :loading="saving && submittedChoice === 'choose-published'" @click="choose('choose-published')">{{ formula.candidateLiteralText ? '恢复为公式' : '沿用已发布公式' }}</el-button>
         <el-button v-if="formula.canUseCandidate" size="small" type="primary" plain
-          :disabled="actionDisabled || !canCompare || !candidate?.ok"
+          :disabled="actionDisabled || !candidate?.ok"
           :loading="saving && submittedChoice === 'choose-candidate'" @click="choose('choose-candidate')">采用当前公式</el-button>
         <el-button v-if="formula.canRetainAlongside" size="small"
           :disabled="actionDisabled || !canCompare || !published.ok"

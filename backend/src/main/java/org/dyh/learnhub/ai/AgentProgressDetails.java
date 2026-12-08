@@ -22,7 +22,9 @@ public final class AgentProgressDetails {
     private static final Pattern URL_IN_TEXT = Pattern.compile("(?i)https?://[^\\s<>\\\"']+");
     private static final String HIDDEN = "[已隐藏]";
     private static final String APP_PIPELINE = "run_app_pipeline";
-    private static final Set<String> PRIVATE_ARGUMENT_TOOLS = Set.of("run_app_command", APP_PIPELINE);
+    private static final Set<String> PRIVATE_ARGUMENT_TOOLS = Set.of("run_app_command", APP_PIPELINE, AgentContentBatch.TOOL,
+            AgentService.LIST_SOURCE_FILES, AgentService.READ_SOURCE_FILE, AgentService.SOURCE_PATCH_TOOL,
+            AgentService.SOURCE_WORKSPACE_TERMINAL);
     private static final int MAX_SOURCES = 32;
 
     private AgentProgressDetails() { }
@@ -107,6 +109,14 @@ public final class AgentProgressDetails {
             // Only execution facts reach history and SSE. A read result can contain private documents.
             if (!result.path("error").asText("").isBlank()) details.put("error", result.path("error").asText());
             details.put("result", pipelineProgress(result).toPrettyString());
+        } else if (AgentService.SOURCE_WORKSPACE_TOOLS.contains(name)) {
+            // Full patch and receipts have dedicated confirmation UI. Preserve only operation facts here.
+            var brief = JSON.createObjectNode().put("ok", result.path("ok").asBoolean());
+            for (String key : List.of("staged", "action_id", "path", "operation", "shell", "message")) {
+                if (result.has(key)) brief.set(key, result.path(key));
+            }
+            if (result.hasNonNull("error")) details.put("error", result.path("error").asText());
+            details.put("result", brief.toPrettyString());
         } else if (result.isObject()) {
             if (!result.path("error").asText("").isBlank()) details.put("error", result.path("error").asText());
             List<JsonNode> websites = new ArrayList<>();

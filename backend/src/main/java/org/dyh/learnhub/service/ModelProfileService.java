@@ -1,5 +1,7 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageContext;
+
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.dyh.learnhub.entity.ModelProfile;
 import org.dyh.learnhub.mapper.ModelProfileMapper;
@@ -522,7 +524,7 @@ public class ModelProfileService {
         o.put("baseUrl", p.getBaseUrl());
         o.put("model", p.getModel());
         long t0 = System.currentTimeMillis();
-        try {
+        try (var usage = ModelUsageContext.open("测试模型连接", p.getName())) {
             String reply = caller().chat(List.of(
                             Map.of("role", "user", "content", "只回复两个字：可用")),
                     null, p.getBaseUrl(), p.getApiKey(), p.getModel(),

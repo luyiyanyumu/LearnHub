@@ -7,7 +7,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.config.AiProperties;
+import org.dyh.learnhub.service.ModelUsageService;
 import org.dyh.learnhub.service.SettingsService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -43,6 +45,8 @@ public class DeepSeekClient {
     private final org.dyh.learnhub.service.ModelProfileService profiles;
     /** 任务分工表：wiki / 重排等任务可能指向另一个档案，所以这里要按任务解析而不是只认激活档案 */
     private final ModelRouting routing;
+    @Autowired(required = false)
+    private ModelUsageService modelUsage;
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(15))
@@ -388,46 +392,65 @@ public class DeepSeekClient {
     public String chatStream(List<?> messages, String baseUrl, String apiKey, String model,
                              int maxTokens, double temperature, String thinking, String reasoningEffort,
                              Duration timeout, java.util.function.IntConsumer onChars) throws Exception {
-        String payload = objectMapper.writeValueAsString(
-                buildBody(messages, null, baseUrl, model, maxTokens, temperature, thinking, reasoningEffort, true));
+        URI endpoint = URI.create(normalizeBase(baseUrl) + "/chat/completions");
+        ObjectNode body = buildBody(messages, null, baseUrl, model, maxTokens, temperature, thinking, reasoningEffort, true);
+        // DeepSeek already reports usage in the last frame. Custom endpoints may reject stream_options.
+        if ("api.openai.com".equalsIgnoreCase(endpoint.getHost())) body.putObject("stream_options").put("include_usage", true);
+        String payload = objectMapper.writeValueAsString(body);
         HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(normalizeBase(baseUrl) + "/chat/completions"))
+                .uri(endpoint)
                 .timeout(timeout)
                 .header("Content-Type", "application/json; charset=utf-8")
                 .header("Authorization", "Bearer " + apiKey)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
 
-        HttpResponse<java.util.stream.Stream<String>> response =
-                http.send(request, HttpResponse.BodyHandlers.ofLines());
-        if (response.statusCode() != 200) {
-            String err = response.body().limit(4).reduce("", (a, b) -> a + b);
-            log.error("AI 流式调用失败 status={} body={}", response.statusCode(), truncate(err, 200));
-            throw new RuntimeException("AI 服务调用失败(" + response.statusCode() + "): " + truncate(err, 200));
-        }
-        StringBuilder acc = new StringBuilder();
-        response.body().forEach(line -> {
-            if (line == null || line.isEmpty() || !line.startsWith("data:")) {
-                return;
-            }
-            String data = line.substring(5).trim();
-            if (data.isEmpty() || "[DONE]".equals(data)) {
-                return;
-            }
-            try {
-                JsonNode delta = objectMapper.readTree(data).path("choices").path(0).path("delta");
-                String piece = delta.path("content").asText("");
-                if (!piece.isEmpty()) {
-                    acc.append(piece);
-                    if (onChars != null) {
-                        onChars.accept(acc.length());
-                    }
+        try (var usage = ModelUsageCapture.forChat(modelUsage, "模型调用", ModelUsageContext.currentProfile(), model, endpoint)) {
+            var response = http.send(request, HttpResponse.BodyHandlers.ofLines());
+            StringBuilder acc = new StringBuilder();
+            try (var lines = response.body()) {
+                if (response.statusCode() != 200) {
+                    log.error("AI 流式调用失败 status={}", response.statusCode());
+                    throw new StreamingHttpException(response.statusCode());
                 }
-            } catch (Exception ignored) {
-                // 单行解析失败不影响整体：SSE 里可能夹着非 data 行或半截 JSON
+                lines.forEach(line -> {
+                    if (line == null || line.isEmpty() || !line.startsWith("data:")) {
+                        return;
+                    }
+                    String data = line.substring(5).trim();
+                    if (data.isEmpty() || "[DONE]".equals(data)) {
+                        return;
+                    }
+                    try {
+                        JsonNode chunk = objectMapper.readTree(data);
+                        usage.accept(chunk);
+                        String piece = chunk.path("choices").path(0).path("delta").path("content").asText("");
+                        if (!piece.isEmpty()) {
+                            acc.append(piece);
+                            if (onChars != null) {
+                                onChars.accept(acc.length());
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // 单行解析失败不影响整体：SSE 里可能夹着非 data 行或半截 JSON
+                    }
+                });
             }
-        });
-        return acc.toString();
+            return acc.toString();
+        }
+    }
+
+    public static final class StreamingHttpException extends RuntimeException {
+        private final int statusCode;
+
+        public StreamingHttpException(int statusCode) {
+            super("AI 流式调用失败（HTTP " + statusCode + "）");
+            this.statusCode = statusCode;
+        }
+
+        public int statusCode() {
+            return statusCode;
+        }
     }
 
     /**
@@ -499,47 +522,51 @@ public class DeepSeekClient {
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8));
         HttpRequest request = requestBuilder.timeout(remainingTimeout(startNanos, timeoutNanos)).build();
 
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        // 上游引擎崩溃时**自愈一次**：llama.cpp 这类服务在子进程挂掉之后会回 503 +
-        // "the engine stopped unexpectedly (exit code …); the next request restarts it" ——
-        // 上游自己承诺"下一次请求会把它拉起来"，那就把同一个请求再发一遍，而不是把一次
-        // 可恢复的崩溃原样抛给用户。实测（2026-10-05）：strata 上的 qwen3.8-flash-next-iq2_xs
-        // 崩过一次，阅读器翻译直接 500；紧接着的下一次请求 22 秒就正常返回了。
-        if (engineRestartable(response.statusCode(), response.body())) {
-            log.warn("上游模型引擎崩溃（status={} model={}），按其约定重试一次", response.statusCode(), model);
-            // 两次尝试共享调用方的原始期限，防止恢复请求再占用一整段超时预算。
-            request = requestBuilder.timeout(remainingTimeout(startNanos, timeoutNanos)).build();
-            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        try (var capture = ModelUsageCapture.forChat(modelUsage, "模型调用", ModelUsageContext.currentProfile(), model, request.uri())) {
+            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            // 上游引擎崩溃时**自愈一次**：llama.cpp 这类服务在子进程挂掉之后会回 503 +
+            // "the engine stopped unexpectedly (exit code …); the next request restarts it" ——
+            // 上游自己承诺"下一次请求会把它拉起来"，那就把同一个请求再发一遍，而不是把一次
+            // 可恢复的崩溃原样抛给用户。实测（2026-10-05）：strata 上的 qwen3.8-flash-next-iq2_xs
+            // 崩过一次，阅读器翻译直接 500；紧接着的下一次请求 22 秒就正常返回了。
+            if (engineRestartable(response.statusCode(), response.body())) {
+                log.warn("上游模型引擎崩溃（status={} model={}），按其约定重试一次", response.statusCode(), model);
+                // 两次尝试共享调用方的原始期限，防止恢复请求再占用一整段超时预算。
+                request = requestBuilder.timeout(remainingTimeout(startNanos, timeoutNanos)).build();
+                capture.requestStarted();
+                response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            }
+            long cost = Duration.ofNanos(nanoTime.getAsLong() - startNanos).toMillis();
+            if (response.statusCode() != 200) {
+                // Vision providers may echo the input image or authentication data in an error body.
+                log.error("AI 服务调用失败 status={} model={} cost={}ms", response.statusCode(), model, cost);
+                throw new RuntimeException(authHint(response.statusCode())
+                        + "AI 服务调用失败(" + response.statusCode() + "): " + truncate(response.body(), 300)
+                        + "　【目标：" + normalizeBase(baseUrl) + " / " + model + "】");
+            }
+            JsonNode root = objectMapper.readTree(response.body());
+            capture.accept(root);
+            JsonNode choice = root.path("choices").path(0);
+            JsonNode message = choice.path("message");
+            if (message.isMissingNode()) {
+                log.error("AI 响应缺少 choices[0].message model={} cost={}ms", model, cost);
+                throw new RuntimeException("AI 服务返回格式异常");
+            }
+            String finish = choice.path("finish_reason").asText("");
+            JsonNode usage = root.path("usage");
+            int prompt = usage.path("prompt_tokens").asInt(0);
+            int completion = usage.path("completion_tokens").asInt(0);
+            int reasoning = usage.path("completion_tokens_details").path("reasoning_tokens").asInt(0);
+            if ("length".equals(finish)) {
+                log.warn("AI 输出被 max_tokens={} 截断（输出 {} token，其中思考 {} token），"
+                                + "建议调大设置里的最大输出 token",
+                        maxTokens, completion, reasoning);
+            }
+            log.info("AI 请求完成 cost={}ms 模型={} 消息数={} 思考={} finish={} tokens={}(思考 {})",
+                    cost, model, messages.size(), isThinkingOn(model, thinking) ? "on" : "off",
+                    finish, completion, reasoning);
+            return new ChatResult(message, finish, prompt, completion, reasoning);
         }
-        long cost = Duration.ofNanos(nanoTime.getAsLong() - startNanos).toMillis();
-        if (response.statusCode() != 200) {
-            // Vision providers may echo the input image or authentication data in an error body.
-            log.error("AI 服务调用失败 status={} model={} cost={}ms", response.statusCode(), model, cost);
-            throw new RuntimeException(authHint(response.statusCode())
-                    + "AI 服务调用失败(" + response.statusCode() + "): " + truncate(response.body(), 300)
-                    + "　【目标：" + normalizeBase(baseUrl) + " / " + model + "】");
-        }
-        JsonNode root = objectMapper.readTree(response.body());
-        JsonNode choice = root.path("choices").path(0);
-        JsonNode message = choice.path("message");
-        if (message.isMissingNode()) {
-            log.error("AI 响应缺少 choices[0].message model={} cost={}ms", model, cost);
-            throw new RuntimeException("AI 服务返回格式异常");
-        }
-        String finish = choice.path("finish_reason").asText("");
-        JsonNode usage = root.path("usage");
-        int prompt = usage.path("prompt_tokens").asInt(0);
-        int completion = usage.path("completion_tokens").asInt(0);
-        int reasoning = usage.path("completion_tokens_details").path("reasoning_tokens").asInt(0);
-        if ("length".equals(finish)) {
-            log.warn("AI 输出被 max_tokens={} 截断（输出 {} token，其中思考 {} token），"
-                            + "建议调大设置里的最大输出 token",
-                    maxTokens, completion, reasoning);
-        }
-        log.info("AI 请求完成 cost={}ms 模型={} 消息数={} 思考={} finish={} tokens={}(思考 {})",
-                cost, model, messages.size(), isThinkingOn(model, thinking) ? "on" : "off",
-                finish, completion, reasoning);
-        return new ChatResult(message, finish, prompt, completion, reasoning);
     }
 
     private Duration remainingTimeout(long startNanos, long timeoutNanos) throws HttpTimeoutException {

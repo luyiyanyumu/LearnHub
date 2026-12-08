@@ -1,5 +1,7 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
@@ -302,7 +304,7 @@ public class DocumentIngestionService {
         return warning != null && warning.startsWith(LEGACY_STRUCTURE_CAPACITY);
     }
 
-    private static int legacyDeepSeekCapacityBoundary(Extraction extraction) {
+    static int legacyDeepSeekCapacityBoundary(Extraction extraction) {
         if (!DEEPSEEK_OCR_PIPELINE_VERSION.equals(extraction.pipelineVersion()) || !extraction.report().truncated()
                 || extraction.report().warnings().stream().noneMatch(DocumentIngestionService::isLegacyStructureCapacity)) return 0;
         var pdfPages = extraction.pages().stream().filter(page -> page.page() > 0 && page.page() <= extraction.report().totalPages()
@@ -403,7 +405,7 @@ public class DocumentIngestionService {
         }
         Future<Extraction> future;
         try {
-            future = executor.submit(() -> {
+            future = executor.submit(ModelUsageRun.wrapCallable("资料正文抽取", () -> {
                 try (var routedBatch = ocrRouting == null ? null : ocrRouting.pinBatch()) {
                     check(state);
                     state.pauseBoundary();
@@ -438,7 +440,7 @@ public class DocumentIngestionService {
                     state.warn("文档抽取失败：" + safeMessage(failed), false);
                     return state.snapshot(null, safeMessage(failed));
                 } finally { permit.release(); }
-            });
+            }));
         } catch (RuntimeException unavailable) {
             permit.release(); state.warn("文档抽取服务已停止", false);
             return state.snapshot("failed", "文档抽取服务已停止");
@@ -1767,7 +1769,8 @@ public class DocumentIngestionService {
             if (cleaned.removed() > 0) notices.add("已排除 " + cleaned.removed() + " 个跨页重复的页眉/页脚候选，原始块保留在报告中");
             return new Extraction(status, acceptedText, acceptedText.length(), resultError, sourceSha256,
                     engine.pipeline,
-                    cleaned.pages(), new QualityReport(totalPages, pages.size(), ocrPages, rejected, mean,
+                    DocumentCodeContinuations.group(cleaned.pages(), sourceSha256),
+                    new QualityReport(totalPages, pages.size(), ocrPages, rejected, mean,
                             notices.stream().limit(MAX_WARNINGS).toList(), truncated || retainedStorageLimit, incomplete));
         }
     }

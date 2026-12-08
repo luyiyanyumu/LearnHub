@@ -1,10 +1,13 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.springframework.stereotype.Service;
 
@@ -132,7 +135,7 @@ public class FormulaRecognitionService {
             return future;
         }
         try {
-            workers.execute(() -> {
+            workers.execute(ModelUsageRun.wrap("公式原图识别", () -> {
                 Map<String, Object> recognized = null;
                 Exception failure = null;
                 try {
@@ -156,7 +159,7 @@ public class FormulaRecognitionService {
                 }
                 if (failure == null) future.complete(recognized);
                 else future.completeExceptionally(failure);
-            });
+            }));
         } catch (RejectedExecutionException busy) {
             running.remove(flightKey, future);
             slots.release();
@@ -196,7 +199,7 @@ public class FormulaRecognitionService {
         }
         String imageUrl = "data:image/png;base64," + Base64.getEncoder().encodeToString(image);
         DeepSeekClient.ChatResult answer;
-        try {
+        try (var usage = ModelUsageContext.open("公式原图识别", target.label())) {
             answer = client.chatFull(List.of(
                     Map.of("role", "system", "content", PROMPT),
                     Map.of("role", "user", "content", List.of(

@@ -33,6 +33,15 @@ const renderDiagram = async () => syntheticSvg
 
 function inspect(html) { return domino.createWindow(html).document }
 
+test('terminal code in note HTML keeps its language and literal source', () => {
+  for (const [language, body] of [['cmd', '@echo off\necho %SAMPLE%'], ['bash', 'echo "$HOME"'], ['powershell', 'Write-Output $Sample']]) {
+    const html = renderMarkdownFragment('```' + language + '\n' + body + '\n```')
+    const code = inspect(html).querySelector('pre code.language-' + language)
+    assert.equal(code.textContent, body + '\n')
+    assert.ok(code.querySelector('span[class^="hljs-"]'), language)
+  }
+})
+
 function withImportDocument(operation) {
   const previousDocument = globalThis.document
   const previousParser = globalThis.DOMParser

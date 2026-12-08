@@ -276,15 +276,18 @@ test('multi-section merge generates one batch preview and applies all changes af
   const calls = []
   const h = await harness({ aiApi: {
     async status() { return { mergeMaxChars: 1 } },
-    async mergeLocate() { return { action: 'merge', targets: [{ action: 'merge', index: 1 }, { action: 'merge', index: 2 }] } },
-    async mergeSectionStream(request) { calls.push(request); return { content: request.section + '\n\n新增内容' } },
+    async mergeLocate() { return { usageOperationId: 'synthetic-merge', action: 'merge', targets: [{ action: 'merge', index: 1 }, { action: 'merge', index: 2 }] } },
+    async mergeSectionStream(request, onEvent, signal, operationId) {
+      calls.push(operationId)
+      return { content: request.section + '\n\n新增内容' }
+    },
   } })
   try {
     const a = await h.mount({ noteId: 1, tabKey: 'note:1', active: true })
     const original = '## A\n\n原文甲\n\n## B\n\n原文乙\n\n## C\n\n保持原样\n'
     a.state.form.content = original
     await a.state.onAgentMerge({ detail: { noteId: 1, editorKey: 'note:1', requestId: 'merge-demo', question: '分别补充两节', answer: '合成回答' } })
-    assert.equal(calls.length, 2)
+    assert.deepEqual(calls, ['synthetic-merge', 'synthetic-merge'])
     assert.equal(a.state.mergePatch.kind, 'batch-sections')
     assert.equal(a.state.form.content, original)
     assert.equal(h.writes[0].payload.content, original)

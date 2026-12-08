@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.dyh.learnhub.service.KnowledgeMaintenanceService.StepProgress;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -206,6 +207,11 @@ class KgMaintenanceServiceTest {
     }
 
     @Test void longSourcesResumeBoundedModelBatchesAcrossRestartAndOnlyThenReplaceTheGraph() {
+        var usageIds = new java.util.HashSet<String>();
+        when(extractor.extractSourceStrict(anyString(), anyString(), anyString(), anyList())).thenAnswer(call -> {
+            usageIds.add(org.dyh.learnhub.ai.ModelUsageRun.currentOrNew("三元组").id());
+            return new TripleExtractor.Result(List.of(), 1, 0, 0, 0, "synthetic-model", false);
+        });
         String body = "合成的长来源正文，用于验证模型调用有界且不会重复花费。\n".repeat(1_100);
         notes.put(1L, note(1, body));
         int total = TripleExtractor.splitSource(body, 4000).size();
@@ -222,6 +228,7 @@ class KgMaintenanceServiceTest {
             service = createService();
         }
         verify(extractor, times(total)).extractSourceStrict(anyString(), anyString(), anyString(), anyList());
+        assertEquals(1, usageIds.size(), "恢复后继续处理的批次属于同一次来源抽取");
         assertTrue(checkpoints().has("笔记#1"));
         assertFalse(stored.containsKey(KgMaintenanceService.extractionKey("笔记#1")));
         verify(graph, times(1)).replaceSourceSupport(eq("笔记#1"), anyList(), anyMap(), anyString());
@@ -238,7 +245,13 @@ class KgMaintenanceServiceTest {
         assertThrows(IllegalStateException.class, () -> service.maintain(1));
         assertFalse(checkpoints().has("笔记#1"));
         service = createService();
-        assertEquals(true, service.maintain(1).get("complete"));
+        var progress = new ArrayList<StepProgress>();
+        assertEquals(true, service.maintain(1, progress::add).get("complete"));
+        assertEquals(List.of(1, 2, 2, 3), progress.stream().filter(item -> "批".equals(item.unit()))
+                .map(StepProgress::current).toList());
+        assertTrue(progress.stream().anyMatch(item -> item.detail().contains("笔记#1")
+                && item.detail().contains("正在抽取第 2 批")));
+        assertEquals("个来源", progress.getLast().unit());
         verify(extractor, times(1)).extractSourceStrict(eq("笔记#1"), anyString(), eq(first), anyList());
         verify(extractor, times(2)).extractSourceStrict(eq("笔记#1"), anyString(), eq(second), anyList());
         verify(extractor, times(1)).extractSourceStrict(eq("笔记#1"), anyString(), eq(third), anyList());

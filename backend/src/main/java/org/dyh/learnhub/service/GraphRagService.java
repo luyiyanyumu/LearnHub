@@ -2,6 +2,7 @@ package org.dyh.learnhub.service;
 
 import lombok.RequiredArgsConstructor;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.entity.KgNode;
 import org.dyh.learnhub.mapper.KgCommunityMapper;
@@ -392,7 +393,7 @@ public class GraphRagService {
 
     private String reduce(String question, String summaries) {
         ModelRouting.ModelTarget target = routing.forTask(ModelRouting.TASK_CHAT);
-        try {
+        try (var usage = ModelUsageContext.open("全局知识问答", target.label())) {
             var result = client.chatFull(List.of(
                             Map.of("role", "system", "content", REDUCE_PROMPT),
                             Map.of("role", "user", "content", "问题：" + question + "\n\n社区摘要：\n" + summaries)),

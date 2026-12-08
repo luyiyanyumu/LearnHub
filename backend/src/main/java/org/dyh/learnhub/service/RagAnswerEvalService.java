@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.entity.KbIndexState;
 import org.dyh.learnhub.entity.RagEval;
@@ -240,7 +241,7 @@ public class RagAnswerEvalService {
             int cTok = 0;
             int rTok = 0;
             long ts = System.currentTimeMillis();
-            try {
+            try (var usage = ModelUsageContext.open("答案评估", target.label())) {
                 List<Object> messages = List.<Object>of(
                         Map.of("role", "system", "content", ANSWER_SYSTEM),
                         Map.of("role", "user", "content", promptOf(c.getQuestion(), evidence)));

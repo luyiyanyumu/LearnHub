@@ -663,10 +663,14 @@ public class DocumentExtractionStore {
     }
 
     public byte[] asset(Long id, Path source, DocumentIngestionService.Extraction extraction, String hash) throws IOException {
+        verifyAsset(id, source, extraction, hash);
+        return Files.readAllBytes(target(source, id).getParent().resolve("assets").resolve(hash + ".png"));
+    }
+
+    void verifyAsset(Long id, Path source, DocumentIngestionService.Extraction extraction, String hash) throws IOException {
         if (hash == null || !hash.matches("[a-f0-9]{64}") || !assetHashes(extraction).contains(hash))
             throw new IllegalArgumentException("图片不属于当前资料版本，请重新加载抽取报告");
         checkedAsset(id,source,hash);
-        return Files.readAllBytes(target(source, id).getParent().resolve("assets").resolve(hash + ".png"));
     }
 
     /** Match returned evidence against accepted text ranges, never against rejected OCR candidates. */

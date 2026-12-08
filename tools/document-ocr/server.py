@@ -108,6 +108,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise OcrError("invalid_content_type", "Expected image/png raw bytes", 415)
             if any(self.headers.get_all(name) for name in ("Authorization", "Proxy-Authorization", "Cookie")):
                 raise OcrError("credentials_forbidden", "This service does not accept credentials", 403)
+            modes = self.headers.get_all("X-LearnHub-OCR-Mode", [])
+            if modes and modes != ["code"]:
+                raise OcrError("invalid_mode", "Only the code OCR mode is supported")
             raw = bytearray()
             while len(raw) < length:
                 remaining = deadline - time.monotonic()
@@ -118,7 +121,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     raise OcrError("invalid_image", "Incomplete PNG request body")
                 raw.extend(chunk)
-            self.reply(200, self.server.recognizer(bytes(raw), self.server.runtime, deadline - time.monotonic()))
+            options = {"mode": "code"} if modes else {}
+            self.reply(200, self.server.recognizer(bytes(raw), self.server.runtime,
+                                                   deadline - time.monotonic(), **options))
         except OcrError as error:
             self.reply(error.status, {"ok": False, "code": error.code, "error": str(error)})
         except (TimeoutError, socket.timeout):

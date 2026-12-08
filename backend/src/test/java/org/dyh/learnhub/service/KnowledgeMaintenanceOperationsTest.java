@@ -10,9 +10,11 @@ import org.dyh.learnhub.mapper.KnowledgeMaintenanceSourceMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import static org.dyh.learnhub.service.KnowledgeMaintenanceService.StepProgress;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -78,7 +80,7 @@ class KnowledgeMaintenanceOperationsTest {
         when(index.status()).thenReturn(Map.of("configured", true, "embeddingChanged", true),
                 Map.of("configured", true, "stale", false));
         when(index.startRebuild()).thenReturn(job("done"));
-        assertTrue(operations.execute("index").complete());
+        assertTrue(operations.execute("index", ignored -> {}).complete());
         verify(index).startRebuild();
         verify(index, never()).reindexAutomatically();
     }
@@ -87,7 +89,7 @@ class KnowledgeMaintenanceOperationsTest {
         operations.fingerprint();
         when(index.status()).thenReturn(Map.of("configured", true, "embeddingChanged", true));
         when(index.startRebuild()).thenReturn(job("failed"));
-        assertThrows(IllegalStateException.class, () -> operations.execute("index"));
+        assertThrows(IllegalStateException.class, () -> operations.execute("index", ignored -> {}));
     }
 
     @Test void emptyLibraryDoesNotKeepWaitingForAnEmbeddingModel() throws Exception {
@@ -95,10 +97,10 @@ class KnowledgeMaintenanceOperationsTest {
         operations.fingerprint();
         when(index.status()).thenReturn(Map.of("configured", false));
         when(documents.maintainSemantic()).thenReturn(Map.of("edges", 0));
-        assertTrue(operations.execute("index").complete());
-        assertTrue(operations.execute("wiki").complete());
-        assertTrue(operations.execute("documents").complete());
-        assertTrue(operations.execute("check").complete());
+        assertTrue(operations.execute("index", ignored -> {}).complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
+        assertTrue(operations.execute("documents", ignored -> {}).complete());
+        assertTrue(operations.execute("check", ignored -> {}).complete());
         verifyNoInteractions(entities, lint);
         verify(documents).maintainSemantic();
     }
@@ -109,15 +111,34 @@ class KnowledgeMaintenanceOperationsTest {
         when(store.selectById(KnowledgeMaintenanceOperations.ENTITY_REVISION)).thenReturn(revision);
         when(wiki.topics()).thenReturn(List.of(topic(false))).thenReturn(List.of(topic(true)));
         when(wiki.startGenerate("cat-1", null)).thenReturn(job("done"));
-        assertTrue(operations.execute("wiki").complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
         verifyNoInteractions(entities);
         verify(wiki).startGenerate("cat-1", null);
+    }
+
+    @Test void wikiProgressUsesLiveJobStageAndCarriesCompletedPagesAcrossRounds() throws Exception {
+        compiledRevision();
+        var topics = List.of(categoryTopic("cat-1"), categoryTopic("cat-2"), categoryTopic("cat-3"), categoryTopic("cat-4"));
+        when(wiki.topics()).thenReturn(topics, topics.subList(3, 4), topics.subList(3, 4), List.of());
+        when(wiki.startGenerate(anyString(), isNull())).thenReturn(job("done"));
+        when(wiki.startGenerate("cat-4", null)).thenReturn(Map.of("jobId", "synthetic-job", "status", "running",
+                "stage", "调用模型", "chars", 256));
+        when(wiki.jobView("synthetic-job")).thenReturn(job("done"));
+        var progress = new ArrayList<StepProgress>();
+
+        assertFalse(operations.execute("wiki", progress::add).complete());
+        assertEquals(new StepProgress(3, 4, "页", "已更新《cat-3》"), progress.getLast());
+        progress.clear();
+        assertTrue(operations.execute("wiki", progress::add).complete());
+
+        assertTrue(progress.contains(new StepProgress(3, 4, "页", "《cat-4》 · 调用模型 · 已生成 256 字")));
+        assertEquals(new StepProgress(4, 4, "页", "已更新《cat-4》"), progress.getLast());
     }
 
     @Test void failedEntityExtractionNeverAdvancesTheDurableRevision() {
         operations.fingerprint();
         when(entities.startAutomatically()).thenReturn(job("failed"));
-        assertThrows(IllegalStateException.class, () -> operations.execute("wiki"));
+        assertThrows(IllegalStateException.class, () -> operations.execute("wiki", ignored -> {}));
         verify(store, never()).insert(any(AppSetting.class));
         verify(store, never()).updateById(any(AppSetting.class));
     }
@@ -127,7 +148,7 @@ class KnowledgeMaintenanceOperationsTest {
         operations.fingerprint();
         when(entities.startAutomatically()).thenReturn(job("done"));
         when(wiki.topics()).thenReturn(List.of(topic(false)));
-        assertTrue(operations.execute("wiki").complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
         verify(entities).startAutomatically();
         verify(wiki, never()).startGenerate(anyString(), any());
     }
@@ -138,7 +159,7 @@ class KnowledgeMaintenanceOperationsTest {
             when(sources.sources()).thenReturn(List.of(source("edited-while-generating")));
             return job("done");
         });
-        assertFalse(operations.execute("wiki").complete());
+        assertFalse(operations.execute("wiki", ignored -> {}).complete());
         verify(store, never()).insert(any(AppSetting.class));
     }
 
@@ -150,7 +171,7 @@ class KnowledgeMaintenanceOperationsTest {
                 .thenReturn(Map.of("entity-orphan", "当前没有相关有效正文，原页面已保留"));
         when(wiki.startGenerate("cat-1", null)).thenReturn(job("done"));
 
-        var result = operations.execute("wiki");
+        var result = operations.execute("wiki", ignored -> {});
 
         assertTrue(result.complete(), "保留缺素材旧页不应阻塞图谱、社区和自检阶段");
         assertTrue(result.message().contains("保留 1 页"));
@@ -167,8 +188,8 @@ class KnowledgeMaintenanceOperationsTest {
         when(entities.unavailableRegenerationMaterials(List.of("entity-orphan")))
                 .thenReturn(Map.of("entity-orphan", "缺少有效正文"));
 
-        assertTrue(operations.execute("wiki").complete());
-        assertTrue(operations.execute("wiki").complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
 
         verify(entities, times(1)).unavailableRegenerationMaterials(List.of("entity-orphan"));
         verify(entities, never()).startAutomatically();
@@ -181,14 +202,14 @@ class KnowledgeMaintenanceOperationsTest {
         when(wiki.topics()).thenReturn(List.of(orphan));
         when(entities.unavailableRegenerationMaterials(List.of("entity-orphan")))
                 .thenReturn(Map.of("entity-orphan", "缺少有效正文"), Map.of());
-        assertTrue(operations.execute("wiki").complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
 
         when(sources.sources()).thenReturn(List.of(source("new-related-body-sha")));
         compiledRevision();
         when(wiki.startGenerate("entity-orphan", null)).thenReturn(job("done"));
         when(wiki.topics()).thenReturn(List.of(orphan), List.of());
 
-        assertTrue(operations.execute("wiki").complete());
+        assertTrue(operations.execute("wiki", ignored -> {}).complete());
         verify(entities, times(2)).unavailableRegenerationMaterials(List.of("entity-orphan"));
         verify(wiki).startGenerate("entity-orphan", null);
         verify(entities, never()).startAutomatically();
@@ -202,14 +223,14 @@ class KnowledgeMaintenanceOperationsTest {
         when(wiki.startGenerate(anyString(), isNull())).thenReturn(job("done"));
         when(wiki.startGenerate("cat-1", null)).thenReturn(job("failed"));
 
-        IllegalStateException first = assertThrows(IllegalStateException.class, () -> operations.execute("wiki"));
+        IllegalStateException first = assertThrows(IllegalStateException.class, () -> operations.execute("wiki", ignored -> {}));
         assertTrue(first.getMessage().contains("本轮更新 2 页"));
         assertTrue(first.getMessage().contains("cat-1"));
         verify(wiki).startGenerate("cat-2", null);
         verify(wiki).startGenerate("cat-3", null);
         verify(wiki, never()).startGenerate("cat-4", null);
 
-        assertThrows(IllegalStateException.class, () -> operations.execute("wiki"));
+        assertThrows(IllegalStateException.class, () -> operations.execute("wiki", ignored -> {}));
         var order = inOrder(wiki);
         order.verify(wiki).startGenerate("cat-1", null);
         order.verify(wiki).startGenerate("cat-2", null);
@@ -226,7 +247,7 @@ class KnowledgeMaintenanceOperationsTest {
         when(wiki.startGenerate("cat-1", null)).thenReturn(job("running"));
         Thread.currentThread().interrupt();
         try {
-            assertThrows(InterruptedException.class, () -> operations.execute("wiki"));
+            assertThrows(InterruptedException.class, () -> operations.execute("wiki", ignored -> {}));
             verify(wiki, never()).startGenerate("cat-2", null);
         } finally {
             Thread.interrupted();
@@ -235,17 +256,17 @@ class KnowledgeMaintenanceOperationsTest {
 
     @Test void conceptBatchesRemainPendingUntilTheLastSourceIsProcessed() throws Exception {
         operations.fingerprint();
-        when(concepts.maintain(3)).thenReturn(Map.of("complete", false, "message", "还有4个来源"));
-        assertFalse(operations.execute("graph").complete());
-        verify(concepts).maintain(3);
+        when(concepts.maintain(eq(3), any())).thenReturn(Map.of("complete", false, "message", "还有4个来源"));
+        assertFalse(operations.execute("graph", ignored -> {}).complete());
+        verify(concepts).maintain(eq(3), any());
         verifyNoInteractions(graph, communities);
     }
 
     @Test void aManualGraphBuildIsNotDuplicatedByTheAutomaticRunner() throws Exception {
         operations.fingerprint();
         when(pipeline.hasRunningJobs()).thenReturn(true);
-        assertFalse(operations.execute("graph").complete());
-        assertFalse(operations.execute("communities").complete());
+        assertFalse(operations.execute("graph", ignored -> {}).complete());
+        assertFalse(operations.execute("communities", ignored -> {}).complete());
         verifyNoInteractions(concepts, graph, communities);
     }
 
@@ -253,7 +274,7 @@ class KnowledgeMaintenanceOperationsTest {
         operations.fingerprint();
         when(summaries.status()).thenReturn(Map.of("missing", 4, "stale", 0), Map.of("missing", 1, "stale", 0));
         when(summaries.summarize(3)).thenReturn(Map.of("failed", 0));
-        assertFalse(operations.execute("summaries").complete());
+        assertFalse(operations.execute("summaries", ignored -> {}).complete());
         verify(summaries).summarize(3);
     }
 
@@ -261,7 +282,7 @@ class KnowledgeMaintenanceOperationsTest {
         when(embedding.snapshot()).thenReturn(EmbeddingClient.Snapshot.of("synthetic-embed", "http://embed.test/v1", "custom", null));
         when(pipeline.refreshEntityEmbeddings()).thenReturn(Map.of("configured", true, "failed", 0));
         operations.fingerprint();
-        assertTrue(operations.execute("communities").complete());
+        assertTrue(operations.execute("communities", ignored -> {}).complete());
         verify(pipeline).relinkWikiPages();
         verify(graph).reason();
         verify(communities).recompute(false);
@@ -272,13 +293,13 @@ class KnowledgeMaintenanceOperationsTest {
         when(embedding.snapshot()).thenReturn(EmbeddingClient.Snapshot.of("synthetic-embed", "http://embed.test/v1", "custom", null));
         when(pipeline.refreshEntityEmbeddings()).thenReturn(Map.of("configured", true, "failed", 1));
         operations.fingerprint();
-        assertThrows(IllegalStateException.class, () -> operations.execute("communities"));
+        assertThrows(IllegalStateException.class, () -> operations.execute("communities", ignored -> {}));
     }
 
     @Test void semanticLintFailureDoesNotMasqueradeAsASuccessfulHealthCheck() {
         operations.fingerprint();
         when(lint.run()).thenReturn(Map.of("modelCheckSucceeded", false));
-        assertThrows(IllegalStateException.class, () -> operations.execute("check"));
+        assertThrows(IllegalStateException.class, () -> operations.execute("check", ignored -> {}));
     }
 
     private static Map<String, Object> source(String hash) {

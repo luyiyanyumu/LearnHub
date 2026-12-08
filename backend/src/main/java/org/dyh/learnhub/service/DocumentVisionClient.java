@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.springframework.stereotype.Service;
 
@@ -72,7 +73,8 @@ public class DocumentVisionClient {
             不要返回额外字段、置信度或外部资源。除了有格式文字中的上下标和换行标签，不输出 HTML 排版；原件中的 HTML 源码逐字转写到代码块。
             """;
     private static final String FORMULA_CROP_INSTRUCTION = """
-            逐块转写这张公式裁图，使用同样的 JSON 块结构。裁图可能包含多行独立公式和相邻文字。
+            逐块转写这张裁图，使用同样的 JSON 块结构。裁图可能包含多行独立公式、相邻文字或被误标为公式的程序代码。
+            程序语句使用 type=code，逐字保留缩进、反斜杠、引号、运算符和冒号等符号。
             按原图阅读顺序输出。独立的公式行分别使用 type=formula，同一公式的多行保留在一个块中。
             每行的可见名称或说明使用 type=para，放在它原来对应公式的前后。保留公式原有编号。
             标签和公式对齐，或多行公式上下排列，都不表示有表格。仅在确实可见表格的行列与单元格时使用 type=table。
@@ -197,11 +199,13 @@ public class DocumentVisionClient {
     private DeepSeekClient.ChatResult transcribe(byte[] png, String prompt, String instruction, Duration timeout,
                                                  ModelRouting.ModelTarget target) throws Exception {
         Duration bounded = timeout.compareTo(Duration.ofSeconds(60)) > 0 ? Duration.ofSeconds(60) : timeout;
-        return client.chatFull(List.of(Map.of("role", "system", "content", prompt),
-                Map.of("role", "user", "content", List.of(Map.of("type", "text", "text", instruction),
-                        Map.of("type", "image_url", "image_url", Map.of("url", "data:image/png;base64,"
-                                + Base64.getEncoder().encodeToString(png), "detail", "high"))))),
-                null, target.baseUrl(), target.apiKey(), target.model(), 8192, 0.0, "disabled", null, bounded);
+        try (var usage = ModelUsageContext.open("资料多模态识别", target.label())) {
+            return client.chatFull(List.of(Map.of("role", "system", "content", prompt),
+                    Map.of("role", "user", "content", List.of(Map.of("type", "text", "text", instruction),
+                            Map.of("type", "image_url", "image_url", Map.of("url", "data:image/png;base64,"
+                                    + Base64.getEncoder().encodeToString(png), "detail", "high"))))),
+                    null, target.baseUrl(), target.apiKey(), target.model(), 8192, 0.0, "disabled", null, bounded);
+        }
     }
 
     private static final class UncertainPage extends RuntimeException { }

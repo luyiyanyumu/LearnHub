@@ -11,6 +11,7 @@ import {
   AGENT_NOTE_MERGE_RESULT_EVENT,
 } from '../utils/agentNoteMerge'
 import { isDark, skin } from '../composables/useTheme'
+import { noteTabs } from '../composables/useNoteTabs.js'
 import fireflyPet from '../assets/firefly-pet.webp'
 import { AGENT_NOTE_UPDATED_EVENT, matchesOpenNote, parseActionResult, prepareAgentNote, insertAgentNote } from '../utils/agentNoteEdit'
 import { retrievalChannels, retrievalGroups, retrievalKey, retrievalSourcePath, retrievalTitle, retrievalTooltip } from '../utils/retrievalDisplay'
@@ -19,6 +20,11 @@ import { MODEL_CONFIGURATION_CHANGED_EVENT, chatProfiles, chatProfileSelection }
 import AgentRunTrace from './AgentRunTrace.vue'
 import { createChatRunGate, interruptProgress, restoredProgress, upsertProgress } from '../utils/agentProgress.js'
 import { normalizeReplyActions, followUpMessage, pendingNoteId } from '../utils/replyActions.js'
+import {
+  CONTENT_BATCH_ACTION, batchAppliedNoteEdits, batchNoteIds, batchReceipts,
+  batchStatusLabels, batchTypeLabels, findDirtyBatchTab, readBatchResult,
+} from '../utils/agentContentBatch.js'
+import { SOURCE_PATCH_ACTION, isSourcePatchPreview, readSourcePatchResult, sourcePatchReceipts } from '../utils/agentSourcePatch.js'
 
 /**
  * Markdown 预览（md-editor-v3）体积很大：整包 + 样式约 310 KB，
@@ -356,10 +362,14 @@ function actionLocked(a) {
   return resolvingActions.value.has(a.id) || checkingActions.value.has(a.id) || uncertainActions.value.has(a.id) || a.status === 'executing'
 }
 
-function showActionOutcome(a, approve, succeeded, hint, context) {
+function showActionOutcome(a, approve, succeeded, hint, context, receipt = null) {
   if (!context.isCurrent()) return
   sessionLoadVersion++
-  const last = context.message
+  let last = context.message
+  if (receipt && (!last || !messages.value.includes(last))) {
+    messages.value.push({ role: 'assistant', content: '', events: [], progress: [] })
+    last = messages.value.at(-1)
+  }
   if (last && messages.value.includes(last)) {
     last.events = [...(last.events || []), hint]
     last.progress = (last.progress || []).map(step => String(step.actionId) === String(a.id)
@@ -367,16 +377,30 @@ function showActionOutcome(a, approve, succeeded, hint, context) {
       : step)
     last.progress = upsertProgress(last.progress, {
       id: `approval-${a.id}`, kind: 'update', status: approve && !succeeded ? 'error' : 'completed',
-      title: hint, toolName: a.toolName,
+      title: hint, toolName: a.toolName, ...(receipt ? { actionId: a.id, ...receipt } : {}),
     })
-    const tail = approve
-      ? `\n\n（${succeeded ? '已确认执行' : '执行失败'}：${hint}）`
-      : `\n\n（已取消，未做任何改动：${a.summary || ''}）`
-    last.content = (last.content || '') + tail
+    if (!receipt) {
+      const tail = approve
+        ? `\n\n（${succeeded ? '已确认执行' : '执行失败'}：${hint}）`
+        : `\n\n（已取消，未做任何改动：${a.summary || ''}）`
+      last.content = (last.content || '') + tail
+    }
     scrollBottom()
   }
   uncertainActions.value.delete(a.id)
   pending.value = pending.value.filter(x => x.id !== a.id)
+}
+
+function notifyBatchOutcome(receipt, succeeded, hint, context) {
+  for (const edit of batchAppliedNoteEdits(receipt)) {
+    window.dispatchEvent(new CustomEvent(AGENT_NOTE_UPDATED_EVENT, { detail: edit }))
+  }
+  const applied = receipt?.items.some(item => item?.status === 'applied')
+  if (applied) notifyLearningActivity()
+  if (!context.isCurrent()) return
+  if (succeeded) ElMessage.success(hint)
+  else if (applied) ElMessage.warning(hint)
+  else ElMessage.error(hint)
 }
 
 /** Reconcile an interrupted approval with a GET; never replay its stored write. */
@@ -388,21 +412,35 @@ async function checkActionState(a, context = actionContext(a)) {
     const state = await aiApi.actionState(a.id)
     const status = state?.status
     const approved = status === 'approved' || status === 'executed'
+    const batch = a.toolName === CONTENT_BATCH_ACTION
+    const sourcePatch = a.toolName === SOURCE_PATCH_ACTION
     // Status only confirms the write. The editor reads the latest note by the stored target ID.
-    if (approved && (a.toolName !== 'run_app_command' || a.preview?.command === 'note.update')) {
+    if (!batch && !sourcePatch && approved && (a.toolName !== 'run_app_command' || a.preview?.command === 'note.update')) {
       const noteId = pendingNoteId(a)
       if (noteId != null) window.dispatchEvent(new CustomEvent(AGENT_NOTE_UPDATED_EVENT, { detail: { noteId, changed: true } }))
     }
-    if (!context.isCurrent()) return
     if (['approved', 'executed', 'failed', 'rejected'].includes(status)) {
       const rejected = status === 'rejected'
-      const hint = `${approved ? '已执行' : rejected ? '已取消' : '执行失败'}：${state.summary || a.summary || '本次操作'}`
-      if (approved) { notifyLearningActivity(); ElMessage.success(hint) }
-      else if (rejected) ElMessage.info(hint)
-      else ElMessage.error(hint)
-      showActionOutcome(a, !rejected, approved, hint, context)
+      const batchResult = batch && !rejected ? readBatchResult(state) : null
+      const sourceResult = sourcePatch && !rejected ? readSourcePatchResult(state) : null
+      const succeeded = approved && (!sourcePatch || sourceResult?.ok === true)
+      const hint = batchResult?.hint || batchResult?.error || sourceResult?.hint || sourceResult?.error
+        || (sourcePatch && approved ? '源码写入回执暂不可用' : '')
+        || `${approved ? '已执行' : rejected ? '已取消' : '执行失败'}：${state.summary || a.summary || '本次操作'}`
+      if (batch && !rejected) notifyBatchOutcome(batchResult, approved, hint, context)
+      else if (sourcePatch && !rejected && context.isCurrent()) {
+        if (succeeded) ElMessage.success(hint)
+        else ElMessage.error(hint)
+      } else if (context.isCurrent()) {
+        if (approved) { notifyLearningActivity(); ElMessage.success(hint) }
+        else if (rejected) ElMessage.info(hint)
+        else ElMessage.error(hint)
+      }
+      const receipt = batchResult ? { batchResult } : sourceResult ? { sourceResult } : null
+      showActionOutcome(a, !rejected, succeeded, hint, context, receipt)
       return
     }
+    if (!context.isCurrent()) return
     if (status !== 'pending' && status !== 'executing') throw new Error('Unknown action state')
     sessionLoadVersion++
     uncertainActions.value.delete(a.id)
@@ -427,16 +465,34 @@ async function checkActionState(a, context = actionContext(a)) {
   } finally { checkingActions.value.delete(a.id) }
 }
 
+function warnDirtyBatchTab(tab) {
+  ElMessage.warning(`「${tab.title || '目标笔记'}」有未保存的草稿。请保存后重新生成批量预览。`)
+}
+
 async function resolveAction(a, approve) {
   if (actionLocked(a)) return
   const context = actionContext(a)
   const note = activeNote.value
+  const batch = a.toolName === CONTENT_BATCH_ACTION
+  const sourcePatch = a.toolName === SOURCE_PATCH_ACTION
+  if (approve && batch && (a.preview?.kind !== 'content_batch' || !Array.isArray(a.preview.items) || !a.preview.items.length)) {
+    ElMessage.error('批量修改预览暂不可用，请重新读取会话。')
+    return
+  }
+  if (approve && sourcePatch && !isSourcePatchPreview(a.preview)) {
+    ElMessage.error('源码差异暂不可用，请重新读取会话。')
+    return
+  }
+  const batchTargets = approve && batch ? batchNoteIds(a) : null
+  const dirtyBackground = batchTargets && findDirtyBatchTab(noteTabs.value, batchTargets, note?.noteId)
+  if (dirtyBackground) { warnDirtyBatchTab(dirtyBackground); return }
   const targetId = pendingNoteId(a)
+  const activeTarget = !sourcePatch && note && (batchTargets ? batchTargets.has(String(note.noteId)) : matchesOpenNote(note.noteId, targetId))
   sessionLoadVersion++
   resolvingActions.value.add(a.id)
   // Saving is local preparation, not an approval request: a failed save must never
   // enter ambiguous-network recovery or execute a stored write.
-  if (approve && note && matchesOpenNote(note.noteId, targetId)) {
+  if (approve && activeTarget) {
     const controller = new AbortController()
     localActionControllers.add(controller)
     try {
@@ -448,14 +504,44 @@ async function resolveAction(a, approve) {
     } finally { localActionControllers.delete(controller) }
   }
   if (!context.isCurrent()) { resolvingActions.value.delete(a.id); return }
+  // Another target may have become dirty while the active editor was saving.
+  const dirtyTarget = batchTargets && findDirtyBatchTab(noteTabs.value, batchTargets)
+  if (dirtyTarget) {
+    warnDirtyBatchTab(dirtyTarget)
+    resolvingActions.value.delete(a.id)
+    return
+  }
   try {
     let hint
     let succeeded = true
+    let receipt = null
     if (approve) {
       const r = await aiApi.approveAction(a.id)
       const result = parseActionResult(r)
       succeeded = r?.ok !== false
-      if (succeeded) {
+      if (batch) {
+        const batchResult = readBatchResult(r)
+        receipt = batchResult ? { batchResult } : null
+        succeeded = r?.ok === true && batchResult?.ok !== false
+        hint = batchResult?.hint || batchResult?.error || r?.error || r?.hint || (succeeded ? '批量修改已完成' : '批量修改未完成')
+        notifyBatchOutcome(batchResult, succeeded, hint, context)
+      } else if (sourcePatch) {
+        const sourceResult = readSourcePatchResult(r)
+        if (!sourceResult && r?.ok !== false) {
+          if (context.isCurrent()) {
+            uncertainActions.value.add(a.id)
+            await checkActionState(a, context)
+          }
+          return
+        }
+        receipt = sourceResult ? { sourceResult } : null
+        succeeded = r?.ok === true && sourceResult?.ok === true
+        hint = sourceResult?.hint || sourceResult?.error || r?.error || (succeeded ? '已写入源码工作副本' : '源码写入回执暂不可用')
+        if (context.isCurrent()) {
+          if (succeeded) ElMessage.success(hint)
+          else ElMessage.error(hint)
+        }
+      } else if (succeeded) {
         notifyLearningActivity()
         hint = r?.hint || '已执行'
         ElMessage.success(hint)
@@ -471,7 +557,7 @@ async function resolveAction(a, approve) {
       hint = '已取消：' + (a.summary || '')
       ElMessage.info('已取消，未做任何改动')
     }
-    showActionOutcome(a, approve, succeeded, hint, context)
+    showActionOutcome(a, approve, succeeded, hint, context, receipt)
   } catch (e) {
     if (!context.isCurrent()) return
     if (approve) {
@@ -1212,6 +1298,25 @@ function askFromEvent(e) {
                     <span v-if="group.key === 'guide'" class="ref-guide-note">请结合原文核对</span>
                   </div>
                   <div v-if="m.content" class="md-body"><MdPreview :modelValue="fixHtmlQuotes(m.content)" :theme="isDark ? 'dark' : 'light'" :sanitize-mermaid="mermaidFrameHtml" previewTheme="github" /></div>
+                  <details v-for="{ id, result } in batchReceipts(m.progress)" :key="id" class="batch-receipt" open>
+                    <summary>批量执行回执 · {{ result.items.length }} 项</summary>
+                    <p v-if="result.hint || result.error">{{ result.hint || result.error }}</p>
+                    <ul v-if="result.items.length" class="batch-receipt-list">
+                      <li v-for="item in result.items" :key="`${item.kind}-${item.id}`">
+                        <span class="batch-target">{{ item.kind === 'note' ? '笔记' : '资料' }} · {{ item.title }}<template v-if="item.kind === 'document' && item.version"> · {{ item.version === 'candidate' ? '待发布版本' : '已发布版本' }}</template></span>
+                        <span class="batch-receipt-status" :class="'batch-receipt-' + item.status">{{ batchStatusLabels[item.status] || '状态待核对' }}</span>
+                        <p v-if="item.message">{{ item.message }}</p>
+                      </li>
+                    </ul>
+                  </details>
+                  <details v-for="{ id, result } in sourcePatchReceipts(m.progress)" :key="id" class="source-patch-receipt" open>
+                    <summary>源码写入回执 · {{ result.ok ? '已写入工作副本' : '写入未完成' }}</summary>
+                    <p v-if="result.hint || result.error">{{ result.hint || result.error }}</p>
+                    <p v-if="result.workspace">工作副本 <code>{{ result.workspace }}</code></p>
+                    <ul v-if="result.files.length" class="source-patch-files">
+                      <li v-for="path in result.files" :key="path"><code>{{ path }}</code></li>
+                    </ul>
+                  </details>
                   <div v-if="m.groundingStatus" class="grounding-line" :class="m.groundingStatus.status">
                     <details v-if="m.groundingStatus.note || m.groundingStatus.unsupported.length">
                       <summary>{{ m.groundingStatus.label }}</summary>
@@ -1251,12 +1356,51 @@ function askFromEvent(e) {
         </div>
 
         <!-- 待确认与执行中的操作；连接中断后只查询状态，不重复批准。 -->
-        <div v-if="pending.length" class="pending-box">
+        <div v-if="pending.length" class="pending-box" role="region" aria-label="待确认和执行中的操作" tabindex="0">
           <div class="pending-head">操作确认与执行 · {{ pending.length }} 项</div>
-          <div v-for="a in pending" :key="a.id" class="pending-item">
+          <div v-for="a in pending" :key="a.id" class="pending-item"
+            :class="{ 'pending-content-batch': a.toolName === CONTENT_BATCH_ACTION, 'pending-source-patch': a.toolName === SOURCE_PATCH_ACTION }">
             <div class="pending-body">
               <span class="pending-sum">{{ a.summary }}</span>
-              <details v-if="a.preview?.changes?.length" class="edit-preview" open>
+              <details v-if="a.preview?.kind === 'content_batch' && Array.isArray(a.preview.items)" class="edit-preview batch-preview" open>
+                <summary>查看批量改动 · {{ a.preview.items.length }} 项</summary>
+                <ol class="batch-change-list">
+                  <li v-for="(item, index) in a.preview.items" :key="index" class="batch-change">
+                    <div class="batch-target">{{ item.kind === 'note' ? '笔记' : '资料' }} · {{ item.title }}</div>
+                    <p v-if="item.kind === 'document'" class="batch-location">
+                      第 {{ item.page }} 页
+                      <template v-if="item.version"> · {{ item.version === 'candidate' ? '待发布版本' : '已发布版本' }}</template>
+                      <template v-if="item.blockId"> · {{ item.blockId }}</template>
+                    </p>
+                    <p v-if="item.label" class="batch-location">{{ item.label }}<template v-if="item.count > 0"> · {{ item.count }} 处</template></p>
+                    <div class="batch-difference">
+                      <div>
+                        <div class="edit-preview-caption">修改前<span v-if="item.beforeType"> · {{ batchTypeLabels[item.beforeType] || item.beforeType }}</span></div>
+                        <pre class="edit-preview-before">{{ item.before || '（空）' }}</pre>
+                      </div>
+                      <div>
+                        <div class="edit-preview-caption">修改后<span v-if="item.afterType"> · {{ batchTypeLabels[item.afterType] || item.afterType }}</span></div>
+                        <pre class="edit-preview-after">{{ item.action === 'exclude' ? '从识别结果中排除' : item.after || '（空）' }}</pre>
+                      </div>
+                    </div>
+                  </li>
+                </ol>
+              </details>
+              <template v-else-if="a.toolName === SOURCE_PATCH_ACTION">
+                <details v-if="isSourcePatchPreview(a.preview)" class="edit-preview source-patch-preview" open>
+                  <summary>查看源码差异 · {{ a.preview.files.length }} 个文件</summary>
+                  <dl class="source-patch-meta">
+                    <dt>工作副本</dt><dd>{{ a.preview.workspace }}</dd>
+                    <dt>基准提交</dt><dd><code>{{ a.preview.head }}</code></dd>
+                  </dl>
+                  <ul class="source-patch-files">
+                    <li v-for="path in a.preview.files" :key="path"><code>{{ path }}</code></li>
+                  </ul>
+                  <pre class="source-patch-diff" tabindex="0" aria-label="待确认的完整源码差异">{{ a.preview.patch }}</pre>
+                </details>
+                <p v-else class="pending-state">源码差异暂不可用，请重新读取会话。</p>
+              </template>
+              <details v-else-if="a.preview?.changes?.length" class="edit-preview" open>
                 <summary>查看改动 · {{ a.preview.changes.length }} 项</summary>
                 <div class="edit-preview-list">
                   <div v-for="(c, index) in a.preview.changes" :key="index" class="edit-preview-change">
@@ -1278,7 +1422,7 @@ function askFromEvent(e) {
             </div>
             <span class="pending-btns">
               <button v-if="uncertainActions.has(a.id) || a.status === 'executing'" type="button" class="act-btn" :disabled="checkingActions.has(a.id) || resolvingActions.has(a.id)" @click="checkActionState(a)">{{ checkingActions.has(a.id) ? '查询中…' : '查看状态' }}</button>
-              <button type="button" class="act-btn primary" :disabled="actionLocked(a)" @click="resolveAction(a, true)">{{ resolvingActions.has(a.id) ? '处理中…' : uncertainActions.has(a.id) ? '结果待确认' : a.status === 'executing' ? '执行中…' : '确认执行' }}</button>
+              <button type="button" class="act-btn primary" :disabled="actionLocked(a) || (a.toolName === SOURCE_PATCH_ACTION && !isSourcePatchPreview(a.preview))" @click="resolveAction(a, true)">{{ resolvingActions.has(a.id) ? '处理中…' : uncertainActions.has(a.id) ? '结果待确认' : a.status === 'executing' ? '执行中…' : a.toolName === SOURCE_PATCH_ACTION ? '应用到工作副本' : '确认执行' }}</button>
               <button type="button" class="act-btn" :disabled="actionLocked(a)" @click="resolveAction(a, false)">取消</button>
             </span>
           </div>
@@ -2139,6 +2283,7 @@ function askFromEvent(e) {
 /* 待确认的写操作卡片：做得像"一张待办"，并在标题里明说"确认前不会写入" ——
    这句话本身就是这个功能的价值所在（用户因此敢让 AI 自由发挥）。 */
 .pending-box {
+  container-type: inline-size;
   margin: 0 12px 8px;
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border));
@@ -2191,6 +2336,70 @@ function askFromEvent(e) {
 .edit-preview-rendered :deep(p) { margin: 0; }
 .edit-preview-before { background: color-mix(in srgb, #e34e58 10%, var(--app-bg)); }
 .edit-preview-after { background: color-mix(in srgb, #239b68 10%, var(--app-bg)); }
+.batch-change-list, .batch-receipt-list { list-style: none; padding: 0; margin: 8px 0 0; }
+.batch-change + .batch-change { border-top: 1px solid var(--app-border-weak); margin-top: 10px; padding-top: 10px; }
+.batch-target { font-weight: 600; color: var(--app-text-1); overflow-wrap: anywhere; }
+.batch-location { margin: 2px 0; font-size: var(--font-caption); overflow-wrap: anywhere; }
+.batch-difference { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 6px; }
+.batch-receipt {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--app-border-weak);
+  border-radius: var(--radius);
+  background: var(--app-bg);
+  color: var(--app-text-2);
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+.batch-receipt summary { cursor: pointer; font-weight: 600; color: var(--app-brand-deep); }
+.batch-receipt p { margin: 4px 0 0; }
+.batch-receipt-list li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
+.batch-receipt-list li + li { padding-top: 5px; margin-top: 5px; border-top: 1px solid var(--app-border-weak); }
+.batch-receipt-list p { flex-basis: 100%; margin: 0; }
+.batch-receipt-status { padding: 1px 5px; border-radius: 4px; background: var(--app-code-bg); color: var(--app-text-1); }
+.batch-receipt-applied { background: var(--app-brand-soft); }
+.batch-receipt-failed { background: var(--el-color-danger-light-9); }
+.source-patch-meta {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 9px;
+  margin: 7px 0;
+  overflow-wrap: anywhere;
+}
+.source-patch-meta dd { margin: 0; color: var(--app-text-1); }
+.source-patch-files {
+  margin: 6px 0;
+  padding-inline-start: 18px;
+  overflow-wrap: anywhere;
+}
+.source-patch-preview pre.source-patch-diff {
+  max-height: min(12rem, 28vh);
+  padding: 8px;
+  border: 1px solid var(--app-border-weak);
+  background: var(--app-code-bg);
+  color: var(--app-text-1);
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.source-patch-receipt {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--app-border-weak);
+  border-radius: var(--radius);
+  background: var(--app-bg);
+  color: var(--app-text-2);
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+.source-patch-receipt summary { cursor: pointer; font-weight: 600; color: var(--app-brand-deep); }
+.source-patch-receipt p { margin: 4px 0 0; }
+.batch-receipt summary:focus-visible, .batch-preview summary:focus-visible, .pending-box:focus-visible,
+.source-patch-receipt summary:focus-visible, .source-patch-preview summary:focus-visible, .source-patch-diff:focus-visible {
+  outline: 2px solid var(--app-brand);
+  outline-offset: 2px;
+}
 .pending-btns button:disabled { opacity: .6; cursor: wait; }
 
 .pending-item + .pending-item {
@@ -2212,6 +2421,18 @@ function askFromEvent(e) {
   margin-left: auto;
   gap: 6px;
   flex: none;
+}
+@container (max-width: 400px) {
+  .pending-content-batch .pending-btns, .pending-source-patch .pending-btns {
+    position: sticky;
+    bottom: 0;
+    flex-basis: 100%;
+    justify-content: flex-end;
+    padding: 5px 6px;
+    border: 1px solid var(--app-border-weak);
+    border-radius: 6px;
+    background: var(--app-card);
+  }
 }
 
 .panel-foot {

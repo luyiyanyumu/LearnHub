@@ -61,6 +61,8 @@ class AgentEvolutionTest {
     @Mock FileStorageService fileStorage;
     @Mock WordDocService wordDocs;
     @Mock ToolEvolutionService evolution;
+    @Mock AgentContentBatch contentBatch;
+    @Mock SourceWorkspaceBridge sourceWorkspace;
     @InjectMocks AgentService agent;
 
     @BeforeEach void useMapper() {
@@ -323,6 +325,312 @@ class AgentEvolutionTest {
         assertTrue(result.getPendingActions().isEmpty());
     }
 
+    @Test void recognizesExplicitSourceChangesAndIgnoresOrdinaryApplicationTasks() {
+        assertTrue(AgentSourcePatchPrompt.matches("请为这次 LearnHub 源码修改生成补丁草案：把标题缩短。"));
+        assertTrue(AgentSourcePatchPrompt.matches("修改 frontend/src/components/SyntheticPanel.vue 的测试标题。"));
+        assertTrue(AgentSourcePatchPrompt.matches("删除本地模型板块。"));
+        assertTrue(AgentSourcePatchPrompt.matches("用 PowerShell 修改 LearnHub 源码里的本地知识模型页面。"));
+        assertTrue(AgentSourcePatchPrompt.matches("先读取 frontend/src/router/index.js，再删除本地知识模型入口。"));
+        assertTrue(AgentSourcePatchPrompt.matchesTerminal("用 Bash 看一下源码工作区的 Git 状态。"));
+        assertTrue(AgentSourcePatchPrompt.matchesTerminal("在 PowerShell 中查看 git diff。"));
+        assertTrue(AgentSourcePatchPrompt.matchesSourceRead("请先读取 frontend/src/router/index.js 的前十行。"));
+        assertFalse(AgentSourcePatchPrompt.matchesTerminal("把 CMD 命令示例整理进笔记。"));
+        assertTrue(AgentSourcePatchPrompt.matches("Fix the LearnHub source code and draft a patch."));
+        assertFalse(AgentSourcePatchPrompt.matches("解释 LearnHub 源码里修改笔记的流程。"));
+        assertFalse(AgentSourcePatchPrompt.matches("在 LearnHub 把笔记标题改成‘源码补丁说明’。"));
+        assertFalse(AgentSourcePatchPrompt.matches("调整工作台模型档案，再更新已选资料。"));
+        assertFalse(AgentSourcePatchPrompt.matches("请读 LearnHub 源码，然后批量修改这几篇笔记。"));
+        assertFalse(AgentSourcePatchPrompt.matches("参照 backend/src/main/java/DocumentBlockReview.java 修正这份资料的识别结果。"));
+        assertTrue(AgentSourcePatchPrompt.matches("请修改 LearnHub 源码，修正笔记编辑器的按钮行为。"));
+    }
+
+    @Test void contentBatchStagesOnlyTheInspectedPlanAndReplaysItOnceOnApproval() throws Exception {
+        String question = "请读 LearnHub 源码，再批量修改合成笔记和这份合成资料的识别结果。";
+        configure(question);
+        agent.setContentBatch(contentBatch);
+        mockPendingActions();
+        String goal = "NoteContentEditor.java DocumentBlockReview.java";
+        String root = "backend/src/main/java/org/dyh/learnhub/service/";
+        when(evolution.inspect(eq(goal), anyList())).thenReturn(Map.of("ok", true, "files", List.of(
+                Map.of("path", root + "NoteContentEditor.java", "excerpt", "class NoteContentEditor {}"),
+                Map.of("path", root + "DocumentBlockReview.java", "excerpt", "class DocumentBlockReview {}"))));
+        String source = "def run(input):\n    return {'synthetic_runner_source': True}";
+        Map<String, Object> selection = Map.of("source", source, "note_ids", List.of(12),
+                "documents", List.of(Map.of("id", 42, "version", "published", "pages", List.of(2))));
+        ObjectNode prepared = (ObjectNode) json.readTree("""
+                {"ok":true,"summary":"两项合成内容改动",
+                 "plan":{"notes":[{"id":12}],"documents":[{"id":42}]},
+                 "preview":{"kind":"content_batch","items":[
+                   {"kind":"note","id":12,"title":"合成笔记","before":"旧笔记","after":"新笔记"},
+                   {"kind":"document","id":42,"title":"合成资料","page":2,"blockId":"block","before":"旧正文","after":"新正文"}]}}
+                """);
+        when(contentBatch.prepare(eq(json.valueToTree(selection)), isNull())).thenReturn(prepared);
+        whenChat().thenAnswer(invocation -> {
+            if (invocation.getArgument(1) == null) return answer();
+            JsonNode offered = json.valueToTree(invocation.getArgument(1));
+            assertTrue(hasFunction(offered, AgentContentBatch.TOOL));
+            var instructions = json.valueToTree(invocation.getArgument(0));
+            assertFalse(instructions.toString().contains("本轮只提供 inspect_capabilities(goal)"));
+            return instructions.toString().contains("class DocumentBlockReview")
+                    ? toolRound(call("prepare-batch", AgentContentBatch.TOOL, selection))
+                    : toolRound(call("inspect-batch", "inspect_capabilities", Map.of("goal", goal)));
+        });
+
+        AiChatVO chatResult = chat(question, false);
+
+        var brief = chatResult.getPendingActions().getFirst();
+        assertEquals(AgentContentBatch.TOOL, brief.get("toolName"));
+        assertEquals(List.of(12L), brief.get("noteIds"));
+        assertEquals(prepared.get("preview"), brief.get("preview"));
+        ArgumentCaptor<String> staged = ArgumentCaptor.forClass(String.class);
+        verify(sessions).stageAction(eq(SESSION), eq(AgentContentBatch.TOOL), staged.capture(), eq("两项合成内容改动"));
+        var stored = json.readTree(staged.getValue());
+        assertEquals(prepared.get("plan"), stored.path("_batch_plan"));
+        assertFalse(staged.getValue().contains("synthetic_runner_source"));
+        assertFalse(AgentProgressDetails.tool(AgentContentBatch.TOOL, json.writeValueAsString(selection))
+                .toString().contains("synthetic_runner_source"));
+        verify(contentBatch, never()).apply(any());
+
+        var action = new AgentPendingAction();
+        action.setId(301L);
+        action.setSessionId(SESSION);
+        action.setToolName(AgentContentBatch.TOOL);
+        action.setArgsJson(staged.getValue());
+        action.setStatus("executing");
+        when(sessions.claimAction(301L)).thenReturn(action).thenThrow(new IllegalStateException("已确认"));
+        var receipt = (ObjectNode) json.readTree("""
+                {"ok":false,"hint":"一项完成，一项未写入","error":"资料版本已变化",
+                "items":[{"kind":"note","id":12,"status":"applied"},{"kind":"document","id":42,"status":"skipped"}],
+                "noteEdits":[{"noteId":12,"changed":true}],"fileIds":[]}
+                """);
+        when(contentBatch.apply(eq(prepared.get("plan")))).thenReturn(receipt);
+
+        var approved = agent.executePendingAction(301L);
+
+        assertEquals(false, approved.get("ok"));
+        assertEquals(receipt, approved.get("batchResult"));
+        assertEquals("资料版本已变化", approved.get("error"));
+        var resolved = ArgumentCaptor.forClass(String.class);
+        verify(sessions).resolveAction(eq(301L), eq("failed"), resolved.capture());
+        assertEquals(receipt, json.readTree(resolved.getValue()).path("_batch_receipt"));
+        action.setStatus("failed");
+        action.setArgsJson(resolved.getValue());
+        when(sessions.getAction(301L)).thenReturn(action);
+        assertEquals(receipt, agent.pendingActionStatus(301L).get("batchResult"));
+        assertThrows(IllegalStateException.class, () -> agent.executePendingAction(301L));
+        verify(contentBatch, times(1)).apply(any());
+    }
+
+    @Test void contentBatchRejectsMixedTargetsUnlessBothSourceTypesWereRead() throws Exception {
+        configure();
+        agent.setContentBatch(contentBatch);
+        String goal = "NoteContentEditor.java";
+        when(evolution.inspect(eq(goal), anyList())).thenReturn(Map.of("ok", true, "files", List.of(
+                Map.of("path", "backend/src/main/java/org/dyh/learnhub/service/NoteContentEditor.java", "excerpt", "class NoteContentEditor {}"))));
+        whenChat().thenReturn(toolRound(call("inspect-batch", "inspect_capabilities", Map.of("goal", goal))),
+                toolRound(call("prepare-batch", AgentContentBatch.TOOL, Map.of("source", "def run(input): return {}",
+                        "note_ids", List.of(12), "documents", List.of(Map.of("id", 42, "version", "published", "pages", List.of(1)))))),
+                answer("还需要检查资料识别结果的写入规则。"));
+
+        assertTrue(chat(false).getPendingActions().isEmpty());
+
+        assertTrue(toolResults().stream().anyMatch(output -> "batch_source_inspection_required".equals(output.path("code").asText())));
+        verifyNoInteractions(contentBatch);
+        verify(sessions, never()).stageAction(anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test void sourceProposalAcceptsInspectionAndBlocksAnUnadvertisedWriteInTheSameRound() throws Exception {
+        String question = "请修改 LearnHub 源码中的合成标题，给出可核对的补丁草案。";
+        configure(question);
+        String path = "frontend/src/components/SyntheticPanel.vue";
+        String goal = path + " 合成标题";
+        when(evolution.inspect(eq(goal), anyList())).thenReturn(Map.of("ok", true, "available", true,
+                "sourceMode", "checkout", "files", List.of(Map.of("path", path, "lineRanges",
+                        List.of(Map.of("startLine", 1, "endLine", 3)), "excerpt",
+                        "<template>\n  <p>合成标题</p>\n</template>\n"))));
+        String proposal = """
+                补丁草案，待本地校验。
+
+                ```diff
+                diff --git a/frontend/src/components/SyntheticPanel.vue b/frontend/src/components/SyntheticPanel.vue
+                --- a/frontend/src/components/SyntheticPanel.vue
+                +++ b/frontend/src/components/SyntheticPanel.vue
+                @@ -1,3 +1,3 @@
+                 <template>
+                -  <p>合成标题</p>
+                +  <p>示例标题</p>
+                 </template>
+                ```
+                """.strip();
+        List<JsonNode> modelRequests = new ArrayList<>();
+        List<DeepSeekClient.ChatResult> replies = List.of(toolRound(
+                call("unexpected-write", "create_note", Map.of("title", "合成写入测试", "content", BODY)),
+                call("inspect-source", "inspect_capabilities", Map.of("goal", goal))), answer(proposal));
+        whenChat().thenAnswer(invocation -> {
+            modelRequests.add(json.valueToTree(invocation.getArgument(0)).deepCopy());
+            JsonNode offered = json.valueToTree(invocation.getArgument(1));
+            assertEquals(1, offered.size());
+            assertTrue(hasFunction(offered, "inspect_capabilities"));
+            return replies.get(modelRequests.size() - 1);
+        });
+
+        AiChatVO result = chat(question, false);
+
+        assertEquals(proposal, result.getReply());
+        assertTrue(result.getPendingActions().isEmpty());
+        assertTrue(modelRequests.getFirst().toString().contains("learnhub source check"));
+        assertTrue(modelRequests.getLast().toString().contains(path));
+        List<JsonNode> outputs = toolResults();
+        assertEquals("source_proposal_read_only", outputs.getFirst().path("code").asText());
+        assertEquals(path, outputs.getLast().path("files").get(0).path("path").asText());
+        verify(evolution).inspect(eq(goal), anyList());
+        verify(evolution, never()).evolve(any(JsonNode.class), anyList(), anySet(), anyString());
+        verify(sessions, never()).stageAction(anyString(), anyString(), anyString(), anyString());
+        verify(notes, never()).save(any());
+    }
+
+    @Test void unavailableProjectSourceDoesNotTriggerToolEvolutionRecovery() throws Exception {
+        String question = "给出 LearnHub 源码补丁草案，修复合成设置栏的样式。";
+        configure(question);
+        String goal = "合成设置栏样式";
+        when(evolution.inspect(eq(goal), anyList())).thenReturn(Map.of("ok", true, "available", false,
+                "sourceMode", "unavailable", "files", List.of()));
+        String blocked = "当前工具不支持这个操作，无法完成。未读取到连续源码，请提供设置栏相关文件的代码片段。";
+        whenChat().thenReturn(toolRound(call("inspect-source", "inspect_capabilities", Map.of("goal", goal))), answer(blocked));
+
+        AiChatVO result = chat(question, false);
+
+        assertEquals(blocked, result.getReply());
+        assertTrue(result.getPendingActions().isEmpty());
+        verify(client, times(2)).chatFull(anyList(), nullable(List.class), anyString(), anyString(), anyString(), anyInt(),
+                anyDouble(), nullable(String.class), nullable(String.class), any(Duration.class));
+        verify(evolution, never()).evolve(any(JsonNode.class), anyList(), anySet(), anyString());
+    }
+
+    @Test void connectedWorkspaceStagesCheckedPatchThenAppliesExactPinsOnlyOnApproval() throws Exception {
+        String question = "修改 LearnHub 源码中合成页面的导航标题。";
+        configure(question);
+        String path = "frontend/src/layout/SyntheticLayout.vue";
+        String head = "a".repeat(40), hash = "b".repeat(64);
+        String patch = """
+                diff --git a/frontend/src/layout/SyntheticLayout.vue b/frontend/src/layout/SyntheticLayout.vue
+                --- a/frontend/src/layout/SyntheticLayout.vue
+                +++ b/frontend/src/layout/SyntheticLayout.vue
+                @@ -1 +1 @@
+                -<template>合成原标题</template>
+                +<template>合成新标题</template>
+                """;
+        String summary = "更新合成导航标题";
+        connectWorkspace(head);
+        mockPendingActions();
+        when(sourceWorkspace.execute(eq("read"), eq(json.valueToTree(Map.of("path", path))), eq("source-worker")))
+                .thenReturn(json.createObjectNode().put("ok", true).put("path", path).put("head", head)
+                        .put("sha256", hash).put("text", "<template>合成原标题</template>"));
+        ObjectNode checked = json.createObjectNode().put("ok", true).put("head", head);
+        checked.putArray("files").add(path);
+        checked.putObject("fingerprints").put(path, hash);
+        when(sourceWorkspace.execute(eq("check"), eq(json.valueToTree(Map.of("patch", patch))), eq("source-worker")))
+                .thenReturn(checked);
+        var replies = List.of(toolRound(call("read-source", AgentService.READ_SOURCE_FILE, Map.of("path", path))),
+                toolRound(call("stage-source", AgentService.SOURCE_PATCH_TOOL, Map.of("patch", patch, "summary", summary)),
+                        call("source-unadvertised-write", "create_note", Map.of("title", "合成", "content", BODY))),
+                answer("已准备源码补丁，请在卡片中确认。"));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        whenChat().thenAnswer(invocation -> {
+            if (invocation.getArgument(1) == null) return replies.get(calls.getAndIncrement());
+            JsonNode offered = json.valueToTree(invocation.getArgument(1));
+            assertTrue(hasFunction(offered, AgentService.SOURCE_PATCH_TOOL));
+            assertTrue(hasFunction(offered, AgentService.READ_SOURCE_FILE));
+            assertFalse(hasFunction(offered, AgentContentBatch.TOOL));
+            return replies.get(calls.getAndIncrement());
+        });
+
+        AiChatVO preview = chat(question, false);
+
+        assertEquals(AgentService.SOURCE_PATCH_TOOL, preview.getPendingActions().getFirst().get("toolName"));
+        JsonNode previewData = json.valueToTree(preview.getPendingActions().getFirst().get("preview"));
+        assertEquals("source_patch", previewData.path("kind").asText());
+        assertEquals(patch, previewData.path("patch").asText());
+        assertEquals(path, previewData.path("files").get(0).asText());
+        assertEquals("LearnHub 合成工作副本", previewData.path("workspace").asText());
+        verify(notes, never()).save(any());
+        verify(sourceWorkspace, never()).execute(eq("apply"), any(), any());
+        assertFalse(AgentProgressDetails.tool(AgentService.SOURCE_PATCH_TOOL, json.writeValueAsString(Map.of("patch", patch)))
+                .toString().contains("合成新标题"));
+        verifyNoInteractions(contexts);
+
+        var staged = ArgumentCaptor.forClass(String.class);
+        verify(sessions).stageAction(eq(SESSION), eq(AgentService.SOURCE_PATCH_TOOL), staged.capture(), eq(summary));
+        var action = new AgentPendingAction();
+        action.setId(301L);
+        action.setSessionId(SESSION);
+        action.setToolName(AgentService.SOURCE_PATCH_TOOL);
+        action.setArgsJson(staged.getValue());
+        action.setStatus("executing");
+        when(sessions.claimAction(301L)).thenReturn(action).thenThrow(new IllegalStateException("已确认"));
+        ObjectNode applied = json.createObjectNode().put("ok", true).put("head", head);
+        applied.putArray("files").add(path);
+        when(sourceWorkspace.execute(eq("apply"), eq(json.readTree(staged.getValue()).path("_source_plan")), eq("source-worker")))
+                .thenReturn(applied);
+
+        var approved = agent.executePendingAction(301L);
+        assertEquals(true, approved.get("ok"));
+        var receipt = json.valueToTree(approved.get("sourceResult"));
+        assertTrue(receipt.path("ok").asBoolean());
+        assertEquals(path, receipt.path("files").get(0).asText());
+        var resolved = ArgumentCaptor.forClass(String.class);
+        verify(sessions).resolveAction(eq(301L), eq("approved"), resolved.capture());
+        assertEquals(receipt, json.readTree(resolved.getValue()).path("_source_receipt"));
+        action.setStatus("approved");
+        action.setArgsJson(resolved.getValue());
+        when(sessions.getAction(301L)).thenReturn(action);
+        assertEquals(receipt, agent.pendingActionStatus(301L).get("sourceResult"));
+        assertThrows(IllegalStateException.class, () -> agent.executePendingAction(301L));
+        verify(sourceWorkspace, times(1)).execute(eq("apply"), any(), eq("source-worker"));
+    }
+
+    @Test void connectedWorkspaceRejectsPatchWithoutCurrentReadForExistingFile() throws Exception {
+        String question = "修改 LearnHub 源码里的合成页面。";
+        configure(question);
+        String head = "a".repeat(40), path = "backend/src/main/java/Synthetic.java";
+        connectWorkspace(head);
+        ObjectNode checked = json.createObjectNode().put("ok", true).put("head", head);
+        checked.putArray("files").add(path);
+        checked.putObject("fingerprints").put(path, "c".repeat(64));
+        when(sourceWorkspace.execute(eq("check"), any(), eq("source-worker"))).thenReturn(checked);
+        whenChat().thenReturn(toolRound(call("unread-source", AgentService.SOURCE_PATCH_TOOL,
+                Map.of("patch", "合成补丁", "summary", "合成改动"))), answer("需要先读取目标文件。"));
+
+        assertTrue(chat(question, false).getPendingActions().isEmpty());
+        assertEquals("source_file_read_required", toolResults().getFirst().path("code").asText());
+        verify(sessions, never()).stageAction(anyString(), anyString(), anyString(), anyString());
+        verify(sourceWorkspace, never()).execute(eq("apply"), any(), any());
+    }
+
+    @Test void workspaceTerminalOnlyAcceptsFixedReadCommands() throws Exception {
+        String question = "用 PowerShell 查看源码工作副本的 git status。";
+        configure(question);
+        connectWorkspace("a".repeat(40));
+        var gitStatus = Map.of("shell", "powershell", "operation", "status");
+        when(sourceWorkspace.execute(eq("terminal"), eq(json.valueToTree(gitStatus)), eq("source-worker")))
+                .thenReturn(json.createObjectNode().put("ok", true).put("output", "合成状态"));
+        whenChat().thenReturn(toolRound(
+                call("blocked-patch", AgentService.SOURCE_PATCH_TOOL, Map.of("patch", "injected", "summary", "合成")),
+                call("blocked-terminal-args", AgentService.SOURCE_WORKSPACE_TERMINAL,
+                        Map.of("shell", "powershell", "operation", "status", "command", "unexpected")),
+                call("terminal-status", AgentService.SOURCE_WORKSPACE_TERMINAL, gitStatus)), answer("已查看状态。"));
+
+        assertTrue(chat(question, false).getPendingActions().isEmpty());
+        List<JsonNode> results = toolResults();
+        assertEquals("source_proposal_read_only", results.get(0).path("code").asText());
+        assertFalse(results.get(1).path("ok").asBoolean());
+        assertEquals("合成状态", results.get(2).path("output").asText());
+        verify(sourceWorkspace).status();
+        verify(sourceWorkspace).execute(eq("terminal"), any(), eq("source-worker"));
+        verifyNoMoreInteractions(sourceWorkspace);
+        verify(sessions, never()).stageAction(anyString(), anyString(), anyString(), anyString());
+    }
+
     @Test void directWordGenerationIsStagedAndOnlyStoresBytesAfterApproval() throws Exception {
         configure();
         mockPendingActions();
@@ -483,13 +791,26 @@ class AgentEvolutionTest {
     }
 
     private void configure() {
+        configure(QUESTION);
+        when(evolution.definitions(anyList(), anySet())).thenReturn(List.of());
+    }
+
+    private void configure(String question) {
         when(client.isConfigured()).thenReturn(true);
-        when(sessions.ensure(isNull(), eq(12L), eq(QUESTION))).thenReturn(SESSION);
+        when(sessions.ensure(isNull(), eq(12L), eq(question))).thenReturn(SESSION);
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("合成测试系统提示");
-        when(contexts.build(QUESTION, 8, "fused", false, false)).thenReturn(RetrievalContextService.Context.empty());
+        if (!AgentSourcePatchPrompt.matches(question) && !AgentSourcePatchPrompt.matchesTerminal(question)
+                && !AgentSourcePatchPrompt.matchesSourceRead(question)) {
+            when(contexts.build(question, 8, "fused", false, false)).thenReturn(RetrievalContextService.Context.empty());
+        }
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(new ModelRouting.ModelTarget(
                 "synthetic", "synthetic", "http://unused.invalid", "dummy", "mock", true));
-        when(evolution.definitions(anyList(), anySet())).thenReturn(List.of());
+    }
+
+    private void connectWorkspace(String head) {
+        agent.setSourceWorkspace(sourceWorkspace);
+        when(sourceWorkspace.status()).thenReturn(json.createObjectNode().put("available", true)
+                .put("workerId", "source-worker").put("head", head).put("workspace", "LearnHub 合成工作副本"));
     }
 
     private void sourceNote() {
@@ -553,8 +874,12 @@ class AgentEvolutionTest {
     }
 
     private AiChatVO chat(boolean dirty) {
+        return chat(QUESTION, dirty);
+    }
+
+    private AiChatVO chat(String question, boolean dirty) {
         var request = new AiChatRequest();
-        request.setMessage(QUESTION);
+        request.setMessage(question);
         request.setNoteId(12L);
         request.setNoteDirty(dirty);
         return agent.chat(request);

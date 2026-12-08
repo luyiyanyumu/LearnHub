@@ -1,8 +1,11 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
+import org.dyh.learnhub.ai.DeepSeekClient.StreamingHttpException;
 import org.dyh.learnhub.common.KnowledgeChangedEvent;
 import org.dyh.learnhub.entity.AppSetting;
 import org.dyh.learnhub.mapper.AppSettingMapper;
@@ -23,6 +26,7 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** One server-owned maintenance queue; UI reads never execute maintenance or refresh a fingerprint. */
@@ -31,9 +35,18 @@ public class KnowledgeMaintenanceService {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(KnowledgeMaintenanceService.class);
     public interface Operations {
         String fingerprint();
-        StepResult execute(String step) throws Exception;
+        /** Reports progress synchronously while the stage is executing. */
+        StepResult execute(String step, Consumer<StepProgress> report) throws Exception;
     }
     public record StepResult(boolean complete, String message) {}
+    public record StepProgress(int current, int total, String unit, String detail) {
+        public StepProgress {
+            total = Math.max(0, total);
+            current = Math.max(0, Math.min(current, total));
+            unit = bounded(unit);
+            detail = bounded(detail);
+        }
+    }
     public interface Store {
         String load();
         void save(String state);
@@ -65,6 +78,7 @@ public class KnowledgeMaintenanceService {
     private static final class Step {
         final String key, label;
         String status = "pending", message = "等待维护", error = "";
+        StepProgress progress;
         int failures;
         long retryAt;
         Step(String key, String label) { this.key = key; this.label = label; }
@@ -174,9 +188,13 @@ public class KnowledgeMaintenanceService {
         out.put("nextRunAt", (!enabled && !manualQueued && !running) ? "" : iso(Math.max(clock.getAsLong(), nextEligibleAt)));
         out.put("lastError", lastError);
         List<Map<String, Object>> views = new ArrayList<>();
-        for (Step step : steps.values()) views.add(Map.of("key", step.key, "label", step.label,
-                "status", step.status, "message", step.message, "error", step.error,
-                "nextRetryAt", step.retryAt > 0 ? iso(step.retryAt) : ""));
+        for (Step step : steps.values()) {
+            Map<String, Object> view = new LinkedHashMap<>(Map.of("key", step.key, "label", step.label,
+                    "status", step.status, "message", step.message, "error", step.error,
+                    "nextRetryAt", step.retryAt > 0 ? iso(step.retryAt) : ""));
+            if (step.progress != null) view.put("progress", step.progress);
+            views.add(Map.copyOf(view));
+        }
         out.put("steps", List.copyOf(views));
         return Map.copyOf(out);
     }
@@ -237,6 +255,7 @@ public class KnowledgeMaintenanceService {
                         step.retryAt = 0;
                         step.failures = 0;
                         step.error = "";
+                        step.progress = null;
                         if (!fingerprint.equals(completed.get(step.key))) {
                             step.status = "pending";
                             step.message = "当前来源等待维护";
@@ -246,6 +265,7 @@ public class KnowledgeMaintenanceService {
                     refreshErrors();
                 }
             }
+            UUID manualRun = manual ? UUID.randomUUID() : null;
             for (Step step : steps.values()) {
                 synchronized (this) {
                     if (mustPause(manual, pause)) break;
@@ -255,6 +275,7 @@ public class KnowledgeMaintenanceService {
                     if (!unmet.isEmpty()) {
                         step.status = "waiting";
                         step.message = "等待前置阶段完成：" + String.join("、", unmet);
+                        step.progress = null;
                         continue;
                     }
                     if (fingerprint.equals(completed.get(step.key))) {
@@ -268,18 +289,22 @@ public class KnowledgeMaintenanceService {
                     if (clock.getAsLong() < step.retryAt) continue;
                     step.status = "running";
                     step.message = "正在维护";
+                    step.progress = null;
                     phase = step.key;
                     message = step.label;
                     lastStartedAt = iso(clock.getAsLong());
                 }
-                try {
-                    StepResult result = operations.execute(step.key);
+                try (var usageRun = usageScope(manualRun, step)) {
+                    StepResult result = operations.execute(step.key, progress -> {
+                        synchronized (this) { step.progress = progress; }
+                    });
                     if (result == null) throw new IllegalStateException("missing result");
                     String current = fingerprint();
                     synchronized (this) {
                         if (!fingerprint.equals(current)) {
                             step.status = "pending";
                             step.message = "来源在维护期间发生变化，将重新核对";
+                            step.progress = null;
                             dirtyVersion++;
                             debounceUntil = clock.getAsLong() + DEBOUNCE_MS;
                             changed = true;
@@ -292,6 +317,7 @@ public class KnowledgeMaintenanceService {
                         step.retryAt = result.complete() ? 0 : clock.getAsLong() + SCAN_MS;
                         if (result.complete()) {
                             step.status = "completed";
+                            step.progress = null;
                             String previous = completed.put(step.key, fingerprint);
                             try { persist(); }
                             catch (Exception saveFailure) {
@@ -306,6 +332,7 @@ public class KnowledgeMaintenanceService {
                 } catch (Exception failure) {
                     synchronized (this) {
                         step.status = "error";
+                        step.progress = null;
                         step.failures++;
                         long delay = Math.min(600_000L, 30_000L << Math.min(step.failures - 1, 5));
                         step.retryAt = clock.getAsLong() + delay;
@@ -363,6 +390,12 @@ public class KnowledgeMaintenanceService {
 
     private boolean mustPause(boolean manual, long pause) {
         return pauseVersion != pause || (!enabled && !manual);
+    }
+
+    private static ModelUsageRun usageScope(UUID manualRun, Step step) {
+        if (manualRun != null) return ModelUsageRun.resume(manualRun, "手动运行知识库维护");
+        // Automatic graph extraction accounts for each source across its saved batch checkpoints.
+        return "graph".equals(step.key) ? null : ModelUsageRun.start("知识库维护 · " + step.label);
     }
 
     private String fingerprint() {
@@ -456,6 +489,20 @@ public class KnowledgeMaintenanceService {
         List<String> reasons = new ArrayList<>();
         Set<Throwable> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
+            if (cause instanceof StreamingHttpException http) {
+                int status = http.statusCode();
+                String code = "（HTTP " + status + "）";
+                reasons.add(switch (status) {
+                    case 401 -> "模型服务鉴权失败" + code + "，请检查所选模型档案的 API Key 并测试连接";
+                    case 403 -> "模型服务拒绝访问" + code + "，请检查所选模型档案的权限";
+                    case 404 -> "模型或接口未找到" + code + "，请检查接口地址和模型名";
+                    case 408, 504 -> "模型请求超时" + code;
+                    case 413 -> "模型请求体超过服务上限" + code;
+                    case 429 -> "模型服务限流或额度不足" + code;
+                    default -> "模型服务请求失败" + code;
+                });
+                continue;
+            }
             if (cause instanceof java.sql.SQLException sql) {
                 String reason = switch (sql.getErrorCode()) {
                     case 1062 -> "数据库唯一键冲突，已有内容已保留";

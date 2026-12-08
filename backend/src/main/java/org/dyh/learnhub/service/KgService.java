@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.dyh.learnhub.ai.DeepSeekClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.ai.ModelRouting;
 import org.dyh.learnhub.entity.Category;
 import org.dyh.learnhub.entity.KgEdge;
@@ -294,7 +295,7 @@ public class KgService {
                 Map.of("role", "user", "content", sb.toString()));
 
         String content;
-        try {
+        try (var usage = ModelUsageContext.open("知识图谱语义关联", graphTarget.label())) {
             JsonNode reply;
             if (strict) {
                 var result = client.chatFull(messages, null, graphTarget.baseUrl(), graphTarget.apiKey(), graphTarget.model(),

@@ -4,12 +4,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.dyh.learnhub.entity.ModelProfile;
 import org.dyh.learnhub.service.ModelProfileService;
+import org.dyh.learnhub.service.ModelUsageService;
 import org.dyh.learnhub.service.SettingsService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -25,6 +27,7 @@ class EmbeddingClientTest {
     private final ObjectMapper json = new ObjectMapper();
     private final SettingsService settings = mock(SettingsService.class);
     private final ModelProfileService profiles = mock(ModelProfileService.class);
+    private final ModelUsageService usage = mock(ModelUsageService.class);
     private final List<Map<String, Object>> requests = new ArrayList<>();
     private final AtomicInteger calls = new AtomicInteger();
     private HttpServer server;
@@ -52,6 +55,7 @@ class EmbeddingClientTest {
         server.start();
         base = "http://127.0.0.1:" + server.getAddress().getPort();
         client = new EmbeddingClient(settings, json, profiles);
+        ReflectionTestUtils.setField(client, "modelUsage", usage);
     }
 
     @AfterEach
@@ -87,12 +91,27 @@ class EmbeddingClientTest {
     @Test
     void routedProfileUsesItsOwnModelAddressAndKey() {
         ModelProfile profile = profile("embed-profile", "openai");
+        profile.setName("合成向量配置");
         when(settings.effective("ai.model_for_embed")).thenReturn(profile.getId());
         when(profiles.embeddingProfile(profile.getId())).thenReturn(profile);
-        assertThat(client.embed("hello")).containsExactly(1, 2);
+        response = "{\"data\":[{\"index\":0,\"embedding\":[1,2]}],\"usage\":{\"prompt_tokens\":7,\"total_tokens\":7}}";
+        try (var ignored = ModelUsageContext.open("资料检索", "独立的对话模型档案")) {
+            assertThat(client.embed("hello")).containsExactly(1, 2);
+        }
         assertThat(requests.get(0).get("path")).isEqualTo("/v1/embeddings");
         assertThat(requests.get(0).get("authorization")).isEqualTo("Bearer fixture-key-only");
         assertThat(json.valueToTree(requests.get(0).get("body")).path("encoding_format").asText()).isEqualTo("float");
+        verify(usage).record("资料检索", "合成向量配置", "fixture-model", 7L, 0L, 7L);
+    }
+
+    @Test
+    void localEmbeddingProbeAccountsForPromptEvaluation() {
+        response = "{\"embeddings\":[[1,2]],\"prompt_eval_count\":9}";
+
+        assertThat(client.probe(EmbeddingClient.Snapshot.of("fixture-local", base, "ollama", null)))
+                .containsEntry("ok", true);
+
+        verify(usage).record("测试模型连接", null, "fixture-local", 9L, 0L, 9L);
     }
 
     @Test

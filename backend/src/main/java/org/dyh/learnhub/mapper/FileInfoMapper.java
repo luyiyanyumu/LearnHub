@@ -13,6 +13,12 @@ import java.util.Map;
 @Mapper
 public interface FileInfoMapper extends BaseMapper<FileInfo> {
 
+    @Update("UPDATE file_info SET text_status='not_processed', text_content=NULL, text_chars=0, text_error=NULL, extracted_at=NULL WHERE id=#{id}")
+    int resetScanResults(@Param("id") Long id);
+
+    @Select("SELECT origin_name, store_name FROM file_info WHERE id = #{id}")
+    FileInfo downloadNames(@Param("id") Long id);
+
     @Select("<script>SELECT id FROM file_info WHERE id IN "
             + "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>"
             + " ORDER BY id FOR UPDATE</script>")

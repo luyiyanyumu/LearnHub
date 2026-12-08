@@ -2,6 +2,7 @@ package org.dyh.learnhub.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.dyh.learnhub.ai.ModelUsageRun;
 import org.dyh.learnhub.entity.AppSetting;
 import org.dyh.learnhub.entity.KgRelation;
 import org.dyh.learnhub.mapper.AppSettingMapper;
@@ -21,6 +22,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+import static org.dyh.learnhub.service.KnowledgeMaintenanceService.StepProgress;
 
 /** Bounded, restart-safe concept graph upkeep. Model calls never run inside the database transaction. */
 @Service
@@ -41,7 +46,11 @@ public class KgMaintenanceService {
     }
 
     /** Process a bounded number of changed/deleted sources. complete=false means the next pass continues. */
-    public synchronized Map<String, Object> maintain(int maxSources) {
+    public Map<String, Object> maintain(int maxSources) {
+        return maintain(maxSources, ignored -> {});
+    }
+
+    public synchronized Map<String, Object> maintain(int maxSources, Consumer<StepProgress> report) {
         int limit = Math.max(1, Math.min(20, maxSources));
         State state = loadState();
         String model = extractor.modelFingerprint();
@@ -53,9 +62,17 @@ public class KgMaintenanceService {
         RuntimeException firstFailure = null;
         for (String cite : pending.subList(0, Math.min(limit, pending.size()))) {
             try {
-                SourceOutcome outcome = maintainSource(state, snapshot, cite, model);
+                Source source = snapshot.get(cite);
+                String label = source == null || source.title().isBlank() ? cite : cite + "《" + source.title() + "》";
+                report.accept(new StepProgress(0, 0, "", label + " · 正在准备"));
+                SourceOutcome outcome = maintainSource(state, snapshot, cite, model, label, report);
                 state = outcome.state();
-                if (outcome.complete()) processed++; else advanced++;
+                if (outcome.complete()) {
+                    processed++;
+                    report.accept(new StepProgress(processed, pending.size(), "个来源", label + " · 关系已更新"));
+                } else {
+                    advanced++;
+                }
             } catch (RuntimeException error) {
                 // A malformed reply or an unusually large source must not starve every later source.
                 // This is only a scheduling cursor: its success checkpoint and existing graph stay intact.
@@ -80,12 +97,13 @@ public class KgMaintenanceService {
         return result;
     }
 
-    private SourceOutcome maintainSource(State state, Map<String, Source> snapshot, String cite, String model) {
+    private SourceOutcome maintainSource(State state, Map<String, Source> snapshot, String cite, String model,
+                                         String label, Consumer<StepProgress> report) {
         Source source = snapshot.get(cite);
         String expected = fingerprint(source, model);
         // Track even first-time sources before staging results, so deleting one also cleans its partial cache.
         if (source != null && state.inProgress.add(cite)) saveState(state);
-        Extraction extracted = source == null ? null : extractBounded(source, model);
+        Extraction extracted = source == null ? null : extractBounded(source, model, label, report);
         if (extracted != null && !extracted.complete) {
             State next = state.copy();
             next.lastAttempt = cite;
@@ -121,7 +139,7 @@ public class KgMaintenanceService {
         return new SourceOutcome(committed, true);
     }
 
-    private Extraction extractBounded(Source source, String model) {
+    private Extraction extractBounded(Source source, String model, String label, Consumer<StepProgress> report) {
         List<String> parts;
         try { parts = TripleExtractor.splitSource(source.body(), 4000); }
         catch (IllegalStateException oversizedBlock) {
@@ -129,13 +147,24 @@ public class KgMaintenanceService {
         }
         String expected = source.fingerprint(model);
         // Batch indices depend on the splitter. Leave completed source checkpoints intact.
-        String batchFingerprint = expected + "\nkg-batch-layout-v2";
+        String batchFingerprint = expected + "\nkg-batch-layout-v3";
         Extraction progress = loadExtraction(source.cite(), batchFingerprint, parts.size());
+        if (progress.nextBatch == parts.size())
+            report.accept(new StepProgress(progress.nextBatch, parts.size(), "批", label + " · 正在核对并写入关系"));
         List<String> known = graph.nodes().stream().map(node -> node.getName()).toList();
         int end = Math.min(parts.size(), progress.nextBatch + MODEL_BATCHES_PER_SOURCE);
+        if (progress.operationId == null && progress.nextBatch < end) {
+            // A source can take many scheduler passes. Persist its identity before the first billable attempt.
+            progress.operationId = UUID.randomUUID();
+            saveExtraction(source.cite(), batchFingerprint, progress);
+        }
         for (int i = progress.nextBatch; i < end; i++) {
+            report.accept(new StepProgress(i, parts.size(), "批",
+                    label + " · 正在抽取第 " + (i + 1) + " 批"));
             TripleExtractor.Result batch;
-            try { batch = extractor.extractSourceStrict(source.cite(), source.title(), parts.get(i), known); }
+            try (var scope = ModelUsageRun.resumeUnlessActive(progress.operationId, "概念三元组抽取 · " + source.cite())) {
+                batch = extractor.extractSourceStrict(source.cite(), source.title(), parts.get(i), known);
+            }
             catch (RuntimeException error) {
                 throw new IllegalStateException(source.cite() + " 第 " + (i + 1) + "/" + parts.size()
                         + " 批抽取未完成，已保留前 " + i + " 批进度", error);
@@ -146,6 +175,8 @@ public class KgMaintenanceService {
             progress.nextBatch = i + 1;
             // Keep completed batches across failures/restarts. This is not a successful source watermark.
             saveExtraction(source.cite(), batchFingerprint, progress);
+            report.accept(new StepProgress(progress.nextBatch, parts.size(), "批", label
+                    + (progress.nextBatch == parts.size() ? " · 正在核对并写入关系" : " · 分批进度已保存")));
         }
         progress.complete = progress.nextBatch == parts.size();
         return progress;
@@ -175,6 +206,7 @@ public class KgMaintenanceService {
             if (progress.nextBatch < 0 || progress.nextBatch > totalBatches)
                 throw new IllegalArgumentException("分批进度超出来源批次数");
             progress.model = root.path("model").asText("");
+            if (root.hasNonNull("operationId")) progress.operationId = UUID.fromString(root.get("operationId").asText());
             for (JsonNode triple : root.path("triples")) progress.triples.add(json.treeToValue(triple, TripleExtractor.Triple.class));
             return progress;
         } catch (Exception error) {
@@ -186,6 +218,7 @@ public class KgMaintenanceService {
         AppSetting row = new AppSetting(); row.setSettingKey(extractionKey(cite));
         try {
             row.setSettingValue(json.writeValueAsString(Map.of("version", 1, "fingerprint", fingerprint,
+                    "operationId", progress.operationId.toString(),
                     "nextBatch", progress.nextBatch, "model", progress.model == null ? "" : progress.model,
                     "triples", progress.triples)));
         } catch (Exception error) { throw new IllegalStateException("图谱分批进度无法保存", error); }
@@ -313,6 +346,7 @@ public class KgMaintenanceService {
     private record SourceOutcome(State state, boolean complete) { }
     private static final class Extraction {
         int nextBatch;
+        UUID operationId;
         String model;
         boolean complete;
         final List<TripleExtractor.Triple> triples = new ArrayList<>();

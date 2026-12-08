@@ -7,7 +7,9 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.dyh.learnhub.service.ModelUsageService;
 import org.dyh.learnhub.service.SettingsService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
@@ -63,6 +65,10 @@ public class CrossEncoderReranker implements Reranker {
     private final SettingsService settingsService;
     private final ObjectMapper json;
     private org.dyh.learnhub.service.KnowledgeBaseSettings knowledgeSettings;
+    private ModelUsageService usage;
+
+    @Autowired
+    void setModelUsage(ModelUsageService usage) { this.usage = usage; }
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setKnowledgeSettings(org.dyh.learnhub.service.KnowledgeBaseSettings settings) { this.knowledgeSettings = settings; }
 
@@ -128,13 +134,15 @@ public class CrossEncoderReranker implements Reranker {
             String snip = QueryAwareExcerpt.rerankExcerpt(question, it.snippet(), cfg.rerankSnippet());
             docs.add((it.title() == null ? "" : it.title()) + (snip.isEmpty() ? "" : "｜" + snip));
         }
-        JsonNode data;
+        JsonNode data = null;
+        boolean requested = false;
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(cfg.rerankUrl()))
                     .timeout(Duration.ofSeconds(20))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body), StandardCharsets.UTF_8))
                     .build();
+            requested = true;
             HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (resp.statusCode() != 200) {
                 lastHealthy = false;
@@ -150,6 +158,9 @@ public class CrossEncoderReranker implements Reranker {
             lastHealthAt = System.currentTimeMillis();
             lastError = e.toString();
             throw new IllegalStateException("精排服务调用失败：" + e, e);
+        } finally {
+            if (requested && usage != null) usage.recordResponse("检索结果重排", "",
+                    data == null ? "Cross-Encoder" : data.path("model").asText("Cross-Encoder"), data);
         }
         // 兼容两种字段名：results（Jina/TEI/本仓库脚本）/ data（部分 OpenAI 风格实现）
         JsonNode arr = data.has("results") ? data.path("results") : data.path("data");

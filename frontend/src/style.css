@@ -203,6 +203,32 @@ body {
   background: transparent;
 }
 
+/* Keep the reading thumb on the element that owns the document's scroll position. */
+.reader-scroll-surface {
+  scrollbar-gutter: stable;
+}
+.reader-scroll-surface::-webkit-scrollbar {
+  width: 14px;
+  height: 12px;
+}
+.reader-scroll-surface::-webkit-scrollbar-track,
+.reader-scroll-surface::-webkit-scrollbar-corner {
+  background: var(--app-card);
+}
+:root .reader-scroll-surface::-webkit-scrollbar-thumb,
+:root .reader-scroll-surface::-webkit-scrollbar-thumb:hover {
+  min-height: 28px;
+  border: 2px solid var(--app-card);
+  border-radius: 8px;
+  background: var(--app-brand-deep);
+}
+:root .reader-scroll-surface::-webkit-scrollbar-thumb:active {
+  background: var(--app-text-1);
+}
+@supports not selector(::-webkit-scrollbar) {
+  .reader-scroll-surface { scrollbar-color: var(--app-brand-deep) var(--app-card); }
+}
+
 /* --- 通用工具 --- */
 .page {
   min-width: 0;
@@ -1017,6 +1043,13 @@ html.dark .md-editor-preview.md-editor-preview {
   color: #82071e;
   background: rgba(255, 129, 130, 0.2);
 }
+
+.structured-terminal-code :is(.hljs-keyword, .hljs-built_in, .hljs-section) { color: var(--app-brand-deep); font-weight: 500; }
+.structured-terminal-code :is(.hljs-variable, .hljs-number, .hljs-literal) { color: #0550ae; }
+.structured-terminal-code :is(.hljs-string, .hljs-regexp) { color: #0a3069; }
+.structured-terminal-code :is(.hljs-comment, .hljs-meta) { color: var(--app-text-3); }
+html.dark .structured-terminal-code :is(.hljs-variable, .hljs-number, .hljs-literal) { color: #79c0ff; }
+html.dark .structured-terminal-code :is(.hljs-string, .hljs-regexp) { color: #a5d6ff; }
 
 /* 深色：色相不变、亮度上移，饱和度整体压低避免"霓虹感" */
 /* 深色：同样按词性分工，色相与浅色一致、亮度上移（照 GitHub Dark 的分工） */

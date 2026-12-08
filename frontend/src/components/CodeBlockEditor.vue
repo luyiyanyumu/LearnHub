@@ -14,6 +14,7 @@ import { EditorState, Compartment } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, indentOnInput, syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language'
+import { loadCodeBlockLanguage } from '../utils/codeBlockHighlight.js'
 
 const props = defineProps({
   code: { type: String, default: '' },
@@ -27,34 +28,7 @@ const view = shallowRef(null)
 /** 语言与主题各自独立成 compartment：换语言/换主题时只重配那一块，不重建编辑器 */
 const langComp = new Compartment()
 const themeComp = new Compartment()
-
-/** 语言名 → CodeMirror 语言包（与代码库/工具栏的语言清单同名）。没有对应包就退回纯文本。 */
-const LANG_LOADERS = {
-  python: () => import('@codemirror/lang-python').then((m) => m.python()),
-  java: () => import('@codemirror/lang-java').then((m) => m.java()),
-  javascript: () => import('@codemirror/lang-javascript').then((m) => m.javascript()),
-  typescript: () => import('@codemirror/lang-javascript').then((m) => m.javascript({ typescript: true })),
-  vue: () => import('@codemirror/lang-vue').then((m) => m.vue()),
-  html: () => import('@codemirror/lang-html').then((m) => m.html()),
-  css: () => import('@codemirror/lang-css').then((m) => m.css()),
-  json: () => import('@codemirror/lang-json').then((m) => m.json()),
-  yaml: () => import('@codemirror/lang-yaml').then((m) => m.yaml()),
-  xml: () => import('@codemirror/lang-xml').then((m) => m.xml()),
-  sql: () => import('@codemirror/lang-sql').then((m) => m.sql()),
-  go: () => import('@codemirror/lang-go').then((m) => m.go()),
-  rust: () => import('@codemirror/lang-rust').then((m) => m.rust()),
-  cpp: () => import('@codemirror/lang-cpp').then((m) => m.cpp()),
-  php: () => import('@codemirror/lang-php').then((m) => m.php()),
-  markdown: () => import('@codemirror/lang-markdown').then((m) => m.markdown()),
-  shell: () => import('@codemirror/legacy-modes/mode/shell').then((m) => shellExt(m.shell)),
-  plaintext: () => Promise.resolve([]),
-}
-
-/** legacy-modes 的写法与 lang-* 不同，需要包一层 StreamLanguage */
-async function shellExt(parser) {
-  const { StreamLanguage } = await import('@codemirror/language')
-  return StreamLanguage.define(parser)
-}
+let languageRequest = 0
 
 function buildTheme(dark) {
   return EditorView.theme(
@@ -79,17 +53,14 @@ function buildTheme(dark) {
   )
 }
 
-async function langExt(lang) {
-  const loader = LANG_LOADERS[String(lang || '').toLowerCase()]
-  if (!loader) return []
-  try {
-    return await loader()
-  } catch {
-    return [] // 语言包缺失就当纯文本，不影响编辑
-  }
+async function configureLanguage(lang) {
+  if (!view.value) return
+  const request = ++languageRequest
+  const language = await loadCodeBlockLanguage(lang)
+  if (request === languageRequest) view.value?.dispatch({ effects: langComp.reconfigure(language || []) })
 }
 
-async function mount() {
+function mount() {
   if (!host.value) return
   const state = EditorState.create({
     doc: props.code,
@@ -103,7 +74,7 @@ async function mount() {
       highlightActiveLine(),
       keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
       EditorView.lineWrapping,
-      langComp.of(await langExt(props.lang)),
+      langComp.of([]),
       themeComp.of(buildTheme(props.dark)),
       EditorView.updateListener.of((u) => {
         if (u.docChanged) emit('change', u.state.doc.toString())
@@ -111,6 +82,7 @@ async function mount() {
     ],
   })
   view.value = new EditorView({ state, parent: host.value })
+  configureLanguage(props.lang)
 }
 
 onMounted(mount)
@@ -131,10 +103,7 @@ watch(
   },
 )
 
-watch(
-  () => props.lang,
-  async (v) => view.value?.dispatch({ effects: langComp.reconfigure(await langExt(v)) }),
-)
+watch(() => props.lang, configureLanguage)
 
 watch(
   () => props.dark,

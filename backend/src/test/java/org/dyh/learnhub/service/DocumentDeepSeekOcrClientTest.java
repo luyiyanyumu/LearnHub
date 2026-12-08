@@ -8,8 +8,14 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentMatchers;
 import org.mockito.ArgumentCaptor;
 
+import javax.net.ssl.SSLException;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -20,10 +26,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -42,16 +51,18 @@ class DocumentDeepSeekOcrClientTest {
     private Path source;
     private ModelProfileService profiles;
     private HttpClient transport;
+    private ModelUsageService usage;
     private DocumentDeepSeekOcrClient client;
 
     @BeforeEach void setUp() throws Exception {
         source = Files.writeString(temp.resolve("合成教材.pdf"), "%PDF synthetic bytes");
         profiles = mock(ModelProfileService.class);
         transport = mock(HttpClient.class);
+        usage = mock(ModelUsageService.class);
         var settings = mock(SettingsService.class);
         when(settings.effective(SettingsService.modelForTaskKey(ModelRouting.TASK_OCR_CLOUD))).thenReturn("selected");
         useProfile(profile("selected", "https://api.deepseek.com/v1/", "sk-selected-synthetic"));
-        client = new DocumentDeepSeekOcrClient(new OcrModelRouting(settings, profiles, mock(), mock()), transport);
+        client = new DocumentDeepSeekOcrClient(new OcrModelRouting(settings, profiles, mock(), mock()), transport, usage);
     }
 
     @Test void uploadsMultipartToSelectedProfileAndPreservesPageAndTruncationInformation() throws Exception {
@@ -102,6 +113,27 @@ class DocumentDeepSeekOcrClientTest {
             assertThrows(IllegalStateException.class, () -> client.recognize(source, "pdf", Duration.ofSeconds(1)));
         }
         verifyNoInteractions(transport);
+    }
+
+    @Test void pricesTheProviderPageCountForOfficialOcrAndKeepsMissingAmountsUnknown() {
+        reply(200, RESPONSE.replace("\"page_count\":2", "\"usage\":{\"total_tokens\":123},\"page_count\":2"));
+        client.recognize(source, "pdf", Duration.ofSeconds(1));
+        verify(usage).recordResponse(eq("云端 OCR"), eq("selected"), eq("rich_layout_recognition"),
+                argThat(result -> result.path("usage").path("total_tokens").asInt() == 123), eq(true), eq(new BigDecimal("0.0030")));
+
+        reply(402, "synthetic error");
+        assertThrows(IllegalStateException.class, () -> client.recognize(source, "pdf", Duration.ofSeconds(1)));
+        verify(usage).recordResponse("云端 OCR", "selected", "rich_layout_recognition", null, true, null);
+        verifyNoMoreInteractions(usage);
+    }
+
+    @Test void compatibleOcrPageCountDoesNotReceiveOfficialPrices() {
+        useProfile(profile("compatible", "https://ocr.synthetic.invalid/v1/", "synthetic-key"));
+        reply(200, RESPONSE);
+        client.recognize(source, "pdf", Duration.ofSeconds(1));
+        verify(usage).recordResponse(eq("云端 OCR"), eq("compatible"), eq("rich_layout_recognition"),
+                argThat(result -> result.path("page_count").asInt() == 2), eq(false), isNull());
+        verifyNoMoreInteractions(usage);
     }
 
     @Test void sendsJfifAsJpegAndNeverResubmitsTheMultipartBody() throws Exception {
@@ -161,6 +193,68 @@ class DocumentDeepSeekOcrClientTest {
         assertTrue(failure.getMessage().contains("超时"));
         assertTrue(pending.isCancelled());
         verify(transport, times(1)).sendAsync(any(HttpRequest.class), handler());
+    }
+
+    @Test void distinguishesNetworkFailuresBeforeHeadersWithoutEchoingProviderDetailsOrRetrying() {
+        var failures = List.of(new IOException("synthetic-private-detail"),
+                new IOException("synthetic-private-detail", new ConnectException()),
+                new SSLException("synthetic-private-detail"), new UnknownHostException("synthetic-private-detail"));
+        var explanations = List.of("未收到服务端响应", "无法连接", "TLS 连接失败", "服务地址解析失败");
+        for (int i = 0; i < failures.size(); i++) {
+            when(transport.sendAsync(any(HttpRequest.class), handler()))
+                    .thenReturn(CompletableFuture.failedFuture(failures.get(i)));
+            var failure = assertThrows(IllegalStateException.class,
+                    () -> client.recognize(source, "pdf", Duration.ofSeconds(1)));
+            assertTrue(failure.getMessage().contains(explanations.get(i)));
+            assertFalse(failure.getMessage().contains("synthetic-private-detail"));
+        }
+        verify(transport, times(failures.size())).sendAsync(any(HttpRequest.class), handler());
+    }
+
+    @Test void diagnosesAnIncompleteSuccessfulResponseWithoutResubmitting() {
+        failWhileReadingBody(200, body -> body.onError(new EOFException("synthetic-private-detail")));
+
+        var failure = assertThrows(IllegalStateException.class,
+                () -> client.recognize(source, "pdf", Duration.ofSeconds(1)));
+        assertTrue(failure.getMessage().contains("未收到完整识别结果"));
+        assertFalse(failure.getMessage().contains("synthetic-private-detail"));
+        verify(transport).sendAsync(any(HttpRequest.class), handler());
+    }
+
+    @Test void retainsKnownHttpSizeRejectionEvenWhenTheErrorBodyIsIncomplete() {
+        failWhileReadingBody(413, body -> body.onError(new EOFException("synthetic-private-detail")));
+
+        assertThrows(DocumentDeepSeekOcrClient.FileTooLarge.class,
+                () -> client.recognize(source, "pdf", Duration.ofSeconds(1)));
+        verify(transport).sendAsync(any(HttpRequest.class), handler());
+    }
+
+    @Test void diagnosesTheResponseByteLimitAndCancelsTheBodyWithoutReuploading() {
+        var buffer = ByteBuffer.allocate(1024 * 1024);
+        int chunkCount = DocumentDeepSeekOcrClient.MAX_RESPONSE_BYTES / buffer.remaining() + 1;
+        var subscription = failWhileReadingBody(200, body -> body.onNext(Collections.nCopies(chunkCount, buffer)));
+
+        var failure = assertThrows(IllegalStateException.class,
+                () -> client.recognize(source, "pdf", Duration.ofSeconds(1)));
+        assertTrue(failure.getMessage().contains("响应超过 24 MiB 处理上限"));
+        verify(subscription).cancel();
+        verify(transport).sendAsync(any(HttpRequest.class), handler());
+    }
+
+    private Flow.Subscription failWhileReadingBody(int status, Consumer<HttpResponse.BodySubscriber<byte[]>> failBody) {
+        var subscription = mock(Flow.Subscription.class);
+        when(transport.sendAsync(any(HttpRequest.class), handler())).thenAnswer(invocation -> {
+            HttpResponse.BodyHandler<byte[]> handler = invocation.getArgument(1);
+            var headers = mock(HttpResponse.ResponseInfo.class);
+            when(headers.statusCode()).thenReturn(status);
+            var body = handler.apply(headers);
+            body.onSubscribe(subscription);
+            failBody.accept(body);
+            return body.getBody().toCompletableFuture().<HttpResponse<byte[]>>thenApply(ignored -> {
+                throw new AssertionError("Synthetic body must fail");
+            });
+        });
+        return subscription;
     }
 
     private void reply(int status, String body) {

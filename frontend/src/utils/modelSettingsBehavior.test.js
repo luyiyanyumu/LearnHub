@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as icons from '@element-plus/icons-vue'
 import * as vue from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import * as profileView from './modelProfileView.js'
 import * as theme from '../composables/useTheme.js'
 import { extractPromptFromMd } from './promptFromMd.js'
@@ -23,7 +24,7 @@ const ocrRoutes = [
   { task: 'ocr_cloud', field: 'modelForOcr_cloud', purpose: 'ocr', provider: 'deepseek_ocr' },
 ]
 
-function mountSettings(initialProfiles = [], maintenance = { enabled: true, pending: true, message: '后台维护已排队，等待执行' }, builtinOcrProfiles = []) {
+function mountSettings(initialProfiles = [], maintenance = { enabled: true, pending: true, message: '后台维护已排队，等待执行' }, builtinOcrProfiles = [], sourceWorkspace = async () => ({ configured: false, available: false })) {
   const previousWindow = globalThis.window
   globalThis.window = new EventTarget()
   const calls = [], messages = []
@@ -69,6 +70,7 @@ function mountSettings(initialProfiles = [], maintenance = { enabled: true, pend
     '../utils/modelProfileView': profileView, '../utils/promptFromMd': { extractPromptFromMd },
     '../composables/useTheme': theme,
     '../api/knowledgeMaintenance.js': { knowledgeMaintenanceApi: { async status() { return maintenance } } },
+    '../api/sourceWorkspace.js': { sourceWorkspaceApi: { status: sourceWorkspace } },
     '../utils/knowledgeIndexView': { maintenanceUpdateHint },
   }
   const renderer = vue.createRenderer({
@@ -85,6 +87,58 @@ function mountSettings(initialProfiles = [], maintenance = { enabled: true, pend
 
 const chat = { id: 'chat', name: '对话', purpose: 'chat', provider: 'custom', model: 'chat-model', baseUrl: 'https://chat.invalid/v1', active: true }
 const embed = { id: 'embed', name: '向量', purpose: 'embedding', provider: 'custom', model: 'vector-model', baseUrl: 'https://vector.invalid/v1', hasKey: true }
+
+test('only the triple extraction row describes batch costs for either selected model', async () => {
+  const local = { ...chat, id: 'local', name: '本地合成模型', local: true }
+  const h = mountSettings([chat, local])
+  try {
+    await h.state.loadRouting()
+    const template = source.match(/<div v-for="row in groupRoutes"[\s\S]*?<\/el-select>\s*<\/div>/)[0]
+    for (const target of ['chat', 'local']) {
+      const row = { label: '概念三元组抽取', why: '合成分工说明', target, targets: [chat, local] }
+      const app = vue.createSSRApp({
+        setup: () => ({ ...h.state, groupRoutes: [{ ...row, task: 'triple' }, { ...row, task: 'wiki', label: '生成主题 Wiki' }] }),
+        render: vue.compile(template),
+      })
+      app.component('ElSelect', { render() { return vue.h('select', this.$attrs) } })
+      app.component('ElOption', () => null)
+      const [triple, wiki] = (await renderToString(app)).split('class="route-row"').slice(1)
+      assert.match(triple, /合成分工说明/)
+      assert.match(triple, /<span class="hint">资料会分批抽取，云端模型调用量大时费用可能较高，建议优先选择本地大语言模型。<\/span>/)
+      assert.match(triple, /aria-label="概念三元组抽取。资料会分批抽取/)
+      assert.doesNotMatch(wiki, /云端模型调用量/)
+    }
+  } finally { h.cleanup() }
+})
+
+test('source worktree status refresh supersedes old responses and only names supported local shells', async () => {
+  const reads = []
+  const h = mountSettings([], undefined, [], signal => new Promise((resolve, reject) => reads.push({ signal, resolve, reject })))
+  try {
+    const old = h.state.refreshSourceWorkspaceStatus()
+    assert.equal(h.state.sourceStatusLabel, '正在检查')
+    const current = h.state.refreshSourceWorkspaceStatus()
+    assert.equal(reads[0].signal.aborted, true)
+    reads[1].resolve({ configured: true, available: true, workspace: 'synthetic-worktree', head: 'a'.repeat(40), shells: ['bash', 'cmd', 'powershell', 'worker-unsupported', 'bash'] })
+    await current
+    reads[0].resolve({ configured: false, available: false })
+    await old
+    assert.equal(h.state.sourceStatusLabel, '已连接')
+    assert.equal(h.state.sourceWorkspaceStatus.workspace, 'synthetic-worktree')
+    assert.deepEqual(h.state.sourceShells, ['Bash', 'CMD', 'PowerShell'])
+
+    const disconnected = h.state.refreshSourceWorkspaceStatus()
+    reads[2].resolve({ configured: true, available: false })
+    await disconnected
+    assert.equal(h.state.sourceStatusLabel, '未连接')
+    assert.deepEqual(h.state.sourceShells, [])
+
+    const failed = h.state.refreshSourceWorkspaceStatus()
+    reads[3].reject(new Error('synthetic link failure'))
+    await failed
+    assert.equal(h.state.sourceStatusLabel, '读取失败')
+  } finally { h.cleanup() }
+})
 
 test('an existing chat profile appears in vision routing only after image support is explicitly saved', async () => {
   const h = mountSettings([chat, embed])

@@ -9,6 +9,7 @@
  */
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js/lib/common'
+import { highlightTerminalCode } from './terminalCodeHighlight.js'
 // `?raw` 让 Vite 把 css 以纯文本导入，从而内联进导出文件
 import githubCss from 'highlight.js/styles/github.css?raw'
 import githubDarkCss from 'highlight.js/styles/github-dark.css?raw'
@@ -36,14 +37,15 @@ const md = new MarkdownIt({
   highlight(code, lang) {
     const esc = (s) =>
       s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    const language = lang ? ` class="language-${md.utils.escapeHtml(lang)}"` : ''
     if (lang && hljs.getLanguage(lang)) {
       try {
-        return `<pre class="hljs"><code class="language-${lang}">${hljs.highlight(code, { language: lang, ignoreIllegals: true }).value}</code></pre>`
+        return `<pre class="hljs"><code${language}>${hljs.highlight(code, { language: lang, ignoreIllegals: true }).value}</code></pre>`
       } catch {
         /* 高亮失败则退回纯文本 */
       }
     }
-    return `<pre class="hljs"><code${lang ? ` class="language-${lang}"` : ''}>${esc(code)}</code></pre>`
+    return `<pre class="hljs"><code${language}>${highlightTerminalCode(code, lang)?.html ?? esc(code)}</code></pre>`
   },
 })
 md.use(mdCallout) // :::名称 … ::: 彩色提示块，与编辑器预览保持一致

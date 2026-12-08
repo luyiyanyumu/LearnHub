@@ -1,9 +1,10 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ChatLineSquare, Collection, Connection, FolderOpened, MagicStick, Monitor, PriceTag, Setting } from '@element-plus/icons-vue'
+import { ChatLineSquare, Collection, Connection, CopyDocument, FolderOpened, Histogram, MagicStick, Monitor, Operation, PriceTag, Setting, Upload } from '@element-plus/icons-vue'
 import { categoryApi, tagApi, settingsApi, aiApi, wikiApi, modelApi } from '../api'
 import { knowledgeMaintenanceApi } from '../api/knowledgeMaintenance.js'
+import { sourceWorkspaceApi } from '../api/sourceWorkspace.js'
 import { isDark, setSkin, setThemeMode, skin, themeMode } from '../composables/useTheme'
 import { maintenanceUpdateHint } from '../utils/knowledgeIndexView'
 import { extractPromptFromMd } from '../utils/promptFromMd'
@@ -57,6 +58,7 @@ const APPEARANCE_SKINS = [
   { id: 'firefly', name: '流萤', detail: '流萤壁纸 · 透光面板 · 桌宠陪伴' },
 ]
 const KnowledgeSettingsPanel = defineAsyncComponent(() => import('./KnowledgeSettingsPanel.vue'))
+const ModelUsagePanel = defineAsyncComponent(() => import('./ModelUsagePanel.vue'))
 const knowledgeMounted = ref(false)
 const knowledgePanel = ref(null)
 const knowledgeState = ref({ dirty: false, saving: false, loaded: false, view: 'parameters', count: 0 })
@@ -64,13 +66,71 @@ watch(pane, value => { if (value === 'knowledge') knowledgeMounted.value = true 
 const PANES = [
   { id: 'appearance', name: '外观', icon: Monitor },
   { id: 'model', name: '模型', icon: Connection },
+  { id: 'model-usage', name: '模型用量', icon: Histogram },
   { id: 'knowledge', name: '知识库', icon: Collection },
   { id: 'prompt', name: '对话提示词', icon: ChatLineSquare },
   { id: 'skill', name: '技能', icon: MagicStick },
   { id: 'category', name: '分类', icon: FolderOpened },
   { id: 'tag', name: '标签', icon: PriceTag },
+  { id: 'cli', name: '命令行', icon: Operation },
 ]
 const currentPane = computed(() => PANES.find(section => section.id === pane.value))
+const appCommand = computed(() => {
+  const origin = globalThis.location?.origin
+  return origin ? `learnhub app list --base-url ${origin}` : 'learnhub app list'
+})
+const sourceWorkspaceStatus = ref(null)
+const sourceStatusLoading = ref(false)
+const sourceStatusError = ref('')
+const knownSourceShells = { powershell: 'PowerShell', cmd: 'CMD', bash: 'Bash' }
+const sourceShells = computed(() => {
+  const shells = sourceWorkspaceStatus.value?.shells
+  if (!Array.isArray(shells)) return []
+  const labels = shells.filter(shell => Object.hasOwn(knownSourceShells, shell)).map(shell => knownSourceShells[shell])
+  return [...new Set(labels)]
+})
+const sourceStatusLabel = computed(() => {
+  if (sourceStatusLoading.value) return '正在检查'
+  if (sourceStatusError.value) return '读取失败'
+  if (sourceWorkspaceStatus.value?.available) return '已连接'
+  return sourceWorkspaceStatus.value?.configured ? '未连接' : '未配置'
+})
+let sourceStatusRequest = null
+
+function resetSourceWorkspaceStatus() {
+  sourceStatusRequest?.abort()
+  sourceStatusRequest = null
+  sourceWorkspaceStatus.value = null
+  sourceStatusLoading.value = false
+  sourceStatusError.value = ''
+}
+
+async function refreshSourceWorkspaceStatus() {
+  resetSourceWorkspaceStatus()
+  const request = new AbortController()
+  sourceStatusRequest = request
+  sourceStatusLoading.value = true
+  try {
+    const status = await sourceWorkspaceApi.status(request.signal)
+    if (sourceStatusRequest !== request) return
+    if (typeof status?.configured !== 'boolean' || typeof status?.available !== 'boolean') throw new Error('连接状态响应无效')
+    sourceWorkspaceStatus.value = status
+  } catch {
+    if (sourceStatusRequest === request) sourceStatusError.value = '暂时无法读取源码连接状态，请刷新重试。'
+  } finally {
+    if (sourceStatusRequest === request) {
+      sourceStatusRequest = null
+      sourceStatusLoading.value = false
+    }
+  }
+}
+
+watch([visible, pane], ([open, section], _previous, onCleanup) => {
+  if (open && section === 'cli') {
+    void refreshSourceWorkspaceStatus()
+    onCleanup(resetSourceWorkspaceStatus)
+  }
+})
 watch(pane, () => {
   if (paneScroll.value) paneScroll.value.scrollTop = 0
 }, { flush: 'post' })
@@ -79,6 +139,15 @@ async function openModelSettings() {
   pane.value = 'model'
   await nextTick()
   paneHeading.value?.focus({ preventScroll: true })
+}
+
+async function copyAppCommand() {
+  try {
+    await navigator.clipboard.writeText(appCommand.value)
+    ElMessage.success('已复制命令')
+  } catch {
+    ElMessage.info('请选中命令后复制')
+  }
 }
 /** 模型分工表：每个任务指向哪个**模型档案**（含"为什么是这个默认"） */
 const routing = ref({ table: [], targets: [] })
@@ -94,7 +163,10 @@ const editor = ref({ open: false, id: '', name: '', provider: 'custom', purpose:
 const chatProfileOptions = computed(() => chatProfiles(profiles.value))
 const groupRoutes = computed(() => routing.value.table.filter(row => routingPurpose(row) === modelGroup.value))
 const assignedOcrProfiles = computed(() => new Set(routing.value.table.filter(row => routingPurpose(row) === 'ocr').map(row => row.target)))
-const cloudReviewHint = '使用云端模型时，原文裁图和待核对的识别文字会发送到所选服务。'
+const taskHints = {
+  decorative: '使用云端模型时，原文裁图和待核对的识别文字会发送到所选服务。',
+  triple: '资料会分批抽取，云端模型调用量大时费用可能较高，建议优先选择本地大语言模型。',
+}
 const groupProfiles = computed(() => profiles.value.filter(profile => profilePurpose(profile) === modelGroup.value))
 const groupPresets = computed(() => presets.value.filter(preset => profilePurpose(preset) === modelGroup.value))
 const editorProviders = computed(() => presets.value.filter(preset =>
@@ -497,8 +569,15 @@ async function setTaskTarget(row, target, profileSaved = false) {
 
 const form = ref(emptyForm())
 let baseline = emptyForm()
-const overridden = ref({})
-const defaults = ref({})
+const promptSource = ref('')
+const promptSources = { custom: '已保存的自定义', external: '部署配置', default: '内置默认' }
+const promptDirty = computed(() => !!promptSource.value && form.value.chatPrompt !== baseline.chatPrompt)
+const promptStatus = computed(() => {
+  if (!promptDirty.value) return '保存后从下一轮对话生效。'
+  return form.value.chatPrompt.trim()
+    ? '有未保存的修改。'
+    : '保存后清除自定义，沿用部署配置或内置默认。'
+})
 
 /**
  * 密钥的两个状态位。
@@ -786,7 +865,7 @@ function fixLegacyModel() {
   ElMessage.success(`已把 ${old} 换成 ${legacyReplacement.value}`)
 }
 
-/** 把后端返回的快照灌进表单（同时刷新 baseline / 覆盖标记 / 默认值） */
+/** 把后端返回的生效值和来源同步到表单。 */
 function applySnapshot(s) {
   const next = emptyForm()
   for (const k of AI_FIELDS) next[k] = s[k] == null ? '' : String(s[k])
@@ -794,17 +873,8 @@ function applySnapshot(s) {
   next.webEnabled = s.webEnabled ? '1' : '0'
   form.value = next
   baseline = { ...next }
-  overridden.value = {
-    baseUrl: !!s.baseUrlOverridden,
-    apiKey: !!s.apiKeyOverridden,
-    model: !!s.modelOverridden,
-    maxTokens: !!s.maxTokensOverridden,
-    temperature: !!s.temperatureOverridden,
-    thinking: !!s.thinkingOverridden,
-    reasoningEffort: !!s.reasoningEffortOverridden,
-    chatPrompt: !!s.chatOverridden,
-  }
-  if (s.defaults) defaults.value = s.defaults
+  promptSource.value = s.chatPromptSource || (s.chatOverridden ? 'custom'
+    : s.chatPrompt === s.defaults?.chatPrompt ? 'default' : 'external')
   hasApiKey.value = !!s.hasApiKey
   clearApiKey.value = false
 }
@@ -922,6 +992,7 @@ async function confirmSkillUpload() {
 
 // 外观只读取本地偏好；首次进入其它分组时才加载后端设置，每次打开最多加载一次。
 let settingsLoadedThisOpen = false
+let settingsLoadTicket = 0
 watch(visible, (open) => {
   if (open) {
     pane.value = 'appearance'
@@ -929,12 +1000,14 @@ watch(visible, (open) => {
     presetLabel.value = ''
   } else {
     settingsLoadedThisOpen = false
+    settingsLoadTicket++
+    promptSource.value = ''
     resetDiscovery()
   }
 }, { immediate: true })
 
 watch([visible, pane], ([open, section]) => {
-  if (!open || section === 'appearance' || settingsLoadedThisOpen) return
+  if (!open || ['appearance', 'model-usage', 'cli'].includes(section) || settingsLoadedThisOpen) return
   settingsLoadedThisOpen = true
   load()
   loadCategories()
@@ -945,17 +1018,21 @@ watch([visible, pane], ([open, section]) => {
 }, { immediate: true })
 
 async function load() {
+  const ticket = ++settingsLoadTicket
   loading.value = true
   // 每次打开设置都清掉上一次的导入提示（重新加载后内容已经变了）
   promptImport.value = { chatPrompt: null }
   skillImport.value = null
   try {
     const s = await settingsApi.get()
+    if (ticket !== settingsLoadTicket) return
     applySnapshot(s)
     const st = await aiApi.status().catch(() => null)
-    configuredModel.value = st?.model || ''
+    if (ticket === settingsLoadTicket) configuredModel.value = st?.model || ''
+  } catch {
+    // The request interceptor reports the error. The prompt pane offers a retry.
   } finally {
-    loading.value = false
+    if (ticket === settingsLoadTicket) loading.value = false
   }
 }
 
@@ -978,9 +1055,10 @@ async function save() {
       return
     }
     applySnapshot(await settingsApi.update(payload))
+    if ('chatPrompt' in payload) promptImport.value.chatPrompt = null
     const st = await aiApi.status().catch(() => null)
     configuredModel.value = st?.model || ''
-    ElMessage.success('设置已保存，即时生效')
+    ElMessage.success('chatPrompt' in payload ? '提示词已保存，从下一轮对话生效' : '设置已保存，即时生效')
   } catch (e) {
     /* 拦截器已提示 */
   } finally {
@@ -1017,18 +1095,22 @@ async function testConn() {
 }
 
 async function resetAll() {
-  await ElMessageBox.confirm(
-    '把所有 AI 设置恢复成内置默认？'
-    + (hasApiKey.value ? '已保存的 API Key 也会被清除（之后使用后端 .env 里的密钥）。' : ''),
-    '全部恢复默认',
-    { type: 'warning', confirmButtonText: '恢复默认', confirmButtonClass: 'el-button--danger' },
-  )
+  try {
+    await ElMessageBox.confirm(
+      '清除通用 AI 参数、联网开关和对话提示词的自定义设置？'
+      + (hasApiKey.value ? '已保存的通用 API Key 也会被清除，之后使用部署配置中的密钥。' : ''),
+      '恢复通用 AI 默认设置',
+      { type: 'warning', confirmButtonText: '恢复默认', confirmButtonClass: 'el-button--danger' },
+    )
+  } catch {
+    return
+  }
   saving.value = true
   try {
     const blank = {}
     for (const k of AI_FIELDS) blank[k] = ''
     applySnapshot(await settingsApi.update(blank))
-    overridden.value = {}
+    promptImport.value.chatPrompt = null
     presetLabel.value = ''
     ElMessage.success('已全部恢复默认')
   } catch (e) {
@@ -1038,11 +1120,9 @@ async function resetAll() {
   }
 }
 
-/** 单项恢复默认：留空保存后后端即回落默认值 */
-function resetField(key) {
-  form.value[key] = defaults.value[key] || ''
-  // 恢复默认时把「已从 xxx.md 导入」的提示一并清掉，避免状态与实际内容不符
-  if (promptImport.value[key]) promptImport.value[key] = null
+function setPromptDraft(text) {
+  form.value.chatPrompt = text
+  promptImport.value.chatPrompt = null
 }
 
 // ---------- 分类管理 ----------
@@ -1195,6 +1275,8 @@ function notifyMetaChanged() {
         <header v-if="pane !== 'knowledge'" class="settings-page-heading">
           <h2 ref="paneHeading" class="settings-page-title" tabindex="-1">{{ currentPane.name }}</h2>
           <p v-if="pane === 'appearance'">皮肤与深浅模式可分别设置，选择后立即生效。</p>
+          <p v-else-if="pane === 'prompt'" id="chat-prompt-purpose">用于 LearnHub 智能体的每轮对话，设定讲解方式、回答格式和工具使用规则。</p>
+          <p v-else-if="pane === 'cli'">终端和 LearnHub 智能体共用应用命令目录。</p>
         </header>
         <div v-if="pane === 'appearance'">
           <section class="sec">
@@ -1240,6 +1322,7 @@ function notifyMetaChanged() {
           @set-target="setTaskTarget"
           @open-models="openModelSettings"
         />
+        <ModelUsagePanel v-if="visible && pane === 'model-usage'" />
         <div v-show="pane === 'model'">
           <el-radio-group :model-value="modelGroup" class="model-groups" aria-label="模型类别" @change="changeModelGroup">
             <el-radio-button v-for="group in MODEL_PROFILE_GROUPS" :key="group.id" :value="group.id">{{ group.label }}</el-radio-button>
@@ -1488,14 +1571,14 @@ function notifyMetaChanged() {
               <div class="route-main">
                 <b class="route-label">{{ row.label }}</b>
                 <span class="hint">{{ row.why }}</span>
-                <span v-if="row.task === 'decorative'" class="hint">{{ cloudReviewHint }}</span>
+                <span v-if="taskHints[row.task]" class="hint">{{ taskHints[row.task] }}</span>
                 <span v-if="isEmbeddingTask(row)" class="hint">{{ row.configured ? ('当前嵌入模型：' + (row.effectiveModel || row.model)) : '未配置嵌入模型，关键词检索仍可用' }}{{ row.reason ? ' · ' + row.reason : '' }}</span>
                 <span v-else-if="row.reason" class="hint">{{ row.reason }}</span>
               </div>
               <el-select
                 :model-value="profileTargetsForTask(row, profiles).some(t => t.id === row.target) ? row.target : (routingPurpose(row) === 'ocr' ? 'disabled' : '')"
                 :placeholder="row.targetLabel || '选择档案'"
-                :aria-label="row.task === 'decorative' ? `${row.label}。${cloudReviewHint}` : row.label"
+                :aria-label="taskHints[row.task] ? `${row.label}。${taskHints[row.task]}` : row.label"
                 :disabled="routingBusy || !profileTargetsForTask(row, profiles).length"
                 @change="(v) => setTaskTarget(row, v)"
               >
@@ -1511,37 +1594,95 @@ function notifyMetaChanged() {
 
         </div>
 
-        <div v-show="pane === 'prompt'">
-          <section class="sec">
-            <h3 class="sec-title">
-              系统提示词
-              <el-tag v-if="overridden.chatPrompt" size="small" type="warning" effect="plain">已自定义</el-tag>
-              <el-link v-if="overridden.chatPrompt" type="primary" :underline="false" class="reset-link" @click="resetField('chatPrompt')">恢复默认</el-link>
-            </h3>
-            <el-input
-              v-model="form.chatPrompt"
-              type="textarea"
-              :rows="6"
-              placeholder="留空 = 使用内置默认。这是悬浮智能体的系统提示词：讲解方式、用户背景、工具使用纪律都写在这里"
-            />
-            <div class="import-bar">
-              <el-button @click="pickPromptFile('chatPrompt')">📄 导入 .md</el-button>
-              <template v-if="promptImport.chatPrompt">
-                <span class="import-file" :title="promptImport.chatPrompt.name">{{ promptImport.chatPrompt.name }}</span>
-                <span class="hint">{{ promptImport.chatPrompt.label }} · {{ promptImport.chatPrompt.chars }} 字</span>
-                <el-select
-                  :model-value="promptImport.chatPrompt.mode"
-                  class="import-mode"
-                  @change="(m) => rePromptMode('chatPrompt', m)"
-                >
-                  <el-option label="自动识别" value="auto" />
-                  <el-option label="仅取代码块" value="fence" />
-                  <el-option label="整体导入" value="whole" />
-                </el-select>
-                <el-link type="primary" :underline="false" class="reset-link" @click="undoPromptImport('chatPrompt')">撤销导入</el-link>
-              </template>
-              <span v-else class="hint">改完即时生效，不用重启后端；对话里说的「口径」都在这里定义</span>
+        <section v-if="pane === 'prompt'" class="prompt-pane" :aria-busy="loading">
+          <div v-if="loading" class="prompt-placeholder" role="status">正在读取提示词…</div>
+          <div v-else-if="!promptSource" class="prompt-placeholder" role="alert">
+            <span>读取提示词失败。</span>
+            <el-button size="small" @click="load">重新读取</el-button>
+          </div>
+          <template v-else>
+            <div class="prompt-toolbar">
+              <div class="prompt-editor-label">
+                <label for="chat-prompt-editor">系统提示词</label>
+                <el-tag size="small" type="info" effect="plain" :class="{ 'prompt-custom-source': promptSource === 'custom' }">
+                  {{ promptSources[promptSource] }}
+                </el-tag>
+              </div>
+              <div class="prompt-actions">
+                <el-button size="small" :icon="Upload" :disabled="saving" @click="pickPromptFile('chatPrompt')">导入 .md</el-button>
+                <el-button v-if="promptSource === 'custom'" size="small" :disabled="saving || !form.chatPrompt.trim()" @click="setPromptDraft('')">恢复默认</el-button>
+              </div>
             </div>
+            <el-input
+              id="chat-prompt-editor"
+              v-model="form.chatPrompt"
+              class="prompt-editor"
+              type="textarea"
+              :readonly="saving"
+              aria-describedby="chat-prompt-purpose"
+              placeholder="留空时沿用部署配置或内置默认。"
+            />
+            <div class="prompt-meta">
+              <span>{{ form.chatPrompt.length.toLocaleString() }} 字符</span>
+              <el-button v-if="promptDirty" size="small" link type="primary" :disabled="saving" @click="setPromptDraft(baseline.chatPrompt)">撤销修改</el-button>
+            </div>
+            <div v-if="promptImport.chatPrompt" class="import-bar">
+              <span class="import-file" :title="promptImport.chatPrompt.name">{{ promptImport.chatPrompt.name }}</span>
+              <span class="hint">{{ promptImport.chatPrompt.label }} · {{ promptImport.chatPrompt.chars }} 字</span>
+              <el-select
+                :model-value="promptImport.chatPrompt.mode"
+                class="import-mode"
+                aria-label="提示词导入方式"
+                :disabled="saving"
+                @change="(m) => rePromptMode('chatPrompt', m)"
+              >
+                <el-option label="自动识别" value="auto" />
+                <el-option label="仅取代码块" value="fence" />
+                <el-option label="整体导入" value="whole" />
+              </el-select>
+              <el-button size="small" link type="primary" :disabled="saving" @click="undoPromptImport('chatPrompt')">撤销导入</el-button>
+            </div>
+          </template>
+        </section>
+
+        <div v-if="pane === 'cli'" class="cli-settings">
+          <section>
+            <h3 class="sec-title">连接当前实例</h3>
+            <p>已安装 LearnHub CLI 时，在 PowerShell 或其他终端运行下方命令。<code>app list</code> 列出可用命令，<code>--base-url</code> 指定正在访问的实例。</p>
+            <div class="cli-command">
+              <code>{{ appCommand }}</code>
+              <el-button size="small" :icon="CopyDocument" @click="copyAppCommand">复制命令</el-button>
+            </div>
+          </section>
+          <section>
+            <h3 class="sec-title">让智能体执行应用操作</h3>
+            <p>在对话中描述要完成的操作。查询直接返回结果，写入操作会先生成确认卡片。</p>
+          </section>
+          <section>
+            <div class="cli-source-heading">
+              <h3 class="sec-title">源码工作副本</h3>
+              <el-button size="small" :loading="sourceStatusLoading" @click="refreshSourceWorkspaceStatus">刷新状态</el-button>
+            </div>
+            <div class="cli-source-status">
+              <div role="status" class="cli-source-state">
+                <el-tag class="cli-source-state-tag" size="small"
+                  :class="{ 'cli-source-online': !sourceStatusLoading && sourceWorkspaceStatus?.available }"
+                  :type="!sourceStatusLoading && sourceWorkspaceStatus?.available ? 'primary' : 'info'"
+                  effect="plain">{{ sourceStatusLabel }}</el-tag>
+                <span v-if="sourceWorkspaceStatus?.available">
+                  <strong>{{ sourceWorkspaceStatus.workspace }}</strong>
+                  <span v-if="sourceWorkspaceStatus.head" class="cli-source-head">基准 <code>{{ sourceWorkspaceStatus.head }}</code></span>
+                </span>
+                <span v-else-if="sourceStatusError">{{ sourceStatusError }}</span>
+                <span v-else-if="!sourceStatusLoading && sourceWorkspaceStatus?.configured">启动本机 CLI 的源码工作进程后，刷新连接状态。</span>
+                <span v-else-if="!sourceStatusLoading">在部署配置启用源码连接后，可绑定本机的 Git 工作副本。</span>
+              </div>
+              <p v-if="sourceWorkspaceStatus?.available && sourceShells.length" class="cli-source-shells">
+                可用终端 <span>{{ sourceShells.join(' · ') }}</span>
+              </p>
+            </div>
+            <p>连接后，智能体可读取仓库中的文本源码并提出改动，涵盖前端、后端、CLI、测试和部署配置。你确认差异后，本机 CLI 将改动写入绑定的 Git 工作副本。</p>
+            <p>可用终端用于查看该工作副本的 Git 状态、差异和版本。</p>
           </section>
         </div>
 
@@ -1690,11 +1831,14 @@ function notifyMetaChanged() {
         <el-button @click="visible = false">关闭</el-button>
         <el-button v-if="knowledgeState.view === 'parameters' || knowledgeState.dirty" type="primary" :loading="knowledgeState.saving" :disabled="knowledgeState.rebuilding || !knowledgeState.loaded || !knowledgeState.dirty" @click="knowledgePanel?.save()">保存知识库设置</el-button>
       </template>
-      <el-button v-else-if="pane === 'appearance' || pane === 'model'" @click="visible = false">关闭</el-button>
-      <template v-else>
-        <el-button @click="resetAll" :disabled="saving">全部恢复默认</el-button>
+      <template v-else-if="pane === 'prompt'">
+        <span v-if="promptSource" class="prompt-footer-status" role="status">{{ promptStatus }}</span>
         <el-button @click="visible = false">关闭</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button type="primary" :loading="saving" :disabled="!promptDirty || loading" @click="save">保存提示词</el-button>
+      </template>
+      <template v-else>
+        <el-button v-if="pane === 'model'" text :disabled="loading || saving || !promptSource" @click="resetAll">恢复通用 AI 默认设置</el-button>
+        <el-button @click="visible = false">关闭</el-button>
       </template>
     </template>
   </el-dialog>
@@ -1702,8 +1846,8 @@ function notifyMetaChanged() {
 
 <style scoped>
 :global(.settings-dialog.el-dialog) {
-  --settings-gutter: clamp(24px, 3vw, 44px);
-  --settings-page-size: var(--font-title);
+  --settings-gutter: clamp(20px, 2.5vw, 32px);
+  --settings-page-size: clamp(21px, 2.2vw, 26px);
   --settings-page-line: var(--lh-title);
   --settings-section-size: var(--font-heading);
   --settings-section-line: var(--lh-heading);
@@ -1715,17 +1859,18 @@ function notifyMetaChanged() {
   --settings-inline-control-height: var(--control-h-inline);
   --el-component-size: var(--settings-control-height);
   --el-font-size-base: var(--settings-body-size);
-  height: min(820px, calc(100dvh - 48px));
-  max-width: calc(100vw - 48px);
+  height: min(780px, calc(100dvh - 48px));
+  max-width: calc(100vw - 40px);
   margin: auto;
   padding: 0;
   overflow: hidden;
 }
 :global(.settings-dialog > .el-dialog__header) {
   margin: 0;
-  padding: 18px 56px 18px 24px;
+  padding: 14px 56px 14px var(--settings-gutter);
   border-bottom: 1px solid var(--app-border-weak);
 }
+:global(.settings-dialog > .el-dialog__header .el-dialog__headerbtn) { top: 0; }
 :global(.settings-dialog > .el-dialog__body) {
   padding: 0;
   overflow: hidden;
@@ -1733,7 +1878,7 @@ function notifyMetaChanged() {
   line-height: var(--settings-body-line);
 }
 :global(.settings-dialog > .el-dialog__footer) {
-  padding: 14px var(--settings-gutter);
+  padding: 10px var(--settings-gutter);
   border-top: 1px solid var(--app-border-weak);
 }
 .settings-title {
@@ -1796,13 +1941,111 @@ function notifyMetaChanged() {
   margin-left: auto;
 }
 
-/* ---- 提示词导入工具栏 ---- */
+.prompt-pane {
+  display: grid;
+  gap: 8px;
+}
+.prompt-toolbar, .prompt-meta, .prompt-placeholder {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.prompt-toolbar, .prompt-meta { justify-content: space-between; }
+.prompt-editor-label, .prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.prompt-editor-label label {
+  color: var(--app-text-1);
+  font-weight: 600;
+}
+.prompt-custom-source {
+  --el-tag-text-color: var(--app-brand-deep);
+  --el-tag-border-color: var(--app-brand-soft);
+  --el-tag-bg-color: var(--app-brand-soft);
+}
+.prompt-actions .el-button { margin: 0; }
+.prompt-editor :deep(.el-textarea__inner) {
+  height: clamp(240px, 48dvh, 465px);
+  padding: 12px 14px;
+  line-height: 1.7;
+  resize: vertical;
+}
+.prompt-meta {
+  min-height: 24px;
+  color: var(--app-text-2);
+  font-size: var(--settings-caption-size);
+  font-variant-numeric: tabular-nums;
+}
+.prompt-footer-status, .prompt-placeholder {
+  color: var(--app-text-2);
+  font-size: var(--settings-caption-size);
+}
+.prompt-footer-status {
+  margin-inline-end: auto;
+  text-align: start;
+}
+.cli-settings { display: grid; gap: var(--space-lg); }
+.cli-settings p { margin: 0; color: var(--app-text-2); }
+.cli-settings section + section { padding-top: var(--space-md); border-top: 1px solid var(--app-border-weak); }
+.cli-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--app-border-weak);
+  border-radius: var(--radius-sm);
+  background: var(--app-bg);
+  color: var(--app-text-1);
+}
+.cli-command code { min-width: 0; overflow-wrap: anywhere; }
+.cli-source-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 7px;
+}
+.cli-source-heading h3 { margin: 0; }
+.cli-source-status {
+  padding: 8px 11px;
+  margin-bottom: 8px;
+  border: 1px solid var(--app-border-weak);
+  border-radius: var(--radius-sm);
+  background: var(--app-bg);
+  color: var(--app-text-2);
+}
+.cli-source-state {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+}
+.cli-source-state strong { color: var(--app-text-1); }
+.cli-source-state-tag { --el-tag-text-color: var(--app-text-2); }
+.cli-source-state-tag.cli-source-online { --el-tag-text-color: var(--app-brand-deep); }
+.cli-source-head { margin-inline-start: 8px; }
+.cli-settings .cli-source-shells { margin-top: 4px; }
+.cli-source-shells span { margin-inline-start: 5px; color: var(--app-text-1); }
+.cli-source-status ~ p + p { margin-top: 5px; }
 .import-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  margin-top: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--app-border-weak);
+  border-radius: var(--radius-sm);
+  background: var(--app-bg);
 }
 
 /* 文件名可能很长：限宽 + 省略号，完整名走 title 悬浮查看 */
@@ -1836,7 +2079,7 @@ function notifyMetaChanged() {
 /* ---- 设置面板排版：左侧分组菜单 + 右侧单组内容 ---- */
 .settings-body {
   display: grid;
-  grid-template-columns: 208px minmax(0, 1fr);
+  grid-template-columns: 176px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
   min-width: 0;
@@ -1845,8 +2088,8 @@ function notifyMetaChanged() {
 .settings-nav {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 18px 14px;
+  gap: 3px;
+  padding: 12px;
   border-inline-end: 1px solid var(--app-border-weak);
   background: color-mix(in srgb, var(--app-bg) 78%, var(--app-card));
   overflow-y: auto;
@@ -1865,7 +2108,7 @@ function notifyMetaChanged() {
   font-size: var(--settings-body-size);
   line-height: var(--settings-body-line);
   color: var(--app-text-2);
-  min-height: 42px;
+  min-height: 38px;
   padding: 8px 11px;
   border-radius: var(--radius-sm);
   cursor: pointer;
@@ -1884,7 +2127,7 @@ function notifyMetaChanged() {
 }
 .settings-pane {
   overflow-y: auto;
-  padding: 26px var(--settings-gutter) 32px;
+  padding: 22px var(--settings-gutter) 24px;
   min-width: 0;
   min-height: 0;
   overscroll-behavior: contain;
@@ -1898,19 +2141,21 @@ function notifyMetaChanged() {
     max-width: calc(100vw - 16px);
     max-height: calc(100dvh - 16px);
   }
-  :global(.settings-dialog > .el-dialog__header) { padding: 13px 52px 13px var(--settings-gutter); }
+  :global(.settings-dialog > .el-dialog__header) { padding: 10px 52px 10px var(--settings-gutter); }
   :global(.settings-dialog > .el-dialog__footer) { padding-block: 10px; }
   .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-nav { display: none; }
   .settings-nav-mobile {
     display: block;
-    padding: 10px var(--settings-gutter);
+    padding: 8px var(--settings-gutter);
     border-bottom: 1px solid var(--app-border-weak);
     background: var(--app-bg);
   }
   .settings-nav-mobile .el-select { width: 100%; }
-  .settings-pane { padding-block: 18px 24px; }
+  .settings-pane { padding-block: 14px 20px; }
   .knowledge-footer-hint { flex-basis: 100%; text-align: left; }
+  .prompt-editor :deep(.el-textarea__inner) { height: clamp(208px, 42dvh, 375px); }
+  .prompt-footer-status { flex: 1 0 100%; }
 }
 /* 分组内的 section 不再各占一大块：收紧间距与留白 */
 .settings-pane .sec + .sec {
@@ -1919,7 +2164,7 @@ function notifyMetaChanged() {
   border-top: 1px dashed var(--app-border-weak);
 }
 .settings-page-heading {
-  margin-bottom: var(--space-lg);
+  margin-bottom: var(--space-md);
 }
 .settings-page-title {
   margin: 0;

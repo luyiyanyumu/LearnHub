@@ -171,8 +171,12 @@ final class DocumentMediaAssets {
     }
 
     private Asset embeddedRaster(byte[] bytes) throws Exception {
+        return save(embeddedRasterPng(bytes));
+    }
+
+    static byte[] embeddedRasterPng(byte[] bytes) throws IOException {
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("内嵌图片为空或超过 8 MiB");
-        try (var input = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) { return save(decode(input, 0)); }
+        try (var input = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) { return decode(input, 0); }
     }
 
     private static int[] officeIndices(String reference, String protocol, boolean oneBasedPage) throws IOException {

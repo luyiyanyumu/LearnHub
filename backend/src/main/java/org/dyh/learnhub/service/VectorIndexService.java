@@ -1,9 +1,12 @@
 package org.dyh.learnhub.service;
 
+import org.dyh.learnhub.ai.ModelUsageRun;
+
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.EmbeddingClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.dyh.learnhub.entity.KbChunk;
 import org.dyh.learnhub.entity.KbIndexState;
 import org.dyh.learnhub.mapper.KbChunkMapper;
@@ -312,7 +315,7 @@ public class VectorIndexService {
             for (Job existing : jobs.values()) if ("running".equals(existing.status)) return jobView(existing.id);
             Job job = new Job(UUID.randomUUID().toString().substring(0, 8));
             jobs.put(job.id, job);
-            runner.submit(() -> rebuild(job));
+            runner.submit(ModelUsageRun.wrap("重建知识库向量索引", () -> rebuild(job)));
             return jobView(job.id);
         }
     }
@@ -696,7 +699,9 @@ public class VectorIndexService {
         }
         long since = System.currentTimeMillis() - lastAutoRunAt;
         if (autoQueued.compareAndSet(false, true)) {
-            scheduler.schedule(this::runAutoIndex, Math.max(AUTO_INDEX_DEBOUNCE_MS, AUTO_INDEX_MIN_GAP_MS - since),
+            // One debounced update may merge edits from several requests. Attribute calls when the batch runs.
+            scheduler.schedule(() -> ModelUsageRun.wrap("自动更新知识库向量索引", this::runAutoIndex).run(),
+                    Math.max(AUTO_INDEX_DEBOUNCE_MS, AUTO_INDEX_MIN_GAP_MS - since),
                     java.util.concurrent.TimeUnit.MILLISECONDS);
         }
     }
@@ -840,7 +845,7 @@ public class VectorIndexService {
         boolean useMilvus = milvusSynced(target, destination) && milvusStore.healthy()
                 && milvusCollectionAvailable(target, destination, false);
         float[] qv;
-        try {
+        try (var usage = ModelUsageContext.open("知识库检索向量化")) {
             qv = cfg.embeddingInputChars() == 6000 ? embedder.embed(target, query)
                     : embedInputs(target, List.of(query), cfg).getFirst();
             validateVector(qv);
@@ -925,9 +930,11 @@ public class VectorIndexService {
     }
 
     private List<float[]> embedInputs(EmbeddingClient.Snapshot target, List<String> inputs, KnowledgeBaseSettings.Config cfg) {
-        return cfg.embedBatchSize() == 16 && cfg.embeddingInputChars() == 6000
-                ? embedder.embedAll(target, inputs)
-                : embedder.embedAll(target, inputs, cfg.embedBatchSize(), cfg.embeddingInputChars());
+        try (var usage = ModelUsageContext.open(ModelUsageContext.currentOperation("知识库索引向量化"))) {
+            return cfg.embedBatchSize() == 16 && cfg.embeddingInputChars() == 6000
+                    ? embedder.embedAll(target, inputs)
+                    : embedder.embedAll(target, inputs, cfg.embedBatchSize(), cfg.embeddingInputChars());
+        }
     }
 
     /** Synthetic diagnostics use the actual model and filtering, without reading or writing any knowledge/index table. */

@@ -12,6 +12,8 @@ import { groundingDisplay } from './groundingDisplay.js'
 import { mermaidFrameHtml } from './mermaidPreview.js'
 import * as agentProgress from './agentProgress.js'
 import * as replyActions from './replyActions.js'
+import * as contentBatch from './agentContentBatch.js'
+import * as sourcePatch from './agentSourcePatch.js'
 
 const source = readFileSync(new URL('../components/AgentPanel.vue', import.meta.url), 'utf8')
 const compiled = compileScript(parse(source).descriptor, { id: 'agent-model-behavior-test' }).content
@@ -38,9 +40,12 @@ test('restored sessions retain their chat profile when model profiles arrive bef
     '../utils/mermaidPreview.js': { mermaidFrameHtml },
     '../utils/agentProgress.js': agentProgress,
     '../utils/replyActions.js': replyActions,
+    '../utils/agentContentBatch.js': contentBatch,
+    '../utils/agentSourcePatch.js': sourcePatch,
     '../utils/agentNoteEdit': noteEdit, '../utils/retrievalDisplay': retrievalDisplay,
     '../utils/groundingDisplay': { groundingDisplay }, '../utils/modelProfileView': profileView,
     '../composables/useTheme': { isDark: vue.ref(false) },
+    '../composables/useNoteTabs.js': { noteTabs: vue.ref([]) },
   }
   const renderer = vue.createRenderer({
     createElement: tag => ({ tag, children: [] }), createText: text => ({ text }), createComment: text => ({ text }),

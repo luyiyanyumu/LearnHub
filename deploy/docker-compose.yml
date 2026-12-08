@@ -76,6 +76,7 @@ services:
       KB_EMBED_BASE_URL: ${KB_EMBED_BASE_URL:-http://ollama:11434}
       KB_EMBED_MODEL: ${KB_EMBED_MODEL:-bge-m3}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LEARNHUB_SOURCE_TOKEN: ${LEARNHUB_SOURCE_TOKEN:-}
       JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75}
     volumes:
       # 上传的资料原文（PDF/Word…）：不挂卷的话，容器一重建资料就没了

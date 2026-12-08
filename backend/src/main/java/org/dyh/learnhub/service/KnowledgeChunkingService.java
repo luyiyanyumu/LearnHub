@@ -2,6 +2,7 @@ package org.dyh.learnhub.service;
 
 import lombok.RequiredArgsConstructor;
 import org.dyh.learnhub.ai.EmbeddingClient;
+import org.dyh.learnhub.ai.ModelUsageContext;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -22,7 +23,9 @@ public class KnowledgeChunkingService {
                 .map(TextChunker.Unit::text).toList();
         if (prose.size() < 2) return TextChunker.splitWithHeadings(text, config.chunkOptions());
         // A failed boundary call aborts preparation; the previous committed index remains intact.
-        List<float[]> vectors = embedder.embedAll(target, prose, config.embedBatchSize(), config.embeddingInputChars());
-        return SemanticChunker.split(units, config.chunkOptions(), vectors, config.semanticBreakpointPercentile());
+        try (var usage = ModelUsageContext.open("文档语义分块")) {
+            List<float[]> vectors = embedder.embedAll(target, prose, config.embedBatchSize(), config.embeddingInputChars());
+            return SemanticChunker.split(units, config.chunkOptions(), vectors, config.semanticBreakpointPercentile());
+        }
     }
 }

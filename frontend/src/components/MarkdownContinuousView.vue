@@ -26,6 +26,9 @@ function openingWindow(position) {
 const root = ref(null)
 const track = ref(null)
 let pendingRestore = restorablePosition()
+let restoredPosition = null
+let restoredScrollTop = 0
+let reviewTarget = null
 let lastReadingPosition = null
 let anchorsBySection = new WeakMap()
 const [openingFirst, openingLast] = openingWindow(pendingRestore)
@@ -34,6 +37,7 @@ const last = ref(openingLast)
 const pinned = ref([])
 const heights = shallowRef(new Map())
 const rendered = new Map()
+const reviewRendering = shallowRef(null)
 let estimate = 1200
 let measuredWidth = 0
 let frame = null
@@ -61,6 +65,7 @@ function sectionAt(pixel) {
 }
 
 function sectionContent(index) {
+  if (reviewRendering.value?.index === index) return reviewRendering.value.content
   const value = rendered.get(index) ?? props.renderSection(index)
   rendered.delete(index)
   rendered.set(index, value)
@@ -132,6 +137,8 @@ function captureReadingPosition(contentKey = props.contentKey) {
   if (contentKey !== props.contentKey || !props.rememberPosition || pendingRestore || jumping) return null
   const scroller = root.value
   if (!props.active || !scroller?.clientHeight) return lastReadingPosition
+  releaseIfScrolled(scroller)
+  if (restoredPosition) return restoredPosition
   const top = viewportTop(scroller)
   const section = visibleSection(top, scroller.clientHeight)
   if (section) lastReadingPosition = readingPosition(section, top)
@@ -140,7 +147,7 @@ function captureReadingPosition(contentKey = props.contentKey) {
 
 function reportReadingPosition(section, top) {
   if (!props.rememberPosition || !section) return
-  const position = readingPosition(section, top)
+  const position = restoredPosition || readingPosition(section, top)
   if (lastReadingPosition?.sectionIndex === position.sectionIndex
     && lastReadingPosition.anchorId === position.anchorId && lastReadingPosition.offset === position.offset) return
   lastReadingPosition = position
@@ -148,19 +155,48 @@ function reportReadingPosition(section, top) {
 }
 
 async function restoreReadingPosition(scroller) {
-  const position = pendingRestore
+  const position = pendingRestore || restoredPosition
   const token = generation
   // Apply the initial measurements before scrolling so the leading spacer cannot move the bookmark.
   if (measure(scroller.clientWidth)) await nextTick()
-  if (token !== generation || !props.active) return false
+  if (token !== generation || !props.active || position !== (pendingRestore || restoredPosition)) return false
   const section = sectionNode(position.sectionIndex)
   if (!section) return false
   const anchor = position.anchorId && sourcePageAnchors(section).find(item => item.id === position.anchorId)
   const offset = position.anchorId && !anchor ? 0 : position.offset
-  const destination = Math.min((anchor?.node ?? section).getBoundingClientRect().top + offset, section.getBoundingClientRect().bottom - 1)
+  if (reviewTarget && !section.contains(reviewTarget)) {
+    reviewTarget.removeAttribute('data-current-md-location')
+    reviewTarget = null
+  }
+  const destination = reviewTarget?.getBoundingClientRect().top
+    ?? Math.min((anchor?.node ?? section).getBoundingClientRect().top + offset, section.getBoundingClientRect().bottom - 1)
+  const distance = destination - viewportTop(scroller)
+  if (Math.abs(distance) > 0.5) scroller.scrollTop += distance
+  restoredScrollTop = scroller.scrollTop
+  restoredPosition = reviewTarget ? readingPosition(section, viewportTop(scroller)) : { sectionIndex: position.sectionIndex, anchorId: anchor?.id ?? null, offset }
   pendingRestore = null
-  scroller.scrollTop += destination - viewportTop(scroller)
   return true
+}
+
+// The preceding virtual section can grow as its images decode. Keep using the saved
+// source anchor until the reader scrolls; an intermediate layout must never become a bookmark.
+function releaseRestore() {
+  pendingRestore = null
+  restoredPosition = null
+  reviewTarget?.removeAttribute('data-current-md-location')
+  reviewTarget = null
+}
+
+function releaseIfScrolled(scroller) {
+  if (!restoredPosition) return
+  const expected = Math.min(restoredScrollTop, Math.max(0, scroller.scrollHeight - scroller.clientHeight))
+  // Scrollbar drags, assistive technology, and programmatic navigation can scroll without a wheel event.
+  if (Math.abs(scroller.scrollTop - expected) > 1) releaseRestore()
+}
+
+function onReadingKey(event) {
+  if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Tab'].includes(event.key)) releaseRestore()
+  if (event.target === root.value) scrollToEnd(event)
 }
 
 function sectionIndex(node) {
@@ -223,7 +259,8 @@ async function updateViewport() {
   const scroller = root.value
   if (!props.active || jumping || !scroller?.clientHeight || props.sectionCount === 0) return
   const token = generation
-  if (pendingRestore && !await restoreReadingPosition(scroller)) return
+  releaseIfScrolled(scroller)
+  if ((pendingRestore || restoredPosition) && !await restoreReadingPosition(scroller)) return
   const top = viewportTop(scroller)
   const scrollTop = scroller.scrollTop
   const reachedEnd = scrollTop > 0 && scroller.scrollHeight - scroller.clientHeight - scrollTop <= 1
@@ -250,6 +287,8 @@ async function updateViewport() {
   await nextTick()
   if (token !== generation || !props.active || jumping) return
   schedule()
+  // The next measurements restore the original anchor after the spacer changes.
+  if (restoredPosition) return
   const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
   if (Math.abs(scroller.scrollTop - Math.min(scrollTop, maxScrollTop)) > 1) return
   if (reachedEnd) {
@@ -278,36 +317,91 @@ function scrollToEnd(event) {
   schedule()
 }
 
-async function jumpToSection(index, anchorId) {
+async function jumpToTarget(index, locate, location = null) {
   const scroller = root.value
   if (!scroller || !props.active || !Number.isInteger(index) || index < 0 || index >= props.sectionCount) return false
   const token = ++generation
   jumping = true
-  pendingRestore = null
+  releaseRestore()
+  if (location) {
+    // Only the explicitly requested section gets a verified range marker.
+    reviewRendering.value = { index, content: props.renderSection(index, location) }
+    anchorsBySection = new WeakMap()
+  }
   first.value = Math.max(0, index - 1)
   last.value = Math.min(props.sectionCount, index + 2)
   await nextTick()
   if (token !== generation) return false
+  measure(scroller.clientWidth)
+  await nextTick()
+  if (token !== generation) return false
   const section = sectionNode(index)
-  const target = anchorId ? [...(section?.querySelectorAll('[id]') ?? [])].find(element => element.id === anchorId) : section
+  const match = props.active && section && locate(section)
   jumping = false
-  if (target && props.active) {
+  if (match) {
+    const { target } = match
     scroller.scrollTop += target.getBoundingClientRect().top - viewportTop(scroller)
+    if (match.range) target.setAttribute('tabindex', '-1')
     target.focus({ preventScroll: true })
+    if (location) {
+      reviewTarget = target
+      reviewTarget.setAttribute('data-current-md-location', '')
+      restoredScrollTop = scroller.scrollTop
+      restoredPosition = readingPosition(section, viewportTop(scroller))
+    }
     report(index)
   }
   schedule()
-  return !!target && props.active
+  return match?.kind || false
 }
 
-defineExpose({ captureReadingPosition, jumpToSection })
+function jumpToSection(index, anchorId) {
+  return jumpToTarget(index, section => {
+    const target = anchorId ? [...section.querySelectorAll('[id]')].find(element => element.id === anchorId) : section
+    return target && { target, kind: true }
+  })
+}
+
+function jumpToReviewBlock(index, location) {
+  const artifact = props.contentKey
+  if (!location?.sourceRevision || !location.artifactRevision || artifact?.sourceSha256 !== location.sourceRevision
+    || artifact.artifactRevision !== location.artifactRevision || !Number.isSafeInteger(location.page) || location.page < 1
+    || typeof location.blockId !== 'string' || !location.blockId) return Promise.resolve(false)
+  const pages = artifact.pages?.filter(page => Number(page.page) === location.page) || []
+  if (pages.length !== 1) return Promise.resolve(false)
+  const blocks = pages[0].blocks?.filter(block => block.id === location.blockId && Number(block.page ?? location.page) === location.page) || []
+  return jumpToTarget(index, section => {
+    if (artifact !== props.contentKey) return null
+    const sameSource = node => node.dataset.sourceRevision === location.sourceRevision
+    if (blocks.length === 1) {
+      const reviews = [...section.querySelectorAll('button[data-review-block]')].filter(node => sameSource(node)
+        && node.dataset.reviewPage === String(location.page) && node.dataset.reviewBlock === location.blockId)
+      if (reviews.length === 1) return { kind: 'block', target: reviews[0] }
+      const ranges = [...section.querySelectorAll('[data-md-range-block]')].filter(node => sameSource(node)
+        && node.dataset.mdRangePage === String(location.page) && node.dataset.mdRangeBlock === location.blockId)
+      if (ranges.length === 1 && ranges[0].nextElementSibling)
+        return { kind: 'block', target: ranges[0].nextElementSibling, range: true }
+      if (!reviews.length && blocks[0].type === 'code') {
+        const sources = [...section.querySelectorAll('button[data-code-source-block]')].filter(node => sameSource(node)
+          && node.dataset.codeSourcePage === String(location.page) && node.dataset.codeSourceBlock === location.blockId)
+        if (sources.length === 1) return { kind: 'block', target: sources[0] }
+      }
+    }
+    const markers = sourcePageAnchors(section).filter(({ node }) => sameSource(node) && node.dataset.sourcePage === String(location.page))
+    return markers.length === 1 && { kind: 'page', target: markers[0].node }
+  }, location)
+}
+
+defineExpose({ captureReadingPosition, jumpToSection, jumpToReviewBlock })
 
 watch([() => props.contentKey, () => props.sectionCount], () => {
   generation++
   jumping = false
   reported = -1
+  releaseRestore()
   pendingRestore = restorablePosition()
   lastReadingPosition = null
+  reviewRendering.value = null
   anchorsBySection = new WeakMap()
   const [start, end] = openingWindow(pendingRestore)
   first.value = start
@@ -344,7 +438,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="markdown-continuous" role="region" tabindex="0" @scroll.passive="schedule" @keydown.self="scrollToEnd" @focusin="schedule" @focusout="schedule">
+  <div ref="root" class="markdown-continuous reader-scroll-surface" role="region" tabindex="0" @scroll.passive="schedule"
+    @wheel.passive="releaseRestore" @pointerdown.capture="releaseRestore" @touchstart.passive="releaseRestore" @keydown="onReadingKey"
+    @load.capture="schedule" @error.capture="schedule" @focusin="schedule" @focusout="schedule">
     <div ref="track">
       <template v-for="row in rows" :key="row.key">
         <article v-if="row.content" class="structured-markdown markdown-continuous-section" tabindex="-1"
@@ -364,5 +460,6 @@ onBeforeUnmount(() => {
 .markdown-continuous { overflow-y: auto; overflow-anchor: none; min-height: 0; }
 .markdown-continuous-section { display: flow-root; overflow-wrap: anywhere; }
 .markdown-continuous-spacer { transition: none !important; }
+.markdown-continuous :deep([data-current-md-location]) { outline: 2px solid var(--app-brand); outline-offset: -2px; }
 .markdown-continuous-warning { color: var(--app-text-2); background: var(--app-bg); white-space: pre-wrap; }
 </style>
