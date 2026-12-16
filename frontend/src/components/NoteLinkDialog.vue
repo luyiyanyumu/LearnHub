@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { noteApi } from '../api/index.js'
-import { createNoteLink, extractNoteHeadings, validateLinkHref } from '../utils/noteLinks.js'
+import { createNoteLink, extractNoteHeadings, validateLinkHref, parseNoteLink, findLinkedHeadingIndex } from '../utils/noteLinks.js'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -9,8 +9,9 @@ const props = defineProps({
   currentTitle: { type: String, default: '' },
   currentContent: { type: String, default: '' },
   initialText: { type: String, default: '' },
+  initialHref: { type: String, default: '' },
 })
-const emit = defineEmits(['update:modelValue', 'insert'])
+const emit = defineEmits(['update:modelValue', 'insert', 'unlink'])
 const id = `note-link-${useId()}`
 const type = ref('note')
 const text = ref('')
@@ -33,9 +34,11 @@ function noteId(value) {
   return Number.isSafeInteger(number) && number > 0 ? number : null
 }
 const currentId = computed(() => noteId(props.currentNoteId))
+const original = computed(() => parseNoteLink(props.initialHref))
 const isCurrent = computed(() => selectedNoteId.value !== null && selectedNoteId.value === currentId.value)
 const noteOptions = computed(() => {
   const list = notes.value.filter(note => noteId(note.id) !== currentId.value)
+  if (detail.value && !list.some(note => noteId(note.id) === noteId(detail.value.id))) list.unshift(detail.value)
   return currentId.value
     ? [{ id: currentId.value, title: props.currentTitle || '当前笔记', current: true }, ...list]
     : list
@@ -47,9 +50,14 @@ const headings = computed(() => extractNoteHeadings(isCurrent.value ? props.curr
 const selectedHeading = computed(() => headings.value.find(heading => heading.key === headingKey.value) || null)
 const ready = computed(() => Boolean(selectedNoteId.value) && !detailLoading.value && !detailError.value
   && (isCurrent.value || noteId(detail.value?.id) === selectedNoteId.value))
-const target = computed(() => type.value === 'external'
-  ? address.value.trim()
-  : createNoteLink(selectedNoteId.value, selectedHeading.value))
+const target = computed(() => {
+  if (type.value === 'external') return address.value.trim()
+  if (original.value && original.value.noteId === selectedNoteId.value) {
+    const index = findLinkedHeadingIndex(headings.value, original.value)
+    if (headingKey.value === (headings.value[index]?.key || '') && (!original.value.hash || index >= 0)) return props.initialHref
+  }
+  return createNoteLink(selectedNoteId.value, selectedHeading.value)
+})
 const defaultText = computed(() => type.value === 'external'
   ? address.value.trim()
   : selectedHeading.value?.text || selectedTitle.value)
@@ -83,6 +91,13 @@ async function loadNotes(value = keyword.value) {
   }
 }
 
+function restoreDestination() {
+  const link = original.value
+  if (!link?.hash || link.noteId !== selectedNoteId.value) return
+  const heading = headings.value[findLinkedHeadingIndex(headings.value, link)]
+  // A removed chapter must not silently redirect to the top of the note.
+  headingKey.value = heading?.key || '原章节已不存在，请重新选择'
+}
 async function loadSelected() {
   const request = ++detailRequest
   const selected = selectedNoteId.value
@@ -90,13 +105,15 @@ async function loadSelected() {
   detail.value = null
   detailError.value = ''
   detailLoading.value = false
-  if (!selected || isCurrent.value || !props.modelValue) return
+  if (!selected || !props.modelValue) return
+  if (isCurrent.value) return restoreDestination()
   detailLoading.value = true
   try {
     const note = await noteApi.detail(selected)
     if (request !== detailRequest || !props.modelValue || selected !== selectedNoteId.value) return
     if (noteId(note?.id) !== selected) throw new Error('笔记信息不一致，请重新选择')
     detail.value = note
+    restoreDestination()
   } catch (reason) {
     if (request !== detailRequest || !props.modelValue || selected !== selectedNoteId.value) return
     detailError.value = reason?.message || '章节加载失败，请重试'
@@ -105,17 +122,17 @@ async function loadSelected() {
   }
 }
 
-watch(selectedNoteId, loadSelected)
+watch(selectedNoteId, loadSelected, { flush: 'sync' })
 watch(() => props.modelValue, visible => {
   listRequest++
   detailRequest++
   listLoading.value = false
   detailLoading.value = false
   if (!visible) return
-  type.value = 'note'
+  type.value = props.initialHref && !original.value ? 'external' : 'note'
   text.value = props.initialText
   textEdited.value = Boolean(props.initialText)
-  address.value = ''
+  address.value = type.value === 'external' ? props.initialHref : ''
   keyword.value = ''
   notes.value = []
   total.value = 0
@@ -123,7 +140,9 @@ watch(() => props.modelValue, visible => {
   detailError.value = ''
   detail.value = null
   headingKey.value = ''
-  selectedNoteId.value = currentId.value
+  const destination = original.value?.noteId || currentId.value
+  if (destination === selectedNoteId.value) loadSelected()
+  else selectedNoteId.value = destination
   // Current note uses the unsaved editor document, never an older server copy.
   if (!textEdited.value) text.value = currentId.value ? props.currentTitle || '当前笔记' : ''
   loadNotes('')
@@ -145,7 +164,7 @@ onBeforeUnmount(() => { listRequest++; detailRequest++ })
 </script>
 
 <template>
-  <el-dialog :model-value="modelValue" title="插入超链接" width="480px" class="note-link-dialog" append-to-body @update:model-value="close">
+  <el-dialog modal-class="note-insert-overlay" :model-value="modelValue" :title="initialHref ? '编辑链接' : '插入超链接'" width="min(480px, 94vw)" align-center class="note-link-dialog" append-to-body @update:model-value="close">
     <form class="note-link-form" @submit.prevent="insert">
       <el-radio-group v-model="type" size="small" class="link-type" aria-label="链接类型">
         <el-radio-button value="note">笔记与章节</el-radio-button>
@@ -182,6 +201,7 @@ onBeforeUnmount(() => { listRequest++; detailRequest++ })
           </el-option>
         </el-select>
         <p v-if="detailError" class="link-error" role="alert">{{ detailError }} <el-button link type="primary" @click="loadSelected">重试</el-button></p>
+        <p v-else-if="ready && headingKey && !selectedHeading" class="link-error" role="alert">原章节已不存在，请重新选择跳转位置。</p>
         <p v-else-if="ready && !headings.length" class="link-hint">这篇笔记暂无标题，将跳转到笔记开头。</p>
         <p v-else-if="isCurrent" class="link-hint">当前笔记的章节按编辑器中最新的正文识别。</p>
         <p v-if="!currentId" class="link-hint">保存当前笔记后，可创建指向它的链接。</p>
@@ -195,15 +215,17 @@ onBeforeUnmount(() => { listRequest++; detailRequest++ })
       <el-input :id="`${id}-text`" :model-value="text" :placeholder="defaultText || '链接显示的文字'" @update:model-value="editText" aria-label="显示文字" />
       <div v-if="canInsert" class="link-destination" :title="target">{{ target }}</div>
       <div class="link-actions">
+        <el-button v-if="initialHref" link @click="emit('unlink'); close()">取消链接</el-button>
         <el-button @click="close">取消</el-button>
-        <el-button type="primary" native-type="submit" :disabled="!canInsert">插入链接</el-button>
+        <el-button type="primary" native-type="submit" :disabled="!canInsert">{{ initialHref ? '保存修改' : '插入链接' }}</el-button>
       </div>
     </form>
   </el-dialog>
 </template>
 
 <style scoped>
-.note-link-form { color: var(--app-text-1); }
+.note-link-form { color: var(--app-text-1); overflow-y: auto; max-height: 70vh; padding: 2px; }
+.link-actions :deep(.is-link) { margin-right: auto; }
 .link-type { margin-bottom: 6px; }
 .note-link-form label { display: block; margin: 16px 0 8px; color: var(--app-text-2); font-size: 13px; }
 .link-select { width: 100%; }

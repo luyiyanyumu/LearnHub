@@ -55,7 +55,7 @@ async function newPage({ width = 1440, height = 1000, theme = 'light', session =
   url.searchParams.set('theme', theme)
   url.searchParams.set('mode', mode)
   await page.goto(url.href)
-  if (mode === 'drawer') await page.getByRole('button', { name: '智能体', exact: true }).click()
+  if (mode === 'drawer') await page.getByRole('button', { name: '打开智能体', exact: true }).click()
   await page.locator('textarea.chat-input').waitFor({ state: 'visible' })
   return { context, page, sessionId, pageErrors, streamRequests }
 }

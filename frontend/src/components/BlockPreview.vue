@@ -4,6 +4,7 @@ import { Editor, EditorContent } from '@tiptap/vue-3'
 import { Extension, Node, mergeAttributes } from '@tiptap/core'
 import { DOMParser as ProseMirrorDOMParser } from '@tiptap/pm/model'
 import { NodeSelection, Selection, TextSelection, Plugin } from '@tiptap/pm/state'
+import { closeHistory } from '@tiptap/pm/history'
 import { CellSelection, TableMap, cellAround } from '@tiptap/pm/tables'
 import StarterKit from '@tiptap/starter-kit'
 import { TaskList, TaskItem } from '@tiptap/extension-list'
@@ -14,7 +15,7 @@ import { Details, Summary } from '../utils/detailsNode'
 import { Superscript, Subscript, Highlight, FontStyle } from '../utils/inlineMarks'
 import { Underline } from '@tiptap/extension-underline'
 import markdownItSup from 'markdown-it-sup'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { sanitizePastedHtml } from '../utils/pasteHtml'
 import { handleMarkdownPaste } from '../utils/markdownPaste.js'
 import { MarkdownBold } from '../utils/markdownBold.js'
@@ -32,7 +33,8 @@ import { MathInline, MathBlock } from '../utils/mathNodes'
 import { previewHtmlToMd } from '../utils/htmlToMd'
 import { BlockMeta, isBlockId } from '../utils/blockMeta'
 import { findActionBlock } from '../utils/blockActions'
-import { runBlockTool, applyBlockFormat } from '../utils/blockToolbar'
+import { runBlockTool, applyBlockFormat, readBlockToolbarState, selectedBlockLink } from '../utils/blockToolbar'
+import { calloutLabels, normalizeCalloutTitle } from '../utils/callout.js'
 import { nextTableCell } from '../utils/tableNavigation'
 import { insertTableLineBreak } from '../utils/tableLineBreak'
 import { createDeferredSync } from '../utils/deferredSync'
@@ -40,6 +42,8 @@ import { createExternalContentSync } from '../utils/externalContentSync'
 import { insertEditorDocument, replaceEditorDocument } from '../utils/editorDocumentChange.js'
 import { HeadingAnchorAttr, findNoteAnchor } from '../utils/headingAnchorAttr'
 import BlockActionMenu from './BlockActionMenu.vue'
+import NoteFormulaDialog from './NoteFormulaDialog.vue'
+import NoteContainerDialog from './NoteContainerDialog.vue'
 
 // Inline images keep the text on both sides of the caret in the same paragraph.
 const InlineImage = Node.create({
@@ -225,13 +229,18 @@ const props = defineProps({
   linkBase: { type: String, default: '' },
   readonly: { type: Boolean, default: false },
   compact: { type: Boolean, default: false },
+  autoHtmlPreview: { type: Boolean, default: false },
   sourceLinesActive: { type: Boolean, default: true },
 })
-const emit = defineEmits(['update', 'outline', 'change', 'layout'])
+const emit = defineEmits(['update', 'outline', 'change', 'layout', 'toolbar-change'])
 const editor = shallowRef(null)
 const previewRoot = ref(null)
 const actions = ref(null)
 const tableContext = ref(null)
+const editingNode = shallowRef(null)
+const formulaVisible = ref(false)
+const propertyVisible = ref(false)
+const propertyValue = ref('')
 const md = new MarkdownIt({ html: true, linkify: true, breaks: true }).use(mdCallout).use(mdAnchor).use(mdMath, { renderKatex: false }).use(markdownItSup).use(markdownItSub).use(markdownItMark).use(mdDataLine)
 
 /** 上次 emit 出去的 Markdown：用于识别"自己的回显"，避免 setContent 把光标重置 */
@@ -320,10 +329,24 @@ function renderContent(markdown) {
 function invalidateToolbarTargets() {
   for (const target of toolbarTargets) target.invalid = true
   toolbarTargets.clear()
+  closeNodeEditor()
 }
 
 function mapToolbarTargets({ transaction }) {
   if (!transaction.docChanged) return
+  const edit = editingNode.value
+  if (edit) {
+    // A blur can refresh source-line metadata without changing the edited node.
+    const metadata = transaction.getMeta('preventUpdate') && transaction.getMeta('addToHistory') === false
+    const mapped = metadata ? edit : transaction.mapping.mapResult(edit.pos, 1)
+    const node = transaction.doc.nodeAt(mapped.pos)
+    const valid = metadata
+      ? node?.type === edit.node.type && node.attrs[edit.key] === edit.node.attrs[edit.key]
+        && (edit.key !== 'type' || node.attrs.title === edit.node.attrs.title)
+      : node?.eq(edit.node)
+    if (mapped.deleted || !valid) closeNodeEditor()
+    else { edit.pos = mapped.pos; edit.node = node }
+  }
   for (const target of toolbarTargets) {
     const from = transaction.mapping.mapResult(target.from, 1)
     const to = transaction.mapping.mapResult(target.to, target.from === target.to ? 1 : -1)
@@ -342,59 +365,81 @@ function handleTransaction(payload) {
   mapToolbarTargets(payload)
   if (props.readonly) return
   refreshTableContext()
+  const { transaction } = payload
+  if (previewAvailable() && (transaction.docChanged || transaction.selectionSet || transaction.storedMarksSet)) emit('toolbar-change')
+}
+
+function toolbarState() {
+  if (!previewAvailable() || props.readonly) return null
+  return readBlockToolbarState(editor.value)
 }
 
 function focusToolbarSelection(ed) {
+  const { $from } = ed.state.selection
+  for (let depth = $from.depth; depth > 0; depth--) {
+    if ($from.node(depth).type.name !== 'details') continue
+    const details = ed.view.nodeDOM?.($from.before(depth))
+    if (details) details.open = true
+  }
   ed.view.focus()
   if (ed.state.selection instanceof NodeSelection && ed.state.selection.node.type.name === 'codeBlock') {
     nextTick(() => {
-      if (ed.isDestroyed) return
+      if (ed.isDestroyed || !previewAvailable() || editor.value !== ed || ed.state.selection.node?.type.name !== 'codeBlock') return
       const dom = ed.view.nodeDOM(ed.state.selection.from)
       dom?.querySelector?.('.cm-content')?.focus()
     })
   }
 }
 
-function runTool(name, arg) {
+function runTool(name, arg, restored = false) {
   if (!prepareExternalContent()) return false
   const ed = editor.value
   if (!ed || ed.isDestroyed || props.readonly || !previewAvailable()) return false
-  captureCodeFocus({ target: document.activeElement })
+  if (!restored) captureCodeFocus({ target: document.activeElement })
   let applied = false
   if (name === 'markdown') {
     // Reuse this editor's schema/parser, so templates use the current caret too.
     if (ed.state.selection instanceof NodeSelection && ed.state.selection.node.type.name === 'codeBlock') return false
-    applied = ed.commands.insertContent(renderContent(String(arg || '')))
+    applied = ed.chain().command(({ tr }) => { closeHistory(tr); return true })
+      .insertContent(renderContent(String(arg || ''))).run()
+    if (applied) ed.view.dispatch(closeHistory(ed.state.tr).setMeta('addToHistory', false))
   } else applied = runBlockTool(ed, name, arg)
-  if (applied) focusToolbarSelection(ed)
+  if (applied && name !== 'undo' && name !== 'redo') focusToolbarSelection(ed)
   return applied
 }
 
-function applyFormat(format) {
+function applyFormat(format, restored = false) {
   if (!prepareExternalContent()) return false
   const ed = editor.value
   if (!ed || ed.isDestroyed || props.readonly || !previewAvailable()) return false
-  captureCodeFocus({ target: document.activeElement })
+  if (!restored) captureCodeFocus({ target: document.activeElement })
   const applied = applyBlockFormat(ed, format)
   if (applied) focusToolbarSelection(ed)
   return applied
 }
 
 /** Dialogs retain a mapped selection instead of reading a caret after focus moves. */
-function captureToolbarTarget() {
+function captureToolbarTarget(verifyContent = false) {
   if (!prepareExternalContent()) return null
   const ed = editor.value
   if (!ed || ed.isDestroyed || props.readonly || !previewAvailable()) return null
   captureCodeFocus({ target: document.activeElement })
   const selection = ed.state.selection
+  const link = selectedBlockLink(ed.state)
   const selectedText = selection instanceof NodeSelection && selection.node.isBlock
     ? '' : ed.state.doc.textBetween(selection.from, selection.to, '\n', '\n')
+  const original = verifyContent ? ed.state.doc.slice(selection.from, selection.to) : null
   const target = { bookmark: selection.getBookmark(), from: selection.from, to: selection.to, storedMarks: ed.state.storedMarks, invalid: false }
   toolbarTargets.add(target)
   const valid = () => {
-    if (target.invalid || ed.isDestroyed || editor.value !== ed || !previewAvailable() || externalSync.hasPending()) return false
+    if (target.invalid || props.readonly || ed.isDestroyed || editor.value !== ed || !previewAvailable() || externalSync.hasPending()) return false
     try {
       const restored = target.bookmark.resolve(ed.state.doc)
+      if (original && !original.eq(ed.state.doc.slice(restored.from, restored.to))) return false
+      if (link) {
+        const current = selectedBlockLink({ doc: ed.state.doc, schema: ed.state.schema, selection: restored })
+        if (current?.href !== link.href || current?.text !== link.text) return false
+      }
       return restored.from === target.from && restored.to === target.to
         && (!(selection instanceof NodeSelection) || restored instanceof NodeSelection)
     } catch { return false }
@@ -402,8 +447,7 @@ function captureToolbarTarget() {
   const release = () => { target.invalid = true; toolbarTargets.delete(target) }
   const apply = (operation) => {
     // A queued source replacement can invalidate this captured selection.
-    if (!prepareExternalContent()) return false
-    if (!valid()) return false
+    if (!prepareExternalContent() || !valid()) { release(); return false }
     let restored
     try { restored = target.bookmark.resolve(ed.state.doc) } catch { release(); return false }
     // A deleted atom or selected range must not silently become a new text caret.
@@ -413,12 +457,17 @@ function captureToolbarTarget() {
     }
     const transaction = ed.state.tr.setSelection(restored).setMeta('addToHistory', false)
     if (restored.empty && target.storedMarks) transaction.setStoredMarks(target.storedMarks)
-    ed.view.dispatch(transaction)
-    const result = operation()
     release()
-    return result
+    ed.view.dispatch(transaction)
+    return operation()
   }
-  return { selectedText, get valid() { return valid() }, release, runTool: (name, arg) => apply(() => runTool(name, arg)), applyFormat: (format) => apply(() => applyFormat(format)) }
+  return {
+    selectedText, link, get valid() { return valid() }, release,
+    restore: () => apply(() => { focusToolbarSelection(ed); return true }),
+    runTool: (name, arg) => apply(() => runTool(name, arg, true)),
+    applyFormat: (format) => apply(() => applyFormat(format, true)),
+    insertMath: (tex, display, replaceSelection = false) => apply(() => runTool('formula', { tex, display, replaceSelection }, true)),
+  }
 }
 
 function captureCodeFocus(event) {
@@ -481,13 +530,8 @@ function flushOnBlur(event) {
  * 工具栏「公式」用：在光标处插入一个数学节点（视觉由 KaTeX 渲染，存的是 LaTeX 源码）。
  * `display=true` 用块级（独立成行），否则行内。只读渲染下不插入。
  */
-function insertMath(tex, display = false) {
-  if (!prepareExternalContent()) return false
-  const ed = editor.value
-  const source = String(tex == null ? '' : tex).trim()
-  if (!ed || ed.isDestroyed || props.readonly || !source || !previewAvailable()) return false
-  const node = display ? { type: 'mathBlock', attrs: { tex: source } } : { type: 'mathInline', attrs: { tex: source } }
-  return ed.chain().focus().insertContent(node).run()
+function insertMath(tex, display = false, replaceSelection = false) {
+  return runTool('formula', { tex, display, replaceSelection })
 }
 
 function parseMarkdownDocument(markdown) {
@@ -540,14 +584,17 @@ function insertMarkdownAtCursor(markdown) {
   return true
 }
 
-defineExpose({ runTool, applyFormat, captureToolbarTarget, flushContent, insertMath, applyMarkdownChange, insertMarkdownAtCursor,
+defineExpose({ runTool, applyFormat, toolbarState, captureToolbarTarget, flushContent, insertMath, applyMarkdownChange, insertMarkdownAtCursor,
   hasPendingContent: contentSync.hasPending,
   undo: () => runHistory('undo'), redo: () => runHistory('redo') })
 
 function runHistory(command) {
   if (!prepareExternalContent()) return false
   if (!previewAvailable() || props.readonly) return false
-  return editor.value?.commands[command]()
+  const ed = editor.value
+  const changed = ed?.commands[command]()
+  if (changed && !ed.isDestroyed) focusToolbarSelection(ed)
+  return changed
 }
 
 /** Refresh source anchors without replacing content or moving the editing selection. */
@@ -583,43 +630,90 @@ function syncDown() {
   emit('update', markdown)
 }
 
-/**
- * 双击公式 → 弹输入框，用 **LaTeX** 改内容。
- *
- * 为什么是弹框而不是把节点就地变成可编辑文本：公式在编辑器里是原子节点（atom），
- * 就地编辑要自己实现一套"节点内的输入态"（输入光标、撤销、失焦提交、Esc 取消、粘贴…），
- * 而写作时改公式远不如改正文频繁。弹框一次输入、确定即一次属性替换 ——
- * 撤销栈里也就是一步。也可以去「源码对照」直接改 `$…$` / `$$…$$`，两条路都保留。
- * 只读渲染（速查卡、只读预览）不弹。
- */
-async function openMathEditor(view, node, nodePos) {
-  const name = node?.type?.name
-  if (props.readonly || (name !== 'mathInline' && name !== 'mathBlock')) return false
-  const display = name === 'mathBlock'
-  try {
-    const { value } = await ElMessageBox.prompt(
-      display ? '块级公式：写 $$ 之间的内容' : '行内公式：写 $ 之间的内容',
-      '编辑 LaTeX 公式',
-      {
-        inputValue: node.attrs.tex || '',
-        inputType: 'textarea',
-        inputPlaceholder: display
-          ? String.raw`x = \frac{-b \pm \sqrt{b^2-4ac}}{2a}`
-          : String.raw`E=mc^2`,
-        confirmButtonText: '确定',
-        cancelButtonText: '取消',
-        inputValidator: (v) => (String(v || '').trim() ? true : '公式不能为空；要删除就选中它按退格'),
-      },
-    )
-    const tex = String(value || '').trim()
-    if (!tex || tex === node.attrs.tex) return true
-    const pos = typeof nodePos === 'number' ? nodePos : view.state.selection.from
-    view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, tex }))
-  } catch {
-    /* 取消：不改动 */
-  }
+const nodeProperties = {
+  mathInline: 'tex', mathBlock: 'tex', summary: 'title', image: 'alt', callout: 'type',
+}
+const propertyTitles = { title: '编辑折叠标题', alt: '编辑图片替代文本' }
+
+function closeNodeEditor() {
+  formulaVisible.value = propertyVisible.value = false
+  editingNode.value = null
+}
+
+function openNodeEditor(view, node, pos, event) {
+  const key = nodeProperties[node?.type.name]
+  if (!key || props.readonly || !previewAvailable() || editor.value.isDestroyed || editor.value.view !== view || externalSync.hasPending()) return false
+  // ProseMirror also groups consecutive single clicks within 500 ms. Let the
+  // browser toggle the disclosure for those; F2 has no mouse event.
+  if (key === 'title' && event && event.detail !== 2) return false
+  // The generic ProseMirror handler also visits a textblock's ancestors.
+  // Leave double clicks on the callout body to normal word selection.
+  if (key === 'type' && (event || !Object.hasOwn(calloutLabels, node.attrs.type))) return false
+  editingNode.value = { view, node, pos, key }
+  propertyValue.value = node.attrs[key] || ''
+  if (key === 'tex') formulaVisible.value = true
+  else propertyVisible.value = true
   return true
 }
+
+function editCalloutHeading(view, event) {
+  // The heading is ::before. Resolve its host directly, since a coordinate
+  // lookup in the generated content may point to an adjacent paragraph.
+  const el = event.target
+  if (!el?.classList?.contains('md-callout') || !el.firstElementChild
+    || event.clientY >= el.firstElementChild.getBoundingClientRect().top) return false
+  const pos = view.posAtDOM(el, 0) - 1
+  if (pos < 0 || view.nodeDOM(pos) !== el) return false
+  const node = view.state.doc.nodeAt(pos)
+  if (node?.type.name !== 'callout' || !openNodeEditor(view, node, pos)) return false
+  event.preventDefault()
+  return true
+}
+
+function editAtSelection(view, event) {
+  if (event.key !== 'F2' || event.isComposing) return false
+  const { selection } = view.state
+  if (selection instanceof NodeSelection) return openNodeEditor(view, selection.node, selection.from)
+  const { $from } = selection
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const node = $from.node(depth)
+    if (node.type.name === 'details') return openNodeEditor(view, node.firstChild, $from.start(depth))
+    if (node.type.name === 'callout') return openNodeEditor(view, node, $from.before(depth))
+  }
+  return false
+}
+
+function saveNodeProperty(input) {
+  const target = editingNode.value
+  if (!target || props.readonly || !previewAvailable() || editor.value.isDestroyed || editor.value.view !== target.view || externalSync.hasPending()) return false
+  const { view, node, pos, key } = target
+  if (!view.state.doc.nodeAt(pos)?.eq(node)) { closeNodeEditor(); return false }
+  const attrs = {}
+  if (key === 'type') {
+    if (typeof input?.type !== 'string' || !Object.hasOwn(calloutLabels, input.type)) return false
+    attrs.type = input.type
+    attrs.title = normalizeCalloutTitle(input.title)
+  } else {
+    const text = key === 'tex' ? input?.tex : propertyValue.value
+    attrs[key] = key === 'alt' ? String(text ?? '') : String(text ?? '').trim()
+    if (!attrs[key] && key !== 'alt') return false
+  }
+  closeNodeEditor()
+  // Attribute steps preserve both a selection inside the body and a selection
+  // of the entire node. Group every change from the dialog into one undo.
+  const tr = view.state.tr
+  for (const [attr, value] of Object.entries(attrs)) {
+    if (value !== node.attrs[attr]) tr.setNodeAttribute(pos, attr, value)
+  }
+  if (!tr.docChanged) return true
+  view.dispatch(closeHistory(tr))
+  view.dispatch(closeHistory(view.state.tr).setMeta('addToHistory', false))
+  return true
+}
+
+watch([formulaVisible, propertyVisible], ([formula, property]) => {
+  if (!formula && !property) editingNode.value = null
+})
 
 onMounted(() => {
   const initial = props.active && props.visible ? props.content || '' : ''
@@ -634,19 +728,21 @@ onMounted(() => {
       // 组件自带该属性，所以在笔记页之外使用也不会重新冒出来（页面根节点另有兜底，见 NoteEdit.vue）。
       attributes: { spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' },
       handleClick: (_view, _position, event) => jumpToNoteAnchor(event),
-      // 双击公式 → 用 LaTeX 改（块编辑器里公式是原子节点，改内容只能这样或去源码对照改）
-      handleDoubleClickOn: (view, _pos, node, nodePos) => openMathEditor(view, node, nodePos),
+      handleDOMEvents: { dblclick: editCalloutHeading },
+      handleDoubleClickOn: (view, _pos, node, nodePos, event) => openNodeEditor(view, node, nodePos, event),
+      handleKeyDown: editAtSelection,
     },
     onUpdate: onDocumentUpdate,
     onTransaction: handleTransaction,
     onSelectionUpdate: refreshTableContext,
   })
-  setCodeBlockViewportActivity(editor.value, props.active && props.visible)
+  setCodeBlockViewportActivity(editor.value, props.active && props.visible, props.autoHtmlPreview)
   lastEmitted = initial
   lastPropContent = props.content || ''
   receiveExternalContent(lastPropContent)
   externalSync.setAvailable(previewAvailable())
   if (!props.readonly) refreshTableContext()
+  if (previewAvailable() && !props.readonly) emit('toolbar-change')
   window.addEventListener('hashchange', hashChanged)
   nextTick(revealLinkedBlock)
 })
@@ -668,14 +764,16 @@ watch(() => props.active, active => {
   nextTick(revealLinkedBlock)
 })
 
-watch([() => props.active, () => props.visible], () => {
-  setCodeBlockViewportActivity(editor.value, props.active && props.visible)
+watch([() => props.active, () => props.visible, () => props.autoHtmlPreview], () => {
+  setCodeBlockViewportActivity(editor.value, props.active && props.visible, props.autoHtmlPreview)
   // Read both patched props before restoring visibility, avoiding an older queued render.
   if (props.content !== lastPropContent) {
     lastPropContent = props.content || ''
     receiveExternalContent(lastPropContent)
   }
   externalSync.setAvailable(previewAvailable())
+  if (!previewAvailable()) invalidateToolbarTargets()
+  else if (!props.readonly) emit('toolbar-change')
   if (!previewAvailable() && layoutFrame) { cancelAnimationFrame(layoutFrame); layoutFrame = 0 }
 })
 
@@ -710,7 +808,7 @@ watch(
     if (!ed || ed.isDestroyed) return
     flushContent()
     ed.setEditable(!v)
-    if (v) actions.value?.close()
+    if (v) { actions.value?.close(); invalidateToolbarTargets() }
     refreshTableContext()
   },
 )
@@ -757,6 +855,21 @@ watch(() => props.sourceLinesActive, (active) => {
     </div>
     <EditorContent :editor="editor" />
     <BlockActionMenu v-if="editor && !readonly" ref="actions" :editor="editor" :host="previewRoot" :link-base="linkBase" @outline="emit('outline', $event)" />
+    <NoteFormulaDialog v-if="editingNode?.key === 'tex'" v-model="formulaVisible" editing
+                       :initial-text="editingNode.node.attrs.tex" :initial-display="editingNode.node.type.name === 'mathBlock'"
+                       @insert="saveNodeProperty" />
+    <NoteContainerDialog v-if="editingNode?.key === 'type'" v-model="propertyVisible" kind="callout" editing
+                         :initial-type="editingNode.node.attrs.type" :initial-title="editingNode.node.attrs.title"
+                         :initial-text="editingNode.node.textBetween(0, editingNode.node.content.size, '\n')"
+                         @insert="saveNodeProperty" />
+    <el-dialog modal-class="note-insert-overlay" v-if="editingNode && propertyTitles[editingNode.key]" v-model="propertyVisible" :title="propertyTitles[editingNode.key]"
+               append-to-body width="min(410px, 92vw)" destroy-on-close>
+      <el-input v-model="propertyValue" :aria-label="propertyTitles[editingNode.key]" @keydown.enter.prevent="!$event.isComposing && saveNodeProperty()" />
+      <template #footer>
+        <el-button @click="closeNodeEditor">取消</el-button>
+        <el-button type="primary" :disabled="editingNode?.key === 'title' && !propertyValue.trim()" @click="saveNodeProperty">确定</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -774,6 +887,10 @@ watch(() => props.sourceLinesActive, (active) => {
   overflow-wrap: anywhere;
   margin: 0 auto;
   padding: 24px clamp(14px, 4%, 28px);
+}
+/* Reserve just enough room for the 28px paragraph grip outside the rule. */
+.block-preview :deep(.tiptap[contenteditable="true"] .md-callout) {
+  margin-inline-start: clamp(4px, 32px - 4%, 18px);
 }
 /* 标题字号：**与 md-editor 预览共用同一组变量**（style.css 里的 --md-h1..--md-h6）。
    块编辑器是笔记页的**默认**渲染器（只有 ?editor=md 才走 md-editor），所以这套字号必须两处都有 ——
@@ -878,6 +995,7 @@ watch(() => props.sourceLinesActive, (active) => {
 
 @media (max-width: 520px) {
   .block-preview :deep(.tiptap) { padding: 16px 14px; }
+  .block-preview :deep(.tiptap[contenteditable="true"] .md-callout) { margin-inline-start: 18px; }
   .block-preview :deep(.tiptap th), .block-preview :deep(.tiptap td) { padding: 6px 8px; }
 }
 

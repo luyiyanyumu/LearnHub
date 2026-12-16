@@ -1,11 +1,15 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { Clock, DataAnalysis, Document, ArrowRight } from '@element-plus/icons-vue'
+import { newNoteDraftQuery } from '../composables/useNoteTabs.js'
+import { skin } from '../composables/useTheme'
 import { statsApi } from '../api'
 import ActivityHeatmap from '../components/ActivityHeatmap.vue'
 import StateView from '../components/StateView.vue'
 
 const router = useRouter()
+const classic = computed(() => skin.value === 'classic')
 // 初始即置为 loading，避免首帧先闪一下「空状态」再被数据顶掉
 const loading = ref(true)
 const stats = ref({
@@ -29,26 +33,10 @@ const statsError = ref('')
 const statsFailed = computed(() => Boolean(statsError.value) && !loading.value)
 
 const cards = [
-  {
-    key: 'noteTotal',
-    label: '笔记',
-    icon: 'M7 3.5h7a3 3 0 0 1 3 3V20.5H7a3 3 0 0 1-3-3v-11a3 3 0 0 1 3-3Z M10 8h4M10 11.5h4M10 15h2',
-  },
-  {
-    key: 'refTotal',
-    label: '速查卡',
-    icon: 'M13 2.5 5 10.5V21.5h14V2.5h-6Zm0 0v7h6M8.5 14h7M8.5 17h5',
-  },
-  {
-    key: 'categoryTotal',
-    label: '分类',
-    icon: 'M3.5 7.5h7v13h-7zM13.5 3.5h7v17h-7zM3.5 3.5h4M20.5 3.5h0M6 11v1.5M16.5 11v1.5M16.5 7v1',
-  },
-  {
-    key: 'tagTotal',
-    label: '标签',
-    icon: 'M11 3.5 20.5 13 13 20.5 3.5 11V3.5H11Zm-3.5 3.2a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z',
-  },
+  { key: 'noteTotal', label: '笔记', icon: 'M7 3.5h7a3 3 0 0 1 3 3V20.5H7a3 3 0 0 1-3-3v-11a3 3 0 0 1 3-3Z M10 8h4M10 11.5h4M10 15h2' },
+  { key: 'refTotal', label: '速查卡', icon: 'M13 2.5 5 10.5V21.5h14V2.5h-6Zm0 0v7h6M8.5 14h7M8.5 17h5' },
+  { key: 'categoryTotal', label: '分类', icon: 'M3.5 7.5h7v13h-7zM13.5 3.5h7v17h-7zM3.5 3.5h4M20.5 3.5h0M6 11v1.5M16.5 11v1.5M16.5 7v1' },
+  { key: 'tagTotal', label: '标签', icon: 'M11 3.5 20.5 13 13 20.5 3.5 11V3.5H11Zm-3.5 3.2a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z' },
 ]
 
 async function load() {
@@ -84,6 +72,7 @@ function changeActivityYear(year) {
 }
 
 function refreshActivity() {
+  now.value = new Date()
   loadActivity()
 }
 
@@ -93,14 +82,39 @@ function openStat(key) {
   router.push(STAT_TARGET[key])
 }
 
-/** 问候语带日期：比一句固定的口号更像「为你而做」的工具 */
-const greeting = computed(() => {
-  const now = new Date()
-  const h = now.getHours()
+const now = ref(new Date())
+const dateLabel = computed(() => {
+  const day = now.value
+  const date = `${day.getMonth() + 1} 月 ${day.getDate()} 日`
+  const week = '日一二三四五六'[day.getDay()]
+  if (!classic.value) return `${day.getFullYear()} 年 ${date} · 星期${week}`
+  const h = day.getHours()
   const greet = h < 6 ? '夜深了' : h < 12 ? '早上好' : h < 18 ? '下午好' : '晚上好'
-  const week = '日一二三四五六'.charAt(now.getDay())
-  return `${greet}。${now.getMonth() + 1} 月 ${now.getDate()} 日 · 周${week}，今天也积累一点点。`
+  return `${greet}。${date} · 周${week}，今天也积累一点点。`
 })
+
+const distribution = computed(() => {
+  const entries = stats.value.categoryStats.map(item => ({
+    ...item, count: Number(item.noteCount || 0) + Number(item.refCount || 0),
+  })).sort((a, b) => b.count - a.count)
+  const max = entries[0]?.count || 1
+  return entries.map(item => ({ ...item, width: item.count / max * 100 + '%' }))
+})
+
+function noteTime(value) {
+  if (!value) return ''
+  if (classic.value) return value.replace('T', ' ').slice(0, 16)
+  const [date, time] = value.replace('T', ' ').split(' ')
+  const today = now.value
+  const year = String(today.getFullYear())
+  const isoDay = [year, String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')].join('-')
+  if (date === isoDay && time) return '今天 ' + time.slice(0, 5)
+  return (date.startsWith(year + '-') ? date.slice(5) : date).replaceAll('-', '/')
+}
+
+function createNote() {
+  router.push({ path: '/notes/new', query: newNoteDraftQuery() })
+}
 
 onMounted(() => {
   load()
@@ -117,12 +131,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page" v-loading="loading">
-    <div class="head">
-      <div>
-        <h2 class="page-h2">总览</h2>
-        <p class="head-sub">{{ greeting }}</p>
-      </div>
+  <div class="page dashboard" v-loading="loading" aria-label="总览">
+    <header class="overview-head">
+      <h1 class="page-h2">总览</h1>
+      <span class="date">{{ dateLabel }}</span>
+    </header>
+
+    <div v-if="!statsFailed" class="stat-grid">
+      <button v-for="c in cards" :key="c.key" class="stat-card" type="button"
+        :aria-label="`查看${c.label}，共 ${stats[c.key]}`" @click="openStat(c.key)">
+        <span v-if="classic" class="stat-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path :d="c.icon" />
+          </svg>
+        </span>
+        <span class="stat-label">{{ c.label }}</span>
+        <strong class="stat-num">{{ stats[c.key] }}</strong>
+      </button>
     </div>
 
     <StateView
@@ -133,33 +158,41 @@ onBeforeUnmount(() => {
       action-label="重试"
       @action="load"
     />
-    <!-- 统计卡、最近笔记、分类分布来自同一个总览请求：要么一起有数据，要么一起失败。
-         失败时不能显示 0 或「还没有笔记」——那是把故障说成没有数据。
-         下方热力图是另一个请求，保留可见，属于局部降级。 -->
-    <div v-if="!statsFailed" class="stat-grid">
-      <el-card
-        v-for="c in cards"
-        :key="c.key"
-        shadow="never"
-        class="stat-card"
-        role="button"
-        tabindex="0"
-        :aria-label="`查看${c.label}`"
-        @click="openStat(c.key)"
-        @keydown.enter.prevent="openStat(c.key)"
-        @keydown.space.prevent="openStat(c.key)"
-      >
-        <div class="stat-icon">
-          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-            <path :d="c.icon" />
-          </svg>
+
+    <div v-if="!statsFailed" class="lower">
+      <section class="lower-card recent">
+        <div class="card-head">
+          <h2><Clock aria-hidden="true" />最近更新的笔记</h2>
+          <button type="button" class="more" @click="router.push('/notes')">查看全部<ArrowRight aria-hidden="true" /></button>
         </div>
-        <div class="stat-body">
-          <div class="stat-num">{{ stats[c.key] }}</div>
-          <div class="stat-label">{{ c.label }}</div>
+        <div v-if="stats.recentNotes.length" class="recent-list">
+          <div v-if="classic" class="recent-columns">
+            <span>标题</span><span class="category">分类</span><span>更新时间</span>
+          </div>
+          <button v-for="row in stats.recentNotes" :key="row.id" type="button" class="recent-note"
+            @click="router.push(`/notes/${row.id}`)">
+            <Document aria-hidden="true" />
+            <span class="note-title" :title="row.title">{{ row.title || '未命名笔记' }}</span>
+            <span class="category" :title="row.categoryName">{{ row.categoryName }}</span>
+            <time :datetime="row.updatedAt" :title="(row.updatedAt || '').replace('T', ' ').slice(0, 16)">{{ noteTime(row.updatedAt) }}</time>
+          </button>
         </div>
-        <div class="stat-glow"></div>
-      </el-card>
+        <StateView v-else-if="!loading" state="empty" title="还没有笔记" action-label="新建笔记" @action="createNote" />
+      </section>
+      <section class="lower-card dist">
+        <div class="card-head">
+          <h2><DataAnalysis aria-hidden="true" />分类分布</h2>
+          <span class="count-hint">笔记和速查卡</span>
+        </div>
+        <div v-if="distribution.length" class="category-list">
+          <div v-for="s in distribution" :key="s.id" class="cat-row" :title="`${s.name} · ${s.noteCount} 篇笔记，${s.refCount} 张速查卡`">
+            <span class="cat-name">{{ s.name }}</span>
+            <div class="cat-bar-wrap"><div class="cat-bar" :style="{ width: s.width }"></div></div>
+            <span class="cat-count">{{ s.count }}</span>
+          </div>
+        </div>
+        <StateView v-else-if="!loading" state="empty" title="暂无分类" />
+      </section>
     </div>
 
     <ActivityHeatmap
@@ -171,241 +204,111 @@ onBeforeUnmount(() => {
       @year-change="changeActivityYear"
       @retry="loadActivity()"
     />
-
-    <div v-if="!statsFailed" class="lower">
-      <el-card shadow="never" class="lower-card">
-        <template #header>
-          <div class="card-head">
-            <span class="card-title">最近更新的笔记</span>
-            <el-link type="primary" @click="router.push('/notes')">查看全部</el-link>
-          </div>
-        </template>
-        <el-table :data="stats.recentNotes" size="small" @row-click="(row) => router.push(`/notes/${row.id}`)" class="recent-table">
-          <el-table-column prop="title" label="标题" min-width="200" show-overflow-tooltip />
-          <el-table-column prop="categoryName" label="分类" width="110">
-            <template #default="{ row }">
-              <el-tag v-if="row.categoryName" size="small" effect="plain" class="cat-tag">{{ row.categoryName }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="updatedAt" label="更新时间" width="170">
-            <template #default="{ row }">
-              <span class="time-cell">{{ (row.updatedAt || '').replace('T', ' ').slice(0, 16) }}</span>
-            </template>
-          </el-table-column>
-          <template #empty>
-            <el-empty description="还没有笔记" :image-size="70" />
-          </template>
-        </el-table>
-      </el-card>
-
-      <el-card shadow="never" class="lower-card dist">
-        <template #header>
-          <span class="card-title">分类分布</span>
-        </template>
-        <div v-for="s in stats.categoryStats" :key="s.id" class="cat-row">
-          <span class="cat-name">{{ s.name }}</span>
-          <div class="cat-bar-wrap">
-            <div class="cat-bar" :style="{ width: Math.min(100, (s.noteCount + s.refCount) * 18) + '%' }"></div>
-          </div>
-          <span class="cat-count">{{ s.noteCount + s.refCount }}</span>
-        </div>
-        <el-empty v-if="!stats.categoryStats.length" description="暂无分类" :image-size="60" />
-      </el-card>
-    </div>
   </div>
 </template>
 
 <style scoped>
-.head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  margin-bottom: 20px;
+.dashboard {
+  max-width: 1536px;
+  margin-inline: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  font-variant-numeric: tabular-nums;
 }
-
-.head-sub {
-  margin: 5px 0 0;
-  font-size: 13px;
-  color: var(--app-text-3);
+.stat-grid, .lower-card {
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-lg);
+  background: var(--firefly-surface, var(--app-card));
+  box-shadow: var(--shadow-sm);
 }
-
+.overview-head, .card-head, .card-head h2, .more { display: flex; align-items: center; }
+.overview-head { justify-content: space-between; gap: 8px; }
+.date { font-size: 13px; color: var(--app-text-3); }
+button {
+  appearance: none;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: var(--radius);
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast), color var(--dur-fast);
+}
 .stat-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  margin-bottom: 16px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 6px;
 }
-
 .stat-card {
-  cursor: pointer;
   position: relative;
-  overflow: hidden;
-}
-
-/* 键盘焦点环走内描边，避免被 overflow:hidden 裁掉 */
-.stat-card:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--app-brand) 55%, transparent);
-  outline-offset: -2px;
-}
-
-.stat-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-md) !important;
-  border-color: color-mix(in srgb, var(--app-brand) 22%, var(--app-border));
-}
-
-.stat-card :deep(.el-card__body) {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 20px;
-  position: relative;
-  z-index: 1;
-  /* Element Plus 给卡片 body 默认设了 overflow: auto，而 .stat-glow 是刻意伸出右边缘
-     34px 的装饰圆 —— 两者相撞，每张统计卡底部就会多出一条横向滚动条（实测 scrollWidth
-     比 clientWidth 正好多 34px）。卡片根节点本来就有 overflow: hidden，这里把 body 也
-     压成 hidden：只是去掉滚动条，圆仍按卡片边界裁切，视觉完全一致。 */
-  overflow: hidden;
-}
-
-.stat-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: var(--app-brand-soft);
-  color: var(--app-brand-deep);
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
-  transition: transform var(--dur) var(--ease);
+  gap: 12px;
+  padding-block: 10px;
 }
-
-.stat-card:hover .stat-icon {
-  transform: scale(1.06);
-}
-
-.stat-num {
-  font-size: 30px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1;
-  color: var(--app-text-1);
-  font-variant-numeric: tabular-nums;
-}
-
-.stat-label {
-  font-size: 12.5px;
-  color: var(--app-text-2);
-  margin-top: 6px;
-}
-
-.stat-glow {
+.stat-card + .stat-card::before {
+  content: '';
   position: absolute;
-  right: -34px;
-  top: -34px;
-  width: 96px;
-  height: 96px;
-  border-radius: 50%;
-  /* 刻意比 --app-brand-glow 更淡：四张卡各挂一个圆，重了就像模板贴花 */
-  background: color-mix(in srgb, var(--app-brand) 7%, transparent);
-  transition: transform var(--dur-slow) var(--ease);
+  inset: 24% auto 24% 0;
+  border-left: 1px solid var(--app-border);
 }
-
-.stat-card:hover .stat-glow {
-  transform: scale(1.35);
-}
-
-.lower {
+.stat-label { color: var(--app-text-2); font-size: 14px; }
+.stat-num { font-size: 24px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+.card-head h2 svg, .recent-note svg { color: var(--app-brand); }
+.stat-card:hover, .recent-note:hover, .more:hover { background: var(--app-brand-soft); color: var(--app-brand-deep); }
+.lower { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: inherit; }
+.lower-card { padding: 18px 22px 12px; min-width: 0; }
+.card-head { min-height: 28px; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.card-head h2 { margin: 0; gap: 9px; font-weight: 650; font-size: 16px; }
+.card-head h2 svg { width: 19px; height: 19px; }
+.more { gap: 4px; padding: 5px 6px; margin-right: -6px; font-size: 13px; color: var(--app-brand); }
+.more svg { width: 13px; height: 13px; }
+.recent-list { margin-inline: -8px; }
+.recent-note {
+  width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  gap: 16px;
-}
-
-.card-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.card-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--app-text-1);
-}
-
-.recent-table {
-  cursor: pointer;
-}
-
-.cat-tag {
-  --el-tag-text-color: var(--app-text-2);
-  --el-tag-bg-color: var(--app-bg);
-  --el-tag-border-color: var(--app-border);
-}
-
-.time-cell {
-  font-size: 12.5px;
-  color: var(--app-text-3);
-  font-variant-numeric: tabular-nums;
-}
-
-.cat-row {
-  display: flex;
+  grid-template-columns: 18px minmax(0, 1fr) minmax(68px, 19%) 84px;
   align-items: center;
   gap: 10px;
-  margin-bottom: 13px;
-  font-size: 13px;
+  padding: 0 8px;
+  min-height: 43px;
 }
-
-.cat-name {
-  width: 78px;
-  flex-shrink: 0;
-  color: var(--app-text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.recent-note + .recent-note { position: relative; }
+.recent-note + .recent-note::before {
+  content: '';
+  position: absolute;
+  inset: 0 8px auto;
+  border-top: 1px solid var(--app-border-weak);
 }
-
-.cat-bar-wrap {
-  flex: 1;
-  height: 6px;
-  background: var(--app-code-bg);
-  border-radius: 99px;
-  overflow: hidden;
+.recent-note svg { width: 17px; height: 17px; }
+.note-title, .category, .cat-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.category, time, .count-hint { font-size: 12px; color: var(--app-text-3); }
+time, .cat-count { text-align: right; }
+.category-list { max-height: 258px; overflow: auto; scrollbar-width: thin; }
+.cat-row { display: grid; align-items: center; gap: 14px; grid-template-columns: minmax(0, 28%) 1fr minmax(26px, auto); min-height: 42px; font-size: 13px; }
+.cat-name { color: var(--app-text-2); }
+.cat-bar-wrap { background: var(--app-code-bg); border-radius: 4px; }
+.cat-bar { height: 7px; border-radius: inherit; background: color-mix(in srgb, var(--app-brand) 87%, var(--app-card)); }
+.cat-count { font-weight: 600; }
+@media (max-width: 1120px) {
+  .lower { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+  .recent-note { grid-template-columns: 18px minmax(0, 1fr) 82px; }
+  .category { display: none; }
 }
-
-.cat-bar {
-  height: 100%;
-  background: linear-gradient(90deg, var(--app-brand), var(--app-brand-deep));
-  border-radius: 99px;
-  transition: width 0.5s var(--ease);
-  min-width: 4px;
+@media (max-width: 860px) {
+  .lower { grid-template-columns: minmax(0, 1fr); }
 }
-
-.cat-count {
-  width: 20px;
-  flex-shrink: 0;
-  text-align: right;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--app-text-1);
-  font-variant-numeric: tabular-nums;
-}
-
-@media (max-width: 1100px) {
-  .stat-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .lower {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 480px) {
-  .stat-grid { grid-template-columns: minmax(0, 1fr); }
-  .stat-card :deep(.el-card__body) { padding: 14px; }
+@media (max-width: 680px) {
+  .dashboard { gap: 12px; }
+  .date, .stat-label { font-size: 12px; }
+  .stat-card { flex-direction: column; gap: 2px; padding-block: 5px; }
+  .stat-num { font-size: 20px; max-width: 100%; }
+  .lower-card { padding: 14px 16px 10px; }
+  .recent-note { gap: 6px; grid-template-columns: 16px minmax(0, 1fr) 72px; }
+  .card-head h2 { font-size: 15px; gap: 6px; }
 }
 </style>

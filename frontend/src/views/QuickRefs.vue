@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Clock, FullScreen, MoreFilled, Plus, Search } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
 // 正文渲染不再走 md-editor（老版预览），改用笔记页那套块编辑器（tiptap）的只读模式：
 // 代码块、提示块、折叠块、表格、任务列表…与笔记里看到的是同一套渲染与同一套样式。
@@ -213,12 +214,17 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page quickrefs-page">
-    <div class="toolbar ref-toolbar">
-      <h2 class="page-h2">速查卡</h2>
-      <span class="tip">短平快的命令 / API 签名 / 易错点随手记</span>
-      <div class="spacer"></div>
+    <header class="head">
+      <div>
+        <h2 class="page-h2">速查卡</h2>
+        <p class="head-sub">随手记录常用命令、API 用法和易错点。</p>
+      </div>
+      <el-button type="primary" :icon="Plus" @click="openAdd">新建速查卡</el-button>
+    </header>
+    <div class="toolbar ref-toolbar" role="search" aria-label="查找速查卡">
       <el-input
         v-model="query.kw"
+        :prefix-icon="Search"
         placeholder="搜索速查内容"
         aria-label="搜索速查内容"
         clearable
@@ -232,11 +238,11 @@ onBeforeUnmount(() => {
       <el-select v-model="query.categoryId" placeholder="全部分类" aria-label="按分类筛选速查卡" clearable @change="search">
         <el-option v-for="c in categories" :key="c.id" :label="'　'.repeat(c.depth) + c.name" :value="c.id" />
       </el-select>
-      <el-button v-if="query.categoryId || query.kw" @click="resetFilter">重置</el-button>
-      <el-button type="primary" @click="openAdd">＋ 新建速查卡</el-button>
+      <el-button v-if="hasFilter" text @click="resetFilter">重置</el-button>
+      <span v-if="!loadError && !loading" class="ref-count" role="status">共 {{ list.length }} 张</span>
     </div>
 
-    <div v-loading="loading">
+    <div v-loading="loading" class="ref-results" :aria-busy="loading">
       <!-- 失败态：给原因和重试，不再和「还没有速查卡」共用一句话 -->
       <StateView
         v-if="loadError && !loading"
@@ -260,25 +266,15 @@ onBeforeUnmount(() => {
           :key="r.id"
           shadow="hover"
           class="ref-card"
-          role="button"
-          tabindex="0"
-          :aria-label="'放大查看「' + r.title + '」'"
           @click="onCardClick(r, $event)"
-          @keydown.enter.prevent="openView(r)"
-          @keydown.space.prevent="openView(r)"
         >
           <div class="ref-head">
-            <span class="ref-title">{{ r.title }}</span>
+            <span class="ref-title" :title="r.title">{{ r.title }}</span>
             <!-- 卡片整体可点；这一列工具按钮要拦住冒泡，别把"删除"也变成"打开" -->
             <span class="ref-acts" @click.stop>
-              <button type="button" class="ref-icon" title="放大查看" aria-label="放大查看" @click="openView(r)">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"
-                     stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
-                </svg>
-              </button>
+              <el-button text class="ref-icon" title="放大查看" :aria-label="'放大查看「' + r.title + '」'" :icon="FullScreen" @click="openView(r)" />
               <el-dropdown trigger="click">
-                <el-button link class="more" aria-label="更多操作">⋯</el-button>
+                <el-button text class="ref-icon" :icon="MoreFilled" :aria-label="r.title + '，更多操作'" />
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item @click="openView(r)">放大查看</el-dropdown-item>
@@ -293,8 +289,8 @@ onBeforeUnmount(() => {
             <BlockPreview :content="fixHtmlQuotes(r.content || '')" readonly compact />
           </div>
           <div class="ref-foot">
-            <el-tag v-if="r.categoryName" size="small" type="info">{{ r.categoryName }}</el-tag>
-            <span class="ref-time">{{ fmtTime(r.updatedAt) }}</span>
+            <el-tag v-if="r.categoryName" size="small">{{ r.categoryName }}</el-tag>
+            <time v-if="r.updatedAt" class="ref-time" :datetime="r.updatedAt"><el-icon aria-hidden="true"><Clock /></el-icon>{{ fmtTime(r.updatedAt) }}</time>
           </div>
         </el-card>
       </div>
@@ -315,7 +311,7 @@ onBeforeUnmount(() => {
         <el-tag v-if="viewRow?.categoryName" size="small" type="info">{{ viewRow.categoryName }}</el-tag>
         <span class="ref-time">{{ fmtTime(viewRow?.updatedAt) }}</span>
       </div>
-      <div class="view-body">
+      <div class="view-body" tabindex="0" role="region" aria-label="速查卡全文">
         <BlockPreview :content="fixHtmlQuotes(viewRow?.content || '*暂无内容*')" readonly />
       </div>
       <template #footer>
@@ -328,28 +324,40 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="dialogVisible"
       :title="editingId ? '编辑速查卡' : '新建速查卡'"
-      width="640px"
+      width="min(640px, 92vw)"
       top="8vh"
       destroy-on-close
       append-to-body
     >
       <div class="dlg-form">
         <div class="dlg-row">
-          <el-input v-model="form.title" placeholder="标题，如：Docker 常用命令" maxlength="200" />
-          <el-select v-model="form.categoryId" placeholder="选择分类（可选）" clearable style="width: 150px">
-            <el-option v-for="c in categories" :key="c.id" :label="c.name" :value="c.id" />
-          </el-select>
+          <div>
+            <label for="quickref-title">标题</label>
+            <el-input id="quickref-title" v-model="form.title" placeholder="如 Docker 常用命令" maxlength="200" />
+          </div>
+          <div>
+            <label for="quickref-category">分类（可选）</label>
+            <el-select id="quickref-category" v-model="form.categoryId" placeholder="选择分类" clearable>
+              <el-option v-for="c in categories" :key="c.id" :label="c.name" :value="c.id" />
+            </el-select>
+          </div>
         </div>
-        <!-- 实时预览：与卡片/笔记同一套只读渲染器，看到的排版就是要存的排版 -->
-        <div class="dlg-preview">
-          <BlockPreview :content="fixHtmlQuotes(form.content || '*暂无内容*')" readonly compact />
+        <div>
+          <label for="quickref-content">速查内容</label>
+          <el-input
+            id="quickref-content"
+            v-model="form.content"
+            type="textarea"
+            :rows="6"
+            placeholder="支持 Markdown 表格、代码块和列表"
+          />
         </div>
-        <el-input
-          v-model="form.content"
-          type="textarea"
-          :rows="6"
-          placeholder="速查内容，支持 Markdown：表格、代码块、要点列表…"
-        />
+        <div>
+          <span class="preview-label">实时预览</span>
+          <div class="dlg-preview" tabindex="0" role="region" aria-label="实时预览">
+            <BlockPreview :content="fixHtmlQuotes(form.content || '*暂无内容*')" readonly compact />
+          </div>
+        </div>
       </div>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
@@ -360,44 +368,53 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.quickrefs-page { min-width: 0; }
+.ref-toolbar {
+  padding: 12px var(--space-md);
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-lg);
+  background: var(--app-card);
+}
 .ref-toolbar > * { max-width: 100%; }
-.ref-toolbar .tip { flex: 1 1 240px; }
-.ref-toolbar .spacer { display: none; }
-.ref-toolbar > .el-input { flex: 0 1 var(--control-search-w); width: var(--control-search-w); min-width: 0; }
-.ref-toolbar > .el-select,
-.ref-toolbar > .el-button { width: var(--control-w); min-width: 0; }
-.ref-toolbar :deep(.el-select__wrapper) { min-height: var(--control-h); }
-.ref-toolbar :deep(.el-button) { height: var(--control-h); }
-.ref-toolbar :deep(.el-button + .el-button) { margin-left: 0; }
-.tip {
-  font-size: 12px;
-  color: var(--app-text-3);
+.ref-toolbar > .el-input { flex: 0 1 var(--control-search-w); }
+.ref-toolbar > .el-select { flex: 0 1 160px; }
+.ref-count {
+  margin-inline-start: auto;
+  font-size: var(--font-code);
+  font-variant-numeric: tabular-nums;
+  color: var(--app-text-2);
+}
+.ref-results { min-height: 180px; }
+.ref-results :deep(.state-view) {
+  background: var(--app-card);
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-lg);
+  padding-block: var(--space-2xl);
 }
 
 .ref-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
-  gap: 14px;
+  gap: var(--space-md);
 }
 
 .ref-card {
   min-width: 0;
+  border-radius: var(--radius-lg);
   cursor: pointer;
-  transition: box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 
-.ref-card:hover {
-  transform: translateY(-1px);
+.ref-card:hover, .ref-card:focus-within {
+  border-color: color-mix(in srgb, var(--app-brand) 50%, var(--app-border));
 }
 
-.ref-card:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--app-brand) 55%, transparent);
-  outline-offset: 2px;
+.ref-icon.el-button:focus-visible {
+  outline: 2px solid var(--app-brand);
+  outline-offset: 1px;
 }
 
 .ref-card :deep(.el-card__body) {
-  padding: 14px 16px;
+  padding: 12px var(--space-md);
+  height: 100%;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -411,7 +428,8 @@ onBeforeUnmount(() => {
 }
 
 .ref-title {
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 650;
   color: var(--app-text-1);
   min-width: 0;
   overflow: hidden;
@@ -426,36 +444,17 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
-/* 放大按钮平时淡出，悬停卡片才显形（不抢标题的视线） */
-.ref-icon {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
+.ref-icon.el-button {
+  width: var(--control-h-inline);
+  height: var(--control-h-inline);
+  font-size: 16px;
   padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
   color: var(--app-text-3);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity var(--dur-fast) ease, color var(--dur-fast) ease, background var(--dur-fast) ease;
-}
-
-.ref-card:hover .ref-icon,
-.ref-icon:focus-visible {
-  opacity: 1;
 }
 
 .ref-icon:hover {
   color: var(--app-brand-deep);
   background: var(--app-brand-soft);
-}
-
-.more {
-  font-size: 16px;
-  letter-spacing: 2px;
-  color: var(--app-text-3);
 }
 
 /* 卡片正文：按需裁切，**不嵌滚动条**（嵌套滚动条是"乱"的主要来源），
@@ -469,8 +468,6 @@ onBeforeUnmount(() => {
   min-height: 172px;
   max-height: 172px;
   overflow: hidden;
-  border-top: 1px dashed var(--app-border);
-  padding-top: 8px;
 }
 
 .ref-body.is-clipped::after {
@@ -489,6 +486,9 @@ onBeforeUnmount(() => {
 
 .ref-foot {
   display: flex;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--app-border-weak);
   flex-wrap: wrap;
   gap: 6px 12px;
   align-items: center;
@@ -496,15 +496,22 @@ onBeforeUnmount(() => {
 }
 
 .ref-time {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--font-caption);
   color: var(--app-text-3);
 }
-.ref-foot :deep(.el-tag) { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
-.ref-foot :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+:is(.ref-foot, .view-meta) :deep(.el-tag) { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
+:is(.ref-foot, .view-meta) :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 
 /* ---- 放大预览 ---- */
+:global(.ref-view-dialog .el-dialog__title) { overflow-wrap: anywhere; }
 .view-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
@@ -519,7 +526,13 @@ onBeforeUnmount(() => {
 .dlg-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--space-md);
+}
+.dlg-form label, .preview-label {
+  display: block;
+  margin-bottom: var(--space-sm);
+  font-size: 13px;
+  color: var(--app-text-2);
 }
 
 .dlg-row {
@@ -527,15 +540,22 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 10px;
 }
-.dlg-row > .el-input { flex: 1 1 240px; min-width: 0; }
-.dlg-row > .el-select { flex: 1 1 150px; min-width: 0; max-width: 100%; }
+.dlg-row > div:first-child { flex: 2 1 240px; min-width: 0; }
+.dlg-row > div:last-child { flex: 1 1 150px; min-width: 0; }
 
 .dlg-preview {
   border: 1px solid var(--app-border);
-  border-radius: 6px;
+  border-radius: var(--radius);
   padding: 6px 10px;
   max-height: 200px;
   overflow: auto;
   background: var(--app-bg);
+}
+@media (max-width: 660px) {
+  .ref-toolbar { padding: 12px; }
+  .ref-toolbar > .el-input { flex-basis: 100%; }
+  .ref-toolbar > .el-select { flex: 1 1 112px; }
+  .ref-toolbar > .el-button { padding-inline: 6px; }
+  .ref-grid { gap: 12px; }
 }
 </style>

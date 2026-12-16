@@ -16,6 +16,7 @@ import * as extractedMath from '../utils/extractedMath.js'
 import * as extractionTasks from '../utils/extractionTasks.js'
 import * as readerMarkdownSections from './readerMarkdownSections.js'
 import * as readerMarkdownProgress from './readerMarkdownProgress.js'
+import * as readerOutline from './useReaderOutline.js'
 import * as originalReadingProgress from '../utils/originalReadingProgress.js'
 
 const source = readFileSync(new URL('./FileLibrary.vue', import.meta.url), 'utf8')
@@ -69,6 +70,8 @@ async function harness(initialQuery = {}, options = {}) {
     '../utils/extractedMarkdown.js': extractedMarkdown, '../utils/extractionTasks.js': extractionTasks,
     './readerMarkdownSections.js': readerMarkdownSections,
     './readerMarkdownProgress.js': readerMarkdownProgress,
+    './useReaderOutline.js': readerOutline,
+    '../utils/readerPdf.js': {},
     '../utils/originalReadingProgress.js': originalReadingProgress,
     '../api': {
       saveBlob(blob, name) { downloadCalls.push({ blob, name }) }, categoryApi: { tree: async () => [] }, folderApi: { list: async () => directory },
@@ -86,7 +89,7 @@ async function harness(initialQuery = {}, options = {}) {
         async resetScanResults(id, resetRevision) { writes.push({ action: 'resetScanResults', id, resetRevision }); return options.resetScanResults?.(id, resetRevision) },
         async extractionCaps() { return { configured: false, available: !!options.basicOcrAvailable, message: '合成环境未启用 OCR', structure: options.structureCapability, multimodal: options.multimodalCapability, deepseekOcr: options.deepSeekOcrCapability, cloudFormulaReview: options.cloudFormulaCapability } },
         async layout(id) { layoutCalls.push(id); return layoutLoader ? layoutLoader(id) : { status: 'ok', pages: [] } },
-        async markdown(id, version) { markdownCalls.push(id); markdownVersionCalls.push({ id, version }); return markdownLoader ? markdownLoader(id, version) : { status: 'ok', format: 'markdown', markdown: '# 合成保存正文', indexedMarkdown: '# 合成保存正文', sourceSha256: 'a'.repeat(64), assets: [] } },
+        async markdown(id, version, signal) { markdownCalls.push(id); markdownVersionCalls.push({ id, version }); return markdownLoader ? markdownLoader(id, version, signal) : { status: 'ok', format: 'markdown', markdown: '# 合成保存正文', indexedMarkdown: '# 合成保存正文', sourceSha256: 'a'.repeat(64), assets: [] } },
         async downloadMarkdown(id, bundle, selection) { writes.push({ action: 'downloadMarkdown', id, bundle, selection }); return options.downloadMarkdown ? options.downloadMarkdown(id, bundle, selection) : { data: new Blob(['synthetic markdown']) } },
         async publishScan(id, data) { writes.push({ action: 'publishScan', id, data }); return options.publishScan?.(id, data) },
         async retainPublishedFormula(id, data) { writes.push({ action: 'retainPublishedFormula', id, data }); return options.retainPublishedFormula?.(id, data) },
@@ -1253,10 +1256,16 @@ test('rapid version switches discard old Markdown and layout even for an identic
   const h = await harness()
   const old = deferred()
   try {
-    h.setMarkdownLoader((_, version) => version === 'latest' ? old.promise : Promise.resolve(versionedMarkdown('published')))
+    let oldSignal
+    h.setMarkdownLoader((_, version, signal) => {
+      if (version === 'published') return Promise.resolve(versionedMarkdown('published'))
+      oldSignal = signal
+      return old.promise
+    })
     await h.state.openReader({ id: 41, ext: 'pdf' })
     const pending = h.state.ensureMarkdown()
     await h.state.selectMarkdownVersion('published')
+    assert.equal(oldSignal.aborted, true)
     old.resolve(versionedMarkdown())
     await pending
     assert.equal(h.state.readerMarkdown.selectedVersion, 'published')
@@ -1280,7 +1289,7 @@ test('structured Markdown restores the final visible position by file, version a
     const body = (largeFirstPage = false) => pages.map(({ page }) =>
       `<a id="source-page-${page}"></a>\n\n###### 原件第 ${page} 页\n\n${page === 1 && largeFirstPage ? '合'.repeat(31000) : '合成正文'}`).join('\n\n')
     let published = versionedMarkdown('published', { markdown: body(), pages, report: { totalPages: 18 } })
-    const candidate = versionedMarkdown('candidate', { markdown: body(), pages, report: { totalPages: 18 } })
+    const candidate = { ...readyForPublication(), markdown: body(), pages, report: { totalPages: 18 } }
     const row = { id: 41, ext: 'pdf' }
     h.setMarkdownLoader(async (_, version) => version === 'candidate' ? candidate : published)
     const openPreview = async (file = row) => {
@@ -1338,6 +1347,12 @@ test('structured Markdown restores the final visible position by file, version a
     published = { ...published, sourceSha256: 'e'.repeat(64) }
     await openPreview()
     assert.equal(h.state.initialMarkdownPosition, null)
+
+    await h.state.selectMarkdownVersion('candidate')
+    capture(hiddenPosition)
+    published = { ...candidate, selectedVersion: 'published', retrievalReview: { required: false } }
+    await h.state.publishReviewedScan()
+    assert.deepEqual(h.state.initialMarkdownPosition, hiddenPosition)
   } finally {
     await h.close()
     if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage)
@@ -1741,11 +1756,15 @@ test('a published accepted formula can redraw from its Markdown block and reopen
   } finally { await h.close() }
 })
 
+function readyForPublication() {
+  return versionedMarkdown('candidate', { retrievalReview: { required: true, canPublish: true, excludedOtherCount: 3,
+    blockers: [], candidateSourceRevision: 'a'.repeat(64), candidateArtifactRevision: 'b'.repeat(64) } })
+}
+
 test('retrieval publication requires its separate confirmation and rejects version changes during review', async () => {
   const confirm = deferred()
   const h = await harness({ }, { confirm: () => confirm.promise })
-  const ready = versionedMarkdown('candidate', { retrievalReview: { required: true, canPublish: true, excludedOtherCount: 3,
-    blockers: [], candidateSourceRevision: 'a'.repeat(64), candidateArtifactRevision: 'b'.repeat(64) } })
+  const ready = readyForPublication()
   try {
     h.setMarkdownLoader(async (_, version) => version === 'published' ? versionedMarkdown('published') : ready)
     await h.state.openReader({ id: 41, ext: 'pdf' })
@@ -1762,6 +1781,123 @@ test('retrieval publication requires its separate confirmation and rejects versi
     await h.state.publishReviewedScan()
     assert.deepEqual(h.writes.filter(call => call.action === 'publishScan'), [{ action: 'publishScan', id: 41,
       data: { sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64) } }])
+    h.state.switchReaderTab('text')
+    await flush()
+    assert.equal(h.state.readerMarkdown.selectedVersion, 'published')
+    await h.state.selectMarkdownVersion('latest')
+    assert.equal(h.state.readerMarkdown, ready)
+  } finally { await h.close() }
+})
+
+for (const mode of ['preview', 'blocks']) {
+  test(`publishing from a pinned report opens the published Markdown in ${mode} without rereading the removed draft`, async () => {
+    const draft = readyForPublication()
+    const published = versionedMarkdown('published', { candidateAvailable: false, retrievalReview: { required: false } })
+    let saved = false
+    const h = await harness({}, { publishScan: () => {
+      saved = true
+      return { id: 41, extraction: published, readPage: 1 }
+    } })
+    try {
+      h.setExtractionLoader(() => saved ? published : { ...published, pendingUpgrade: true, scanCandidate: draft })
+      h.setMarkdownLoader((_, version) => {
+        if (!saved) return draft
+        if (version !== 'published') throw new Error('合成候选稿已经失效')
+        return published
+      })
+      await h.state.openReader({ id: 41, ext: 'pdf', readPage: 2, pendingUpgrade: true, scanProgress: draft }, null, 'extraction')
+      await flush()
+      await h.state.openReviewMarkdown(h.state.extractionRows[0])
+      assert.equal(h.state.markdownVersion, 'candidate')
+      h.state.markdownMode = mode
+      await flush()
+      await h.state.publishReviewedScan()
+      assert.deepEqual(h.markdownVersionCalls.map(call => call.version), ['candidate', 'published'])
+      assert.equal(h.state.markdownError, '')
+      assert.equal(h.state.markdownVersion, 'published')
+      assert.equal(h.state.readerMarkdown, published)
+      assert.equal(h.state.markdownMode, mode)
+      assert.equal(h.state.readerLayout.pages[0].blocks[0].text, published.markdown)
+      assert.equal(h.state.readerPendingScan, null)
+      assert.equal(h.state.readerCoverage.partial, false)
+      assert.equal(h.state.reader.readPage, 2)
+      assert.equal(h.state.canPublishSelectedScan, false)
+      h.state.switchReaderTab('extraction')
+      await flush()
+      assert.equal(h.state.reviewVersion, 'published')
+      assert.equal(h.state.reportExtraction, published)
+    } finally { await h.close() }
+  })
+}
+
+test('a failed publication keeps the draft and a late success cannot replace another reader', async () => {
+  const pending = deferred()
+  let calls = 0
+  const h = await harness({}, { publishScan: () => {
+    if (++calls === 1) throw new Error('合成发布失败')
+    return pending.promise
+  } })
+  try {
+    const draft = readyForPublication(), other = versionedMarkdown('candidate', { artifactRevision: 'e'.repeat(64) })
+    h.setMarkdownLoader(id => id === 41 ? draft : other)
+    await h.state.openReader({ id: 41, ext: 'pdf' })
+    await h.state.selectMarkdownVersion('candidate')
+    await h.state.publishReviewedScan()
+    assert.equal(h.state.publicationError, '合成发布失败')
+    assert.equal(h.state.markdownVersion, 'candidate')
+    assert.equal(h.state.readerMarkdown, draft)
+    const saving = h.state.publishReviewedScan()
+    await flush()
+    await h.state.openReader({ id: 42, ext: 'pdf' }, null, 'text')
+    pending.resolve({ id: 41 })
+    await saving
+    assert.equal(h.state.reader.id, 42)
+    assert.equal(h.state.readerMarkdown, other)
+    assert.equal(h.state.markdownVersion, 'latest')
+    assert.equal(h.state.publicationError, '')
+    assert.deepEqual(h.markdownVersionCalls, [{ id: 41, version: 'candidate' }, { id: 42, version: 'latest' }])
+  } finally { await h.close() }
+})
+
+test('a retired candidate retries latest only once for ordinary reading, never for a pinned review target', async () => {
+  const h = await harness()
+  const draft = readyForPublication(), published = versionedMarkdown('published')
+  const conflict = Object.assign(new Error('新扫描版本已变化或已入库，请重新加载 Markdown'), { response: { status: 409 } })
+  try {
+    h.setExtractionLoader(() => ({ ...published, pendingUpgrade: true, scanCandidate: draft }))
+    h.setMarkdownLoader((_, version) => {
+      if (version === 'candidate') throw conflict
+      return published
+    })
+    await h.state.openReader({ id: 41, ext: 'pdf' }, null, 'extraction')
+    await flush()
+    await h.state.openReviewMarkdown(h.state.extractionRows[0])
+    assert.equal(h.state.readerTab, 'extraction')
+    assert.match(h.messages.at(-1), /重新加载报告/)
+    assert.deepEqual(h.markdownVersionCalls.map(call => call.version), ['candidate'])
+    await h.state.selectMarkdownVersion('candidate')
+    assert.equal(h.state.markdownVersion, 'latest')
+    assert.equal(h.state.readerMarkdown, published)
+    assert.equal(h.state.markdownError, '')
+    h.setMarkdownLoader(() => { throw conflict })
+    await h.state.selectMarkdownVersion('candidate')
+    assert.equal(h.state.markdownError, conflict.message)
+    assert.equal(h.state.markdownLoading, false)
+    assert.deepEqual(h.markdownVersionCalls.map(call => call.version), ['candidate', 'candidate', 'latest', 'candidate', 'latest'])
+
+    const old = deferred()
+    h.setMarkdownLoader(async (_, version) => {
+      if (version === 'candidate') { await old.promise; throw conflict }
+      return published
+    })
+    const expired = h.state.selectMarkdownVersion('candidate')
+    await h.state.selectMarkdownVersion('published')
+    old.resolve()
+    await expired
+    assert.equal(h.state.markdownVersion, 'published')
+    assert.equal(h.state.readerMarkdown, published)
+    assert.equal(h.markdownVersionCalls.at(-1).version, 'published')
+    assert.deepEqual(h.writes, [])
   } finally { await h.close() }
 })
 
@@ -2720,8 +2856,10 @@ test('cloud formula review starts from the wanted revision and leaves unmatched 
     assert.equal(h.state.batchResults.get('2:different').error, '公式存在差异，请对照原图。')
     assert.equal(h.state.batchResults.get('2:paragraph').preview.content, '先前的合成识别草稿')
     assert.equal(h.writes.length, 1)
-    assert.match(source, /aria-describedby="file-cloud-formula-review-hint"/)
-    assert.match(source, /原文裁图和现有 LaTeX 发给/)
+    assert.match(source, /:aria-describedby="'file-cloud-formula-review-hint-' [+] reader[.]id"/)
+    assert.match(source, /原文裁图和现有 LaTeX 发给 {{ cloudFormulaTarget }}。{{ cloudFormulaReviewHelp }}/)
+    assert.match(h.state.cloudFormulaReviewHelp, /一致时自动确认.*复杂公式.*渲染图.*最多重试 2 次.*费用.*由你确认/)
+    assert.match(source, /batchMethod === 'vision' && filteredRecognizableRows\.some\(row => row\.type === 'formula'\).*原文裁图、LaTeX 和渲染图.*同一模型.*最多重试 2 次.*费用/)
   } finally { await h.close() }
 })
 
@@ -2757,6 +2895,7 @@ test('unconfigured cloud formula review remains disabled even with a reviewable 
     await flush()
     assert.equal(h.state.cloudFormulaEligibleCount, 1)
     assert.equal(h.state.canStartCloudFormulaReview, false)
+    assert.match(h.state.automaticFormulaReviewHelp, /配置.*云端模型后.*复杂公式.*渲染图.*最多重试 2 次.*费用/)
     await h.state.controlBatchRecognition('cloud-formula-review')
     assert.deepEqual(h.writes, [])
   } finally { await h.close() }
@@ -2790,7 +2929,7 @@ test('automatic cloud formula review for a new scan tracks the exact candidate e
     h.state.switchReaderTab('extraction')
     await flush()
     assert.equal(h.state.reviewVersion, 'published')
-    assert.match(h.state.automaticFormulaReviewHelp, /扫描完成后.*原文裁图和现有 LaTeX 发给 合成云端 \/ 合成视觉模型.*自动核对一次/)
+    assert.match(h.state.automaticFormulaReviewHelp, /扫描完成后.*原文裁图和现有 LaTeX 发给 合成云端 \/ 合成视觉模型.*自动核对.*复杂公式.*渲染图.*最多重试 2 次.*费用.*由你确认/)
     await h.state.processReaderStructure()
     report = { ...published, pendingUpgrade: true, scanCandidate: candidate }
     pendingScan.resolve({ id: 'structure-job-1', status: 'partial', pendingUpgrade: true, formulaReview: { ...formulaReview, status: 'queued' } })

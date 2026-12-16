@@ -61,10 +61,18 @@ public class RetrievalContextService {
 
         public String text() { return String.join(SEPARATOR, blocks); }
 
+        /** The search tool returns source passages as structured items and supplies the other blocks alongside them. */
+        public List<String> supplementalBlocks() {
+            return blocks.stream().filter(block -> !block.startsWith(PASSAGE_HEADER)).toList();
+        }
+
+        public static boolean isGroundingBlock(String block) {
+            return !block.startsWith("【Wiki 生成导览】") && !block.equals(DATA_NOTICE);
+        }
+
         /** Generated wiki navigation never supplies authoritative grounding evidence. */
         public String groundingText() {
-            List<String> evidence = blocks.stream().filter(block -> !block.startsWith("【Wiki 生成导览】")
-                    && !block.equals(DATA_NOTICE)).toList();
+            List<String> evidence = blocks.stream().filter(Context::isGroundingBlock).toList();
             return evidence.isEmpty() ? "" : String.join(SEPARATOR, evidence);
         }
 
@@ -428,15 +436,20 @@ public class RetrievalContextService {
                 out.append("\n同小节窗口：").append(value(passage.heading()));
         }
         out.append("\n渠道：").append(String.join(" / ", hit.channels()));
-        if (!hit.sourceLocations().isEmpty()) out.append("\n原文页码：")
-                .append(hit.sourceLocations().stream().map(location -> String.valueOf(location.page())).distinct()
-                        .collect(java.util.stream.Collectors.joining("、")));
-        if (hit.sourceLocations().stream().anyMatch(location -> "vision".equals(location.method())))
-            out.append(VISION_SOURCE_NOTICE);
+        out.append(sourceLocationNote(hit));
         if (!hit.graphRelations().isEmpty()) {
             out.append("\n图谱关联路径：").append(String.join("；", hit.graphRelations()));
         }
         return out.append("\n原文片段：\n").append(passage.body()).append("\n\n").toString();
+    }
+
+    /** Model-facing provenance; the reading UI receives full coordinates in the source metadata. */
+    public static String sourceLocationNote(RetrievalHit hit) {
+        if (hit.sourceLocations().isEmpty()) return "";
+        String pages = hit.sourceLocations().stream().map(location -> String.valueOf(location.page())).distinct()
+                .collect(java.util.stream.Collectors.joining("、"));
+        boolean vision = hit.sourceLocations().stream().anyMatch(location -> "vision".equals(location.method()));
+        return "\n原文页码：" + pages + (vision ? VISION_SOURCE_NOTICE : "");
     }
 
     private record WikiBlock(String text, List<Map<String, Object>> metadata) {}

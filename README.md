@@ -4,7 +4,7 @@ LearnHub 是一个可自托管的学习与知识工作台，将笔记、速查�
 
 ![License](https://img.shields.io/badge/license-PolyForm_NC_1.0.0-orange)
 
-当前版本为 [LearnHub 0.1.10](docs/release-notes/0.1.10.md)，Windows 用户也可使用 [Windows 启动器 1.1.0](launcher/README.md)。
+当前版本为 [LearnHub 0.1.11](docs/release-notes/0.1.11.md)，Windows 用户也可使用 [Windows 启动器 1.1.0](launcher/README.md)。
 
 [界面预览](#界面预览) · [快速安装](#快速安装) · [配置模型](#配置模型) · [源码部署](#从源码部署) · [开发环境](#开发环境) · [更多文档](#更多文档)
 

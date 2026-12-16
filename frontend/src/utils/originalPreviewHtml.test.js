@@ -132,6 +132,21 @@ test('Markdown retains code, tables, heading anchors and rendered inline/block m
   assert.equal(root.querySelectorAll('script, img').length, 0)
 })
 
+test('original Markdown keeps callout headings as plain accessible labels without arbitrary attributes', () => {
+  const source = ':::warning 检查 "引号" 与 <标签>\n示例文字\n:::\n\n:::info\n说明内容\n:::'
+  const view = parse(renderOriginalPreview({ format: 'markdown', source }, document()).html)
+  const callout = view.querySelector('.md-callout-warning')
+  assert.equal(callout.getAttribute('aria-label'), '检查 "引号" 与 <标签>')
+  assert.equal(callout.getAttribute('role'), 'note')
+  assert.equal(callout.textContent.trim(), '示例文字')
+  assert.equal(view.querySelector('.md-callout-info').getAttribute('aria-label'), '说明')
+  const unsafe = sanitizeOriginalHtml('<div class="md-callout md-callout-tip" role="alert" aria-label="fake" onclick="run()">正文</div>', document())
+  const clean = parse(unsafe.html).querySelector('.md-callout')
+  assert.equal(clean.getAttribute('role'), 'note')
+  assert.equal(clean.getAttribute('aria-label'), '提示')
+  assert.equal(clean.hasAttribute('onclick'), false)
+})
+
 test('invalid and untrusted math retain readable source without remote resources', () => {
   const result = renderOriginalPreview({ format: 'markdown', source: '$\\invalidcommand{x}$\n\n$$\\includegraphics{https://evil.test/pixel}$$\n\n$\\href{javascript:alert(1)}{go}$' }, document())
   const root = parse(result.html)

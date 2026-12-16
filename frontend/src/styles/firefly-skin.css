@@ -248,7 +248,6 @@ html.dark[data-skin="firefly"] .el-tag--primary.el-tag--dark {
 html.dark[data-skin="firefly"] .el-tag--primary .el-tag__close:hover,
 html.dark[data-skin="firefly"] .el-pagination.is-background .el-pager li.is-active,
 html.dark[data-skin="firefly"] .el-switch.is-checked .el-switch__inner-wrapper,
-html.dark[data-skin="firefly"] .activity-years button.active,
 html.dark[data-skin="firefly"] .agent-root :is(.fab, .head-avatar, .avatar.av-ai, .bubble.user, .send-btn),
 html.dark[data-skin="firefly"] .agent-root .act-btn.primary {
   color: var(--firefly-on-mint);

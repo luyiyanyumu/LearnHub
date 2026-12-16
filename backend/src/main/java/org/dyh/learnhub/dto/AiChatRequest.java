@@ -1,6 +1,11 @@
 package org.dyh.learnhub.dto;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import lombok.Data;
 
 import java.util.ArrayList;
@@ -18,8 +23,19 @@ import java.util.List;
 @Data
 public class AiChatRequest {
 
-    @NotBlank(message = "消息不能为空")
     private String message;
+
+    @JsonSetter(nulls = Nulls.AS_EMPTY)
+    @Size(max = 4, message = "每次最多发送 4 个附件")
+    private List<@Valid @NotNull AiChatAttachment> attachments = new ArrayList<>();
+
+    @NotBlank(message = "请输入消息或添加附件")
+    public String getMessage() {
+        if ((message == null || message.isBlank()) && attachments != null && !attachments.isEmpty()) {
+            return "请分析所附图片或文件。";
+        }
+        return message;
+    }
 
     /**
      * 本会话使用的模型档案 id（可空 = 跟随任务分工表）。

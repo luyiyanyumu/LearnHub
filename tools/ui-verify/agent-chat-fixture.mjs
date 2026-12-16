@@ -159,6 +159,7 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import '/src/style.css'
 import AgentSessions from '/src/views/AgentSessions.vue'
 import AgentPanel from '/src/components/AgentPanel.vue'
+import { agentWorkspaceActive, agentWorkspaceHost } from '/src/composables/useAgentWorkspace.js'
 import { initTheme, setThemeMode } from '/src/composables/useTheme.js'
 const options = new URL(location.href).searchParams
 const saved = localStorage.getItem('lh-agent-session')
@@ -177,7 +178,8 @@ const Host = { setup() {
       h('button', { onClick: toggle }, dark.value ? '切换浅色' : '切换深色'),
       h('a', { href: '?mode=' + (options.get('mode') === 'drawer' ? 'embedded' : 'drawer') }, options.get('mode') === 'drawer' ? '嵌入模式' : '抽屉模式'),
     ]),
-    options.get('mode') === 'drawer' ? h(AgentPanel) : h(AgentSessions),
+    options.get('mode') === 'drawer' ? null : h(AgentSessions),
+    h(AgentPanel, { workspaceHost: agentWorkspaceActive.value ? agentWorkspaceHost.value : null }),
   ]))
 } }
 const style = document.createElement('style')

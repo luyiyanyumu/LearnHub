@@ -15,6 +15,8 @@ import 'element-plus/es/components/message-box/style/css'
 // -------- 以上是 Element Plus；下面才是本项目自己的样式与代码 --------
 import { createApp } from 'vue'
 import './style.css'
+import './styles/classic-skin.css'
+import './styles/mono-skin.css'
 import './styles/firefly-skin.css'
 import App from './App.vue'
 import router from './router'

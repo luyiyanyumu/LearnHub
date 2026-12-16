@@ -152,7 +152,9 @@ final class AgentLoopContext {
     }
 
     private static boolean isProtected(JsonNode node, int index, int currentAt) {
-        return index == currentAt || "system".equals(node.path("role").asText());
+        return index == currentAt || "system".equals(node.path("role").asText())
+                || (index == currentAt - 1 && "user".equals(node.path("role").asText())
+                    && node.path("content").asText("").startsWith(ChatAttachmentEvidence.CURRENT));
     }
 
     private static List<Object> copy(List<Object> messages, ObjectMapper json) {

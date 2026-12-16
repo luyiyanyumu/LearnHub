@@ -1,10 +1,12 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { hexToRgb, parseColor, rgbToCss, rgbToHex } from '../utils/richFormat'
+import { parseColor, rgbToCss, rgbToHex } from '../utils/richFormat'
 
 const props = defineProps({
   /** 预设色板 */
   palette: { type: Array, default: () => [] },
+  recent: { type: Array, default: () => [] },
+  current: { type: String, default: '' },
   /** 打开时的初始色（hex 或 rgb 字符串） */
   initial: { type: String, default: '#f5222d' },
   /** 标题（如「文字颜色」「背景颜色」） */
@@ -12,7 +14,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['pick'])
 
-const rgb = ref(hexToRgb(props.initial) || { r: 245, g: 34, b: 45 })
+const rgb = ref(parseColor(props.initial) || { r: 245, g: 34, b: 45 })
 
 watch(
   () => props.initial,
@@ -22,13 +24,15 @@ watch(
   },
 )
 
-const hex = computed({
-  get: () => rgbToHex(rgb.value.r, rgb.value.g, rgb.value.b),
-  set: (v) => {
-    const c = parseColor(v)
-    if (c) rgb.value = c
-  },
-})
+const hex = computed(() => rgbToHex(rgb.value.r, rgb.value.g, rgb.value.b))
+const input = ref(hex.value)
+watch(hex, value => { input.value = value })
+function commitHex() {
+  const color = parseColor(input.value)
+  if (!color) { input.value = hex.value; return }
+  rgb.value = color
+  applyCustom()
+}
 
 const css = computed(() => rgbToCss(rgb.value.r, rgb.value.g, rgb.value.b))
 
@@ -38,8 +42,8 @@ const css = computed(() => rgbToCss(rgb.value.r, rgb.value.g, rgb.value.b))
  */
 function isActive(color) {
   const c = parseColor(color)
-  if (!c) return false
-  return c.r === rgb.value.r && c.g === rgb.value.g && c.b === rgb.value.b
+  const selected = parseColor(props.current)
+  return !!(c && selected && c.r === selected.r && c.g === selected.g && c.b === selected.b)
 }
 
 /** 预设色：直接应用 */
@@ -72,6 +76,12 @@ function onNative(e) {
       </span>
     </div>
 
+    <div v-if="recent.length" class="swatches" aria-label="最近使用">
+      <small>最近</small>
+      <button v-for="c in recent" :key="c" type="button" class="sw"
+              :style="{ background: c }" :title="c" :aria-label="'最近使用 ' + c"
+              :aria-pressed="isActive(c)" @mousedown.prevent @click="pickPreset(c)" />
+    </div>
     <div class="swatches">
       <button
         v-for="c in palette"
@@ -80,9 +90,12 @@ function onNative(e) {
         :class="{ on: isActive(c) }"
         :style="{ background: c }"
         :title="c"
+        :aria-label="c"
+        :aria-pressed="isActive(c)"
         type="button"
+        @mousedown.prevent
         @click="pickPreset(c)"
-      />
+      >{{ isActive(c) ? '✓' : '' }}</button>
     </div>
 
     <!-- 自定义：三条刻度并排，数值右对齐等宽（原实现里数值离滑块太远） -->
@@ -106,12 +119,12 @@ function onNative(e) {
 
     <!-- 底部：hex 输入 + 系统取色器（原生 color 输入藏在图标按钮下，不再裸露一个红方块） -->
     <div class="cp-foot">
-      <el-input v-model="hex" size="small" class="cp-input" placeholder="#ff0000" @change="applyCustom" />
+      <el-input v-model="input" size="small" class="cp-input" aria-label="十六进制色值" placeholder="#ff0000" @change="commitHex" />
       <label class="cp-native" :title="`系统取色器 · ${css}`">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M15.5 3.5a2.1 2.1 0 0 1 3 3L17 8l-1-1-1.5 1.5 3 3L15 14l-3-3-5.5 5.5a2 2 0 0 1-.6.4L3 18l1.1-2.9c.1-.2.2-.4.4-.6L10 9 7 6l2.5-2.5 3 3L14 5l-1-1 2.5-.5Z" />
         </svg>
-        <input type="color" :value="hex" title="系统取色器" @input="onNative" />
+        <input type="color" :value="hex" title="系统取色器" @change="onNative" />
       </label>
     </div>
 
@@ -171,6 +184,8 @@ function onNative(e) {
 }
 
 .sw {
+  color: #fff;
+  text-shadow: 0 1px 3px #000, 0 0 1px #000;
   width: 100%;
   aspect-ratio: 1;
   padding: 0;
@@ -180,6 +195,8 @@ function onNative(e) {
   transition: box-shadow var(--dur-fast) ease, transform var(--dur-fast) ease;
 }
 
+.swatches small { grid-column: span 2; align-self: center; font-size: 12px; }
+.sw:focus-visible { outline: 2px solid var(--app-brand-deep); outline-offset: 2px; }
 .sw:hover {
   transform: scale(1.1);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-brand) 45%, transparent);

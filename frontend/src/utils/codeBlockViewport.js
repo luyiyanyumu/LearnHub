@@ -3,17 +3,18 @@
 const editorActivity = new WeakMap()
 function activityFor(editor) {
   let activity = editorActivity.get(editor)
-  if (!activity) { activity = { active: true, listeners: new Set() }; editorActivity.set(editor, activity) }
+  if (!activity) { activity = { active: true, autoHtml: false, listeners: new Set() }; editorActivity.set(editor, activity) }
   return activity
 }
 
-export function setCodeBlockViewportActivity(editor, active) {
+export function setCodeBlockViewportActivity(editor, active, autoHtml = false) {
   if (!editor) return
   const activity = activityFor(editor)
   const next = Boolean(active)
-  if (activity.active === next) return
+  if (activity.active === next && activity.autoHtml === autoHtml) return
   activity.active = next
-  for (const listener of activity.listeners) listener(next)
+  activity.autoHtml = autoHtml
+  for (const listener of activity.listeners) listener(next, autoHtml)
 }
 
 export function clearCodeBlockViewportActivity(editor) {
@@ -53,15 +54,15 @@ export function createCodeBlockViewport({ editor, element, activate, onActivity 
     if (near) refresh()
     else cancelPending()
   }, { root: element.closest?.('.pv-scroll') || null, rootMargin: '120px 0px', threshold: 0 }) : null
-  function setActive(next) {
+  function setActive(next, autoHtml) {
     active = next
-    onActivity(active)
+    onActivity(active, autoHtml)
     if (!active) { cancelPending(); observer?.disconnect(); return }
     observer?.observe(element)
     refresh()
   }
   activity.listeners.add(setActive)
-  setActive(active)
+  setActive(active, activity.autoHtml)
   return {
     refresh,
     request() { cancelPending(); return run() },

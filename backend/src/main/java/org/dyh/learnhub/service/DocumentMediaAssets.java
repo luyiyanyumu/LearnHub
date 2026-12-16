@@ -187,7 +187,7 @@ final class DocumentMediaAssets {
         return new int[]{oneBasedPage ? page - 1 : page, shape};
     }
 
-    private static void validateOffice(Path source) throws IOException {
+    static void validateOffice(Path source) throws IOException {
         if (!Files.isRegularFile(source) || Files.size(source) > MAX_OFFICE_BYTES) throw new IOException("Office 文件缺失或超过 64 MiB");
         byte[] signature;
         try (var input = Files.newInputStream(source)) { signature = input.readNBytes(2); }

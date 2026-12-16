@@ -1,342 +1,420 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole } from '@lucide/vue'
 import ColorPicker from './ColorPicker.vue'
-import { BG_COLORS, FONT_SIZES, TEXT_COLORS } from '../utils/richFormat'
+import { BG_COLORS, FONT_SIZES, TEXT_COLORS, parseColor, rgbToHex } from '../utils/richFormat'
+import { choices, disabledTool, toolbarLayout, tools as editorTools } from '../utils/noteToolbar'
+import { selectionTools } from '../utils/noteSelection.js'
 
-const emit = defineEmits(['apply'])
-
-/** bare：嵌入外部工具行时去掉自带的边框/底色/内边距（笔记编辑页顶栏用） */
-defineProps({ bare: { type: Boolean, default: false } })
-
-const textPop = ref(false)
-const bgPop = ref(false)
-const lastTextColor = ref('#f5222d')
-const lastBgColor = ref('#dbeafe')
-
-function apply(kind, value) {
-  emit('apply', { kind, value })
+const props = defineProps({
+  state: { type: Object, required: true },
+  painter: { type: String, default: '' },
+  active: Boolean,
+  floating: Object,
+  colors: Object,
+})
+const emit = defineEmits(['command', 'restore'])
+const bar = ref(null)
+const width = ref(1000)
+const tools = props.floating ? selectionTools : editorTools
+const layout = computed(() => props.floating || toolbarLayout(width.value))
+const menu = ref('')
+const parent = ref('')
+const popup = ref(null)
+const anchor = ref(null)
+const customSize = ref('')
+const focusHint = ref(null)
+const last = props.colors?.last || reactive({ color: '#f5222d', bg: '#fff3a3' })
+const recent = props.colors?.recent || reactive({ color: [], bg: [] })
+const palette = key => key === 'color' || key === 'bg'
+const dropdown = key => !!choices[key] || ['size', 'insert', 'more', 'ai'].includes(key) || (!!props.floating && palette(key))
+const hasText = key => ['codeBlock', 'formula', 'table'].includes(key) || (key === 'insert' && !layout.value.compact)
+function disabled(key) {
+  if (key === 'more' || key === 'insert' || (key === 'painter' && props.painter)) return false
+  if (props.floating && key === 'formula' && disabledTool(props.state, 'codeBlock')) return true
+  return disabledTool(props.state, key)
 }
-
-function pickText(c) {
-  lastTextColor.value = c
-  apply('color', c)
-  textPop.value = false
+const currentSize = computed(() => props.state.size || ({ h1: 26, h2: 21, h3: 18, h4: 16, mixed: 'mixed' }[props.state.para] || 15))
+const keys = computed(() => choices[menu.value] || layout.value[menu.value] || [])
+const menuWidth = computed(() => palette(menu.value) ? 266 : menu.value === 'size' ? 210 : 186)
+const paraLabel = computed(() => {
+  const para = props.state.para
+  if (para === 'mixed') return '混合'
+  return /^h[1-6]$/.test(para) ? '标题 ' + para[1] : tools[para]?.label || '正文'
+})
+function title(key) {
+  if (key === 'table') return '快速插入 2 × 2 表格'
+  if (key === 'link' && props.state.link === true) return '编辑链接 (Ctrl+K)'
+  if (key === 'para') return '段落样式 · ' + paraLabel.value
+  if (key === 'painter') return props.painter ? '退出格式刷 (Esc)' : '格式刷 · 单击刷一次，双击连续刷'
+  const tool = tools[key]
+  return tool.label + (tool.shortcut ? ' (' + tool.shortcut + ')' : '')
 }
-
-function pickBg(c) {
-  lastBgColor.value = c
-  apply('bg', c)
-  bgPop.value = false
+function icon(key) {
+  const value = props.state[key]
+  return (key === 'align' || key === 'list') && choices[key].includes(value) ? tools[value].icon : tools[key].icon
 }
+function pressed(key) {
+  if (key === 'painter') return !!props.painter
+  const value = props.state[key]
+  if (value === 'mixed') return 'mixed'
+  if (key === 'todo') return props.state.list === 'todo'
+  if (palette(key)) return !!value
+  return typeof value === 'boolean' ? value : undefined
+}
+function showHint(event) {
+  const target = event.target
+  if (!target.matches('button:focus-visible') || !target.title || menu.value) return
+  const rect = target.getBoundingClientRect()
+  const center = Math.max(110, Math.min(rect.left + rect.width / 2, window.innerWidth - 110))
+  focusHint.value = { text: target.title, left: center + 'px', top: rect.bottom + 8 + 'px' }
+}
+function pointerOnBar(event) {
+  focusHint.value = null
+  // Keep a text selection in the editor. If keyboard navigation left the
+  // focus ring on a different button, move it to the actual pointer target.
+  if (bar.value.contains(document.activeElement)) {
+    event.target.closest('button:enabled')?.focus({ preventScroll: true })
+  }
+}
+function close(focus = false) {
+  const previous = anchor.value
+  menu.value = parent.value = ''
+  anchor.value = null
+  if (focus && previous?.isConnected) previous.focus({ preventScroll: true })
+}
+async function run(key, value) {
+  if (disabled(key === 'tableSize' ? 'table' : key)) return
+  // Element Plus restores focus to the trigger as the popover unmounts.
+  // Let that finish before the editor restores its selection and takes focus.
+  const fromMenu = !!menu.value
+  close()
+  if (fromMenu) await nextTick()
+  if (props.active) emit('command', key, value)
+}
+function pick(color) {
+  const key = menu.value
+  if (!palette(key)) return
+  if (color) {
+    const c = parseColor(color)
+    if (!c) return
+    color = rgbToHex(c.r, c.g, c.b)
+    last[key] = color
+    recent[key] = [color, ...recent[key].filter(v => v !== color)].slice(0, 6)
+  }
+  run(key, color)
+}
+function setSize() {
+  const size = Number(customSize.value)
+  if (Number.isInteger(size) && size >= 8 && size <= 96) run('size', size)
+}
+const enabledButtons = el => Array.from(el?.querySelectorAll('button:not(:disabled)') || [])
+function focus() {
+  const buttons = enabledButtons(bar.value)
+  const selected = buttons.find(b => b.getAttribute('aria-pressed') === 'true') || buttons[0]
+  selected?.focus()
+}
+defineExpose({ focus, close, menu })
+function open(key, event, nested = false) {
+  focusHint.value = null
+  if (!nested && anchor.value === event.currentTarget && menu.value) return close(true)
+  if (nested) parent.value = menu.value
+  else {
+    parent.value = ''
+    anchor.value = event.currentTarget
+  }
+  customSize.value = ''
+  menu.value = key
+  if (!event.detail) nextTick(focusMenu)
+}
+function focusMenu() {
+  const buttons = enabledButtons(popup.value)
+  const selected = buttons.find(b => b.getAttribute('aria-checked') === 'true') || buttons[0]
+  selected?.focus()
+}
+function back() {
+  if (!parent.value) return close(true)
+  const key = menu.value
+  menu.value = parent.value
+  parent.value = ''
+  nextTick(() => popup.value?.querySelector('[data-tool="' + key + '"]')?.focus())
+}
+function choose(key, event) {
+  if (choices[menu.value]) return menu.value === 'align' ? run('align', key) : run(key)
+  if (dropdown(key) || palette(key)) return open(key, event, true)
+  run(key, key === 'painter' ? event.detail : undefined)
+}
+function onKey(event) {
+  const key = event.key
+  const inside = popup.value?.contains(event.target)
+  if (key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (menu.value) back()
+    else emit('restore')
+    return
+  }
+  if (event.target.closest('input, [role="slider"]')) return
+  const btn = event.target.closest('button')
+  if (!btn) return
+  if (inside && key === 'ArrowLeft') { event.preventDefault(); return back() }
+  if ((!inside && ['ArrowDown', 'ArrowUp'].includes(key)) || (inside && key === 'ArrowRight')) {
+    if (btn.hasAttribute('aria-haspopup')) {
+      event.preventDefault()
+      if (menu.value && btn === anchor.value) return focusMenu()
+      btn.click()
+    }
+    return
+  }
+  const arrows = inside ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight']
+  if (![...arrows, 'Home', 'End'].includes(key)) return
+  event.preventDefault()
+  if (!inside) close()
+  const buttons = enabledButtons(inside ? popup.value : bar.value)
+  const index = buttons.indexOf(btn)
+  const offset = key === arrows[0] ? -1 : 1
+  buttons[key === 'Home' ? 0 : key === 'End' ? buttons.length - 1 : (index + offset + buttons.length) % buttons.length]?.focus()
+}
+function outside(event) {
+  if (!menu.value || popup.value?.contains(event.target) || anchor.value?.contains(event.target)) return
+  close()
+}
+function escape(event) {
+  if (props.active && menu.value && event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    back()
+  }
+}
+let observer
+onMounted(() => {
+  if (!props.floating) {
+    observer = new ResizeObserver(() => { if (bar.value?.clientWidth) width.value = bar.value.clientWidth })
+    observer.observe(bar.value)
+  }
+  document.addEventListener('pointerdown', outside, true)
+  document.addEventListener('focusin', outside, true)
+  document.addEventListener('keydown', escape, true)
+})
+watch([width, () => props.active], () => {
+  focusHint.value = null
+  close()
+})
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  document.removeEventListener('pointerdown', outside, true)
+  document.removeEventListener('focusin', outside, true)
+  document.removeEventListener('keydown', escape, true)
+})
 </script>
 
 <template>
-  <div class="format-bar" :class="{ bare }">
-    <span v-if="!bare" class="fb-label">格式</span>
-
-    <!-- 文字颜色 -->
-    <el-popover v-model:visible="textPop" placement="bottom-start" :width="290" trigger="click">
-      <template #reference>
-        <button class="fb-btn" type="button" title="文字颜色（支持 RGB 自定义）">
-          <!-- 图标保持中性色，当前色只由下方色条表达：
-               原来 A 本身也染成当前色，同一个颜色表达两遍 = 双份饱和色；
-               而且选白色时 A 会在浅色工具栏上直接消失 -->
-          <span class="fb-color">
-            <span class="fb-a">A</span>
-            <i class="fb-caret" :style="{ background: lastTextColor }" />
-          </span>
+  <div ref="bar" class="ed-tools" :class="{ 'note-selection-tools': floating }" role="toolbar"
+       :aria-label="floating ? '选文工具' : '笔记编辑工具'" :aria-keyshortcuts="floating ? 'Alt+Shift+F10' : 'Alt+F10'"
+       @keydown="onKey" @focusin="showHint" @focusout="focusHint = null" @pointerdown="pointerOnBar"
+       :style="{ '--divider': layout.divider + 'px' }">
+    <div v-for="group in layout.row" :key="group[0]" class="tb-group">
+      <div v-for="key in group" :key="key" class="tb-item" :style="{ width: layout.units[key] + 'px' }"
+           :class="{ split: !floating && palette(key), expanded: (parent || menu) === key }">
+        <button type="button" :data-tool="key" :title="title(key)" :aria-label="title(key)"
+                :aria-pressed="pressed(key)" :disabled="disabled(key)"
+                :aria-haspopup="key === 'size' || (floating && palette(key)) ? 'dialog' : dropdown(key) ? 'menu' : undefined"
+                :aria-expanded="dropdown(key) ? (parent || menu) === key : undefined"
+                @mousedown.prevent
+                @click="dropdown(key) ? open(key, $event) : run(key, palette(key) ? last[key] : key === 'painter' ? $event.detail : undefined)">
+          <template v-if="key === 'para'">{{ paraLabel }}</template>
+          <template v-else-if="key === 'size'">{{ currentSize === 'mixed' ? '混合' : currentSize }}</template>
+          <template v-else>
+            <component :is="icon(key)" :size="17" :stroke-width="1.85" aria-hidden="true" />
+            <span v-if="key === 'ai'">AI</span>
+            <span v-else-if="hasText(key)">{{ tools[key].label }}</span>
+          </template>
+          <ChevronDown v-if="dropdown(key) && !palette(key) && key !== 'more' && (key !== 'insert' || !layout.compact)" :size="13" aria-hidden="true" />
+          <i v-if="palette(key)" class="swatch" :style="{ background: floating && parseColor(state[key]) ? state[key] : last[key] }" />
+          <LockKeyhole v-if="key === 'painter' && painter === 'locked'" class="tb-lock" :size="11" />
         </button>
-      </template>
-      <ColorPicker
-        :palette="TEXT_COLORS"
-        :initial="lastTextColor"
-        title="文字颜色"
-        @pick="pickText"
-      />
-    </el-popover>
-
-    <!-- 背景颜色（高亮笔：笔尖吃当前色 + 一条贴着笔尖的涂抹色条） -->
-    <el-popover v-model:visible="bgPop" placement="bottom-start" :width="290" trigger="click">
-      <template #reference>
-        <button class="fb-btn" type="button" title="背景颜色（行内高亮）">
-          <span class="fb-color">
-            <!--
-              高亮笔图标（自绘，24 网格，stroke 1.6 与工具行其它图标同规格）。
-              画法：**先画竖直的马克笔，再整体旋转 45°** —— 直接手写斜线坐标很难画准，
-              实测第一版画出来像个"带水滴的方盒子"。竖直构造下三件事各自可控：
-              笔身是圆角矩形、笔帽缝是一条横线、笔尖是**宽斜切**（这是高亮笔最好认的特征）。
-              笔尖吃当前背景色，下面那条窄色条是它"划出来的线"，两者同色。
-            -->
-            <svg class="fb-hl" viewBox="0 0 24 24">
-              <g transform="rotate(45 12 12)">
-                <rect x="8.6" y="3.6" width="6.8" height="8.8" rx="1.8" />
-                <path d="M8.6 6.6h6.8" />
-                <path class="fb-nib" d="M8.6 12.4h6.8l-1.1 5.1a1.6 1.6 0 0 1-1.6 1.3h-1.4a1.6 1.6 0 0 1-1.6-1.3Z"
-                  :style="{ fill: lastBgColor }" />
-              </g>
-            </svg>
-            <i class="fb-caret" :style="{ background: lastBgColor }" />
-          </span>
+        <button v-if="!floating && palette(key)" type="button" :data-tool="key + '-menu'" class="tb-arrow"
+                :title="'选择' + tools[key].label" :aria-label="'选择' + tools[key].label" :disabled="disabled(key)"
+                aria-haspopup="dialog" :aria-expanded="menu === key" @mousedown.prevent @click="open(key, $event)">
+          <ChevronDown :size="13" aria-hidden="true" />
         </button>
-      </template>
-      <ColorPicker
-        :palette="BG_COLORS"
-        :initial="lastBgColor"
-        title="背景颜色"
-        @pick="pickBg"
-      />
-    </el-popover>
-
-    <!-- 字号（语雀「字号 ∨」文字下拉） -->
-    <el-dropdown trigger="click" @command="(v) => apply('size', v)">
-      <button class="fb-btn fb-size-dd" type="button" title="字号">
-        <span class="fb-size-txt">字号</span>
-        <svg class="fb-dd-caret" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></svg>
-      </button>
-      <template #dropdown>
-        <el-dropdown-menu>
-          <el-dropdown-item v-for="s in FONT_SIZES" :key="s" :command="s">{{ s }} px</el-dropdown-item>
-        </el-dropdown-menu>
-      </template>
-    </el-dropdown>
-
-    <i class="fb-sep" />
-
-    <button class="fb-btn" type="button" title="下划线" @click="apply('underline')"><u>U</u></button>
-    <!--
-      上标 / 下标：原来直接用浏览器默认的 <sup>/<sub>，13px 字号下偏移只有约 4px ——
-      两个按钮并排都是"x2"，用户反馈"上标和下标不明显"。
-      现在给它们专门的类并把三件事拉开：x 放大到 15px、角标缩到 9px（约 0.6 倍，排印常规比例）、
-      偏移从默认 ~4px 加大到 上标 -4.5px / 下标 +3.5px（vertical-align 归零后用 relative 精确定位）。
-      角标一开始给的是 10.5px（0.7 倍），用户反馈"2 大了、不协调"，收到 9px。
-    -->
-    <button class="fb-btn fb-sup" type="button" title="上标（x²）" @click="apply('sup')">x<sup>2</sup></button>
-    <button class="fb-btn fb-sub" type="button" title="下标（x₂）" @click="apply('sub')">x<sub>2</sub></button>
-    <!--
-      这里原来还有一个「荧光高亮」按钮（<mark>，不能选色的固定黄）—— 2026-09-30 合并掉了。
-      它和「背景颜色」是同一个功能（给文字加背景色），而且它的样式完全靠浏览器默认
-      （项目 CSS 与 md-editor-v3 主题里都没有 mark 规则）：亮黄底 + 强制黑字，
-      暗色模式下刺眼且不受主题控制；调色板里也没有那个黄，于是同一功能有两种视觉强度。
-      现在：荧光黄作为调色板的**第一个色**（#fff3a3），入口只剩一个、颜色可选、样式受控；
-      历史笔记里的 <mark> 仍然由预览 CSS 渲染（见 style.css 的 mark 规则）。
-    -->
-
-    <i class="fb-sep" />
-
-    <button class="fb-btn" type="button" title="插入折叠块" @click="apply('details')">
-      <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="m9.5 10 2 2-2 2M13.5 14h3" /></svg>
-    </button>
-    <button class="fb-btn" type="button" title="插入提示块 :::tip" @click="apply('callout')">
-      <svg viewBox="0 0 24 24"><path d="M5 5.5h14a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-7l-3.5 3v-3H5a1 1 0 0 1-1-1V6.5a1 1 0 0 1 1-1Z" /></svg>
-    </button>
-
-    <i class="fb-sep" />
-
-    <button class="fb-btn fb-clear" type="button" title="清除选中文字的内联格式" @click="apply('clear')">
-      <svg viewBox="0 0 24 24"><path d="m14.5 5.5 4 4L10 18H6.5l-2-2 10-10.5ZM8 18h11" /></svg>
-      <span class="fb-clear-txt">清格式</span>
-    </button>
+        <button v-if="key === 'table'" type="button" data-tool="table-menu" class="tb-arrow"
+                title="选择表格尺寸或粘贴数据" aria-label="选择表格尺寸或粘贴数据" :disabled="disabled('table')"
+                aria-haspopup="dialog" @mousedown.prevent @click="run('tableSize')">
+          <ChevronDown :size="13" aria-hidden="true" />
+        </button>
+      </div>
+    </div>
   </div>
+  <span v-if="focusHint && !menu && active" aria-hidden="true" class="tb-hint"
+        :style="{ left: focusHint.left, top: focusHint.top }">{{ focusHint.text }}</span>
+
+  <el-popover v-if="menu" :visible="true" :virtual-ref="anchor" virtual-triggering :width="menuWidth"
+              :show-arrow="false" :offset="floating?.offset || 7" :placement="floating?.placement || 'bottom-start'"
+              :popper-class="floating ? 'note-tools-popover note-selection-popover' : 'note-tools-popover'"
+              :popper-style="{ padding: '5px', borderRadius: '10px', maxWidth: 'calc(100vw - 16px)' }">
+    <div ref="popup" :role="palette(menu) || menu === 'size' ? 'dialog' : 'menu'"
+         :aria-label="title(menu)" class="tb-menu" @keydown="onKey"
+         :style="floating?.maxHeight ? { maxHeight: Math.min(420, floating.maxHeight) + 'px' } : undefined">
+      <button v-if="parent" type="button" class="tb-option back" @mousedown.prevent @click="back">
+        <ChevronLeft :size="16" />{{ tools[parent].label }}
+      </button>
+      <template v-if="palette(menu)">
+        <ColorPicker :key="menu" :initial="parseColor(state[menu]) ? state[menu] : last[menu]"
+                     :current="state[menu] || ''" :recent="recent[menu]"
+                     :palette="menu === 'color' ? TEXT_COLORS : BG_COLORS"
+                     :title="tools[menu].label" @pick="pick" />
+        <button type="button" class="tb-option reset" @mousedown.prevent @click="pick(null)">
+          {{ menu === 'color' ? '默认文字色' : '取消高亮' }}<Check v-if="!state[menu]" :size="15" />
+        </button>
+      </template>
+      <template v-else-if="menu === 'size'">
+        <button type="button" class="tb-option" @mousedown.prevent @click="run('size', null)">
+          跟随正文 <Check v-if="!state.size" :size="15" />
+        </button>
+        <div class="tb-sizes">
+          <button v-for="n in FONT_SIZES" :key="n" type="button" :aria-pressed="state.size === n"
+                  @mousedown.prevent @click="run('size', n)">{{ n }}</button>
+        </div>
+        <form class="tb-custom" @submit.prevent="setSize">
+          <el-input v-model="customSize" size="small" aria-label="自定义字号" placeholder="8–96 px" />
+          <el-button size="small" native-type="submit" :disabled="!Number.isInteger(+customSize) || +customSize < 8 || +customSize > 96">应用</el-button>
+        </form>
+      </template>
+      <template v-else>
+        <template v-for="key in keys" :key="key">
+          <div v-if="menu === 'ai' && ['translate', 'quickRef', 'codeBlock'].includes(key)" role="separator" class="tb-divider" />
+          <button :data-tool="key" type="button" class="tb-option"
+                  :role="choices[menu] || pressed(key) !== undefined ? 'menuitemcheckbox' : 'menuitem'"
+                  :aria-checked="choices[menu] ? state[menu] === key : pressed(key)"
+                  :aria-haspopup="!choices[menu] && (dropdown(key) || palette(key)) ? 'true' : undefined"
+                  :disabled="disabled(key)" @mousedown.prevent @click="choose(key, $event)">
+            <component :is="tools[key].icon" :size="16" aria-hidden="true" />
+            {{ key === 'para' && !choices[menu] ? '段落样式' : key === 'table' ? '表格 2 × 2' : key === 'link' && state.link === true ? '编辑链接' : tools[key].label }}
+            <span class="spacer" />
+            <ChevronRight v-if="!choices[menu] && (dropdown(key) || palette(key))" :size="14" />
+            <Check v-else-if="choices[menu] ? state[menu] === key : pressed(key) === true" :size="15" />
+            <small v-else-if="tools[key].shortcut">{{ tools[key].shortcut }}</small>
+          </button>
+          <button v-if="key === 'table'" type="button" class="tb-option" role="menuitem"
+                  data-tool="table-menu" aria-haspopup="dialog" :disabled="disabled('table')" @mousedown.prevent @click="run('tableSize')">
+            <component :is="tools.table.icon" :size="16" aria-hidden="true" />自定义表格…
+          </button>
+        </template>
+      </template>
+    </div>
+  </el-popover>
 </template>
 
 <style scoped>
-.format-bar {
+.ed-tools {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--app-border);
-  background: var(--app-bg);
-}
-
-/* 嵌入外部工具行：只保留按钮本身 */
-.format-bar.bare {
-  padding: 0;
-  border-bottom: none;
-  background: transparent;
-  flex-wrap: nowrap;
-}
-
-.fb-label {
-  font-size: 12px;
-  color: var(--app-text-3);
-  margin-right: 4px;
-}
-
-.fb-btn {
-  position: relative;
-  min-width: 28px;
-  height: 26px;
-  padding: 0 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  font-size: 13px;
-  line-height: 1;
-  color: var(--app-text-2);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.12s ease;
-}
-
-.fb-btn:hover {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
   background: var(--app-card);
-  border-color: var(--app-border);
-  color: var(--app-brand-deep);
-}
-
-/* 线性图标：与笔记编辑页 .tb svg 同规格，保证两条工具行视觉一致 */
-.fb-btn svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.fb-btn svg .fill {
-  fill: currentColor;
-  stroke: none;
-}
-
-/* 颜色按钮：图标 + 正下方一小段色条（当前色），整体作为一个单元居中。
-   原实现是「色条 absolute 铺满按钮宽度、贴在底部」—— 3px 高 × 整宽的饱和色块，
-   与 13.5px 的字形之间还空着几像素，看起来像两根脱节的横杠、也盖过了图标本身。
-   现在色条贴着字形下沿，宽度略窄于字形，颜色信号清晰但不抢戏。 */
-.fb-color {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-}
-
-.fb-a {
-  font-size: 13.5px; /* 与工具行里的字母按钮（B/I/S/U = 13.5px）同规格 */
-  font-weight: 600;
-  line-height: 1;
-}
-
-.fb-bg {
-  border-radius: 3px;
-  padding: 0 3px;
-}
-
-.fb-size sup {
-  font-size: 9px;
-  margin-left: -1px;
-}
-
-/* 上标 / 下标：把"位置差"做成一眼能看出来的量（默认 sup/sub 只差 ~4px，并排看几乎一样） */
-.fb-btn.fb-sup,
-.fb-btn.fb-sub {
-  font-size: 15px;
-  font-weight: 500;
-}
-.fb-btn.fb-sup sup,
-.fb-btn.fb-sub sub {
-  /* 角标字号 = 基字的 ~0.6（排印常规比例）；先前 10.5/15 = 0.7，2 显得跟 x 一样重，不协调 */
-  font-size: 9px;
-  font-weight: 400;
-  /* 归零浏览器默认的 vertical-align，再用 relative 精确抬起/压低 */
-  vertical-align: baseline;
-  position: relative;
-  line-height: 1;
-}
-.fb-btn.fb-sup sup {
-  top: -4.5px;
-  margin-left: 1px;
-}
-.fb-btn.fb-sub sub {
-  top: 3.5px;
-  margin-left: 1px;
-}
-
-/* （这里原本有一条 .fb-mark —— 旧「荧光高亮」按钮的示例色块样式。
-    该按钮 2026-09-30 合并进「背景颜色」，这条规则已无引用，一并删除。） */
-
-/* 背景色按钮的高亮笔图标（16px：笔身 + 笔尖两段，笔尖吃当前色） */
-.fb-btn svg.fb-hl {
-  width: 16px;
-  height: 16px;
-}
-/* 笔尖用当前背景色填充；浅色（如 #ffffff）时靠外面那圈描边仍然看得见形状 */
-.fb-btn svg.fb-hl .fb-nib {
-  stroke: currentColor;
-  stroke-width: 1.6;
-}
-
-/* 字号「∨」文字下拉（语雀式） */
-.fb-size-txt {
-  font-size: 13px;
-  color: var(--app-text-2);
-}
-.fb-btn svg.fb-dd-caret {
-  width: 12px;
-  height: 12px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  margin-left: 1px;
-  opacity: 0.7;
-}
-
-/* 色条：贴着笔尖的一条**窄涂抹线**（不是小胶囊 —— 圆角 1px、宽 14px、高 2.5px） */
-.fb-caret {
-  width: 14px;
-  height: 2.5px;
-  border-radius: 1px;
-  /* 极浅色（#ffffff / #f2f2f2）在浅色工具栏上几乎没有边界，加一圈淡内描边兜底 */
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--app-text-1) 16%, transparent);
-}
-
-/* 高亮笔那格：色条紧贴笔尖（gap 0），读起来是"这支笔划出来的颜色" */
-.fb-color {
-  gap: 0;
-}
-
-.fb-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--app-border);
-  margin: 0 4px;
-}
-
-.fb-clear {
-  font-size: 12px;
-}
-
-.fb-clear-txt {
-  font-size: 12px;
-  line-height: 1;
-}
-
-/* ===== bare：嵌入笔记编辑页工具行时，与 .tb 按钮完全同规格 ===== */
-.format-bar.bare .fb-btn {
-  height: 28px;
-  min-width: 28px;
-  border: none;
-  border-radius: 6px;
-}
-
-.format-bar.bare .fb-btn:hover {
-  background: color-mix(in srgb, var(--app-text-1) 7%, transparent);
   color: var(--app-text-1);
 }
-
-.format-bar.bare .fb-btn:active {
-  background: color-mix(in srgb, var(--app-text-1) 11%, transparent);
+.note-selection-tools {
+  margin: 0;
+  padding: 4px;
+  border-radius: 11px;
+  box-shadow: 0 4px 18px rgb(0 0 0 / 11%), 0 1px 3px rgb(0 0 0 / 6%);
 }
-
-.format-bar.bare .fb-sep {
-  margin: 0 5px;
+.note-selection-tools .tb-item button { font-size: 13px; gap: 3px; }
+.note-selection-tools [data-tool="ai"] { font-weight: 650; color: var(--app-brand-deep); background: var(--app-brand-soft); }
+.note-selection-tools .tb-item [data-tool="ai"]:enabled:hover { background: color-mix(in srgb, var(--app-brand) 19%, var(--app-card)); }
+.tb-divider { margin: 4px 7px; border-top: 1px solid var(--app-border-weak); }
+.tb-group, .tb-item, .tb-custom { display: flex; align-items: center; }
+.tb-group + .tb-group::before {
+  content: '';
+  width: 1px;
+  height: 18px;
+  margin: 0 calc((var(--divider) - 1px) / 2);
+  background: var(--app-border);
+}
+.tb-item { box-sizing: border-box; padding: 0 1px; }
+.tb-item button, .tb-option, .tb-sizes button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  font: inherit;
+  font-size: 14px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  height: 32px;
+  padding: 0;
+  color: var(--app-text-1);
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tb-item button { flex: 1 1 auto; }
+.tb-item button:disabled, .tb-option:disabled { opacity: .38; cursor: not-allowed; }
+.tb-item button:enabled:hover, .tb-sizes button:hover {
+  background: var(--app-bg);
+}
+.tb-item.expanded { border-radius: 6px; }
+.tb-item.expanded, .tb-item.expanded button, .tb-option:enabled:hover,
+.ed-tools button[aria-pressed=true], .tb-option[aria-checked=true], .tb-sizes button[aria-pressed=true] {
+  color: var(--app-brand-deep);
+  background: var(--app-brand-soft);
+}
+.ed-tools button:focus-visible, .tb-menu button:focus-visible {
+  outline: 2px solid var(--app-brand);
+  outline-offset: -2px;
+}
+.tb-item button[aria-pressed=mixed]::after, .tb-option[aria-checked=mixed]::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--app-brand-deep);
+  position: absolute;
+  right: 3px;
+  top: 4px;
+}
+.tb-item.split button:first-child { padding-bottom: 4px; }
+.tb-item .tb-arrow { flex: 0 0 17px; }
+.swatch {
+  position: absolute;
+  bottom: 3px;
+  width: 18px;
+  height: 3px;
+  box-shadow: 0 0 0 1px var(--app-border);
+  border-radius: 2px;
+}
+.tb-lock { position: absolute; right: 0; bottom: 0; }
+.tb-hint {
+  position: fixed;
+  z-index: 1200;
+  transform: translateX(-50%);
+  max-width: min(202px, 90vw);
+  padding: 5px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--app-card);
+  background: var(--app-text-1);
+  pointer-events: none;
+}
+.tb-menu { overflow-y: auto; max-height: min(420px, 64vh); overscroll-behavior: contain; }
+.tb-menu .tb-option { display: flex; width: 100%; justify-content: start; padding: 0 10px; gap: 9px; }
+.tb-menu .spacer { flex: 1; }
+.tb-menu .back, .tb-menu small { color: var(--app-text-2); }
+.tb-menu .back { margin-bottom: 4px; border-bottom: 1px solid var(--app-border); }
+.tb-menu .reset { justify-content: center; }
+.tb-menu .color-picker { box-sizing: border-box; padding: 7px; }
+.tb-sizes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 5px; }
+.tb-custom { padding: 5px; gap: 6px; }
+@media (pointer: coarse) {
+  .tb-item button, .tb-menu .tb-option { height: 38px; }
 }
 </style>

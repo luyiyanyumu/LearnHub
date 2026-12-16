@@ -799,10 +799,6 @@ class AgentEvolutionTest {
         when(client.isConfigured()).thenReturn(true);
         when(sessions.ensure(isNull(), eq(12L), eq(question))).thenReturn(SESSION);
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("合成测试系统提示");
-        if (!AgentSourcePatchPrompt.matches(question) && !AgentSourcePatchPrompt.matchesTerminal(question)
-                && !AgentSourcePatchPrompt.matchesSourceRead(question)) {
-            when(contexts.build(question, 8, "fused", false, false)).thenReturn(RetrievalContextService.Context.empty());
-        }
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(new ModelRouting.ModelTarget(
                 "synthetic", "synthetic", "http://unused.invalid", "dummy", "mock", true));
     }

@@ -4,6 +4,7 @@ import hljs from 'highlight.js/lib/common'
 import { highlightTerminalCode } from './terminalCodeHighlight.js'
 import mdAnchor from './mdAnchor.js'
 import mdCallout from './mdCallout.js'
+import { calloutAttrs } from './callout.js'
 
 const HTML_TAGS = new Set('p h1 h2 h3 h4 h5 h6 table thead tbody tfoot tr td th caption colgroup col strong b em i u s del sub sup span a img div br hr ul ol li blockquote pre code mark font dl dt dd figure figcaption abbr ruby rt rp'.split(' '))
 const MATH_TAGS = new Set('math semantics annotation mrow mi mn mo mtext mspace mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd menclose mstyle mpadded mphantom mfenced mmultiscripts mprescripts none'.split(' '))
@@ -154,9 +155,11 @@ export function sanitizeOriginalHtml(source, document = globalThis.document, anc
       return
     }
     const element = isMath ? document.createElementNS(MATH_NS, tag) : document.createElement(tag)
+    const callout = tag === 'div' && node.classList.contains('md-callout')
     for (const attribute of Array.from(node.attributes)) {
       const name = attribute.name.toLowerCase()
       const value = attribute.value
+      if (callout && ['aria-label', 'role', 'data-callout-title'].includes(name)) continue
       if (name === 'style' && !isMath) {
         const clean = safeStyle(value)
         if (clean.value) element.setAttribute('style', clean.value)
@@ -189,6 +192,11 @@ export function sanitizeOriginalHtml(source, document = globalThis.document, anc
       else if (isMath && /^(?:width|height|depth|lspace|rspace|voffset|linethickness|columnspacing|rowspacing|minsize|maxsize)$/.test(name) && /^-?[\d.]+(?:em|ex|px|pt|%)?(?:\s+-?[\d.]+(?:em|ex|px|pt|%)?)*$/.test(value) && value.length < 100) element.setAttribute(name, value)
       else if (isMath && name === 'mathcolor' && COLOR.test(value)) element.setAttribute(name, value)
       else filtered = true
+    }
+    if (callout) {
+      const type = Array.from(element.classList).find(key => key.startsWith('md-callout-'))?.slice('md-callout-'.length)
+      const attrs = calloutAttrs(type, node.getAttribute('data-callout-title'))
+      for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value)
     }
     if (tag === 'img') {
       element.setAttribute('loading', 'lazy')

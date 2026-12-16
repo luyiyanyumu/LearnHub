@@ -107,7 +107,7 @@ test('approval timeouts reject in Chinese without going offline or automatically
   }
 })
 
-test('ordinary status-query timeouts still mark the backend offline without retrying', async () => {
+test('a status-query timeout alone cannot mark the backend offline or replay the request', async () => {
   for (const code of ['ECONNABORTED', 'ETIMEDOUT']) {
     const calls = []
     await withAdapter(async config => {
@@ -116,14 +116,14 @@ test('ordinary status-query timeouts still mark the backend offline without retr
     }, async messages => {
       await assert.rejects(aiApi.actionState(ACTION_ID), /合成普通查询超时/)
       assert.equal(calls.length, 1)
-      assert.equal(backendDown.value, true)
-      assert.equal(backendDownReason.value, '合成普通查询超时')
+      assert.equal(backendDown.value, false)
+      assert.equal(backendDownReason.value, '')
       assert.deepEqual(messages, [])
     })
   }
 })
 
-test('real network errors remain outage signals even for a marked long approval request', async () => {
+test('a single network error on an approval never declares an outage or repeats the write', async () => {
   let calls = 0
   await withAdapter(async config => {
     calls++
@@ -131,8 +131,8 @@ test('real network errors remain outage signals even for a marked long approval 
   }, async messages => {
     await assert.rejects(aiApi.approveAction(ACTION_ID), /合成 Network Error/)
     assert.equal(calls, 1)
-    assert.equal(backendDown.value, true)
-    assert.equal(backendDownReason.value, '合成 Network Error')
+    assert.equal(backendDown.value, false)
+    assert.equal(backendDownReason.value, '')
     assert.deepEqual(messages, [])
     markBackendUp()
     assert.equal(backendDown.value, false)

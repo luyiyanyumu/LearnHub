@@ -1,0 +1,98 @@
+/* Keep the same rows, selection state, and controls when the sidebar or viewport changes width. */
+.explorer-table .compact-toggle,
+.explorer-table .compact-only { display: none; }
+
+@container (max-width: 760px) {
+  /* Element Plus sets the desktop column widths directly on both inner tables. */
+  .explorer-table :deep(.el-scrollbar__view),
+  .explorer-table :deep(.el-table__header),
+  .explorer-table :deep(.el-table__body),
+  .explorer-table :deep(tbody),
+  .explorer-table :deep(thead) {
+    display: block;
+    width: 100% !important;
+  }
+  .explorer-table :deep(colgroup),
+  .explorer-table :deep(.el-table-fixed-column--right::before),
+  .explorer-table :deep(.el-table-fixed-column--right::after),
+  .explorer-table :deep(.detail-cell) { display: none; }
+  .explorer-table :deep(.el-table__body tr),
+  .explorer-table :deep(.el-table__header tr) {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr);
+    height: auto;
+    border-bottom: 1px solid var(--app-border-weak);
+  }
+  .explorer-table :deep(tr > .el-table__cell) {
+    min-width: 0;
+    border: 0;
+    align-content: center;
+  }
+  .explorer-table :deep(.entry-cell .cell) { padding: 0 10px 0 4px; }
+  .explorer-table :deep(th.entry-cell .cell) { display: flex; align-items: center; justify-content: space-between; }
+  .explorer-table :deep(th.entry-cell .cell::after) { content: '详情'; width: 36px; text-align: center; }
+  .explorer-table :deep(.el-table-column--selection .cell) {
+    display: flex;
+    justify-content: center;
+    width: 100%;
+    padding: 0;
+  }
+  .explorer-table .file-entry, .explorer-table .note-entry { gap: 9px; min-height: 46px; }
+  .explorer-table .entry-icon { flex-basis: 32px; width: 32px; height: 34px; font-size: 18px; }
+  .explorer-table .title-link, .explorer-table .entry-name {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    text-wrap: balance;
+    word-break: normal;
+    overflow-wrap: anywhere;
+  }
+  .explorer-table span.compact-only { display: inline; }
+  .explorer-table .summary.compact-only { display: block; }
+  .explorer-table .compact-toggle {
+    display: inline-flex;
+    flex: 0 0 36px;
+    padding: 0;
+    font-size: 16px;
+    color: var(--app-text-2);
+  }
+  .explorer-table .compact-toggle[aria-expanded="true"] {
+    color: var(--app-brand-deep);
+    background: var(--app-brand-soft);
+  }
+  .compact-toggle[aria-expanded="true"] :deep(.el-icon) { transform: rotate(180deg); }
+  .explorer-table .entry-label:has(+ .compact-toggle[aria-expanded="true"]) :is(.title-link, .entry-name, .entry-detail) {
+    display: block;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* Expand the existing detail cells below the name, in keyboard traversal order. */
+  .explorer-table :deep(tr:has(.compact-toggle[aria-expanded="true"]) > .detail-cell) {
+    display: block;
+    position: static !important;
+    grid-column: 1 / -1;
+    padding: 3px 12px 3px 40px;
+    box-shadow: none !important;
+  }
+  .explorer-table :deep(tr.explorer-folder-row:has(.compact-toggle[aria-expanded="true"]) > :is(.cleaning-cell, .tags-cell, .category-cell)) { display: none; }
+  .explorer-table :deep(.detail-cell .cell) { padding: 0; }
+  .explorer-table :deep(.detail-cell:not(.actions-cell) .cell) {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr);
+    align-items: center;
+    font-size: var(--font-caption);
+    color: var(--app-text-2);
+  }
+  .explorer-table :deep(.detail-cell .cell::before) { color: var(--app-text-3); }
+  .explorer-table :deep(.folder-cell .cell::before) { content: '文件夹'; }
+  .explorer-table :deep(.category-cell .cell::before) { content: '分类'; }
+  .explorer-table :deep(.tags-cell .cell::before) { content: '标签'; }
+  .explorer-table :deep(.time-cell .cell::before) { content: '时间'; }
+  .explorer-table :deep(.cleaning-cell .cell::before) { content: '数据清洗'; }
+  .explorer-table .fsummary { grid-column: 2; }
+  .explorer-table .row-actions { gap: var(--space-sm); justify-content: flex-end; padding-block: 3px 7px; }
+  .explorer-table .row-actions .is-text { width: 36px; height: 36px; }
+  .explorer-table .row-actions .is-link { padding-inline: 10px; }
+}

@@ -1,13 +1,13 @@
 <script setup>
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ArrowLeft, ArrowRight, ChatDotRound, Collection, Cpu, Document, FolderOpened, House, Moon, Notebook, Setting, Sunny } from '@element-plus/icons-vue'
+import { ChatDotRound, Collection, Cpu, Document, Expand, FolderOpened, Fold, House, Monitor, Moon, Notebook, Setting, Sunny } from '@element-plus/icons-vue'
 import { isDark, skin, toggleTheme } from '../composables/useTheme'
 import { focusMode } from '../composables/useViewMode'
 import AgentPanel from '../components/AgentPanel.vue'
-import { noteTabs, isNoteEditorRoute, openNoteRoute } from '../composables/useNoteTabs.js'
-import { backendDown, backendDownReason } from '../utils/connectionState.js'
-import { categoryApi } from '../api'
+import { useAgentOverlayHost } from '../composables/useAgentOverlayHost.js'
+import { agentWorkspaceActive, agentWorkspaceHost } from '../composables/useAgentWorkspace.js'
+import { backendDown, backendDownReason, backendMonitor } from '../utils/connectionState.js'
 
 /**
  * 设置面板改成异步组件。
@@ -19,11 +19,11 @@ const SettingsDialog = defineAsyncComponent(() => import('../components/Settings
 const NoteWorkspace = defineAsyncComponent(() => import('../components/NoteWorkspace.vue'))
 
 const route = useRoute()
-const isNoteEditor = computed(() => isNoteEditorRoute(route))
-const showNoteWorkspace = computed(() => route.path === '/notes' || isNoteEditor.value)
-watch(() => route.fullPath, () => openNoteRoute(route), { immediate: true })
 const settingsOpen = ref(false)
 const settingsMounted = ref(false)
+const settingsPane = ref('')
+const agentOverlayHost = useAgentOverlayHost()
+const agentToolbarHost = ref(null)
 
 /** 全局降级横幅的重试按钮状态 */
 const probing = ref(false)
@@ -37,24 +37,18 @@ watch(backendDown, () => {
   bannerDismissed.value = false
 })
 
-/**
- * 重试探测：用一个最轻的既有接口探活（分类树）。
- * <p>成功时不需要在这里手动撤横幅 —— api 拦截器拿到任何成功响应都会调 markBackendUp()，
- * 横幅自动消失，避免"探测成功了但横幅还在"这种两处状态各说各话的情况。
- */
 async function retryBackend() {
   probing.value = true
   try {
-    await categoryApi.tree()
-  } catch {
-    // 失败原因已由拦截器写进 backendDownReason，这里不再重复弹提示
+    await backendMonitor.check()
   } finally {
     probing.value = false
   }
 }
 
 /** 首次点「设置」时才把面板拉进来 */
-function openSettings() {
+function openSettings(pane = '') {
+  settingsPane.value = pane
   settingsMounted.value = true
   settingsOpen.value = true
 }
@@ -85,26 +79,41 @@ const activeMenu = computed(() => {
 
 /** 侧栏导航项：与 Element Plus 控件共用图标风格。 */
 const navItems = [
-  { index: '/', name: '总览', icon: House },
+  { index: '/', name: '总览', icon: House, group: '工作空间' },
   { index: '/notes', name: '笔记', icon: Notebook },
-  { index: '/refs', name: '速查卡', icon: Document },
   { index: '/files', name: '资料库', icon: FolderOpened },
-  { index: '/knowledge', name: '知识库', icon: Collection },
-  { index: '/knowledge-model', name: '本地知识模型', icon: Cpu },
-  // 智能体：会话管理（新开/切换/删除/各自选模型）与对话，和笔记/知识库同级
+  { index: '/refs', name: '速查卡', icon: Document },
+  { index: '/code', name: '代码库', icon: Monitor },
+  { index: '/knowledge', name: '知识库', icon: Collection, group: '知识与 AI' },
   { index: '/agent', name: '智能体', icon: ChatDotRound },
-  // 代码库：代码片段单独存放（不进知识库的向量索引，避免把笔记挤下去）
-  { index: '/code', name: '代码库', icon: Cpu },
+  { index: '/knowledge-model', name: '本地知识模型', icon: Cpu },
 ]
+const classicOrder = ['/', '/notes', '/refs', '/files', '/knowledge', '/knowledge-model', '/agent', '/code']
+const classic = computed(() => skin.value === 'classic')
+const menuItems = computed(() => classic.value
+  ? [...navItems].sort((a, b) => classicOrder.indexOf(a.index) - classicOrder.indexOf(b.index))
+  : navItems)
 
 /** 侧栏折叠：收起后只剩图标（64px 图标栏），状态持久化到 localStorage */
 const collapsed = ref(localStorage.getItem('lh-sidebar-collapsed') === '1')
 const narrowViewport = window.matchMedia('(max-width: 1024px)')
+const phoneViewport = window.matchMedia('(max-width: 680px)')
 const narrowScreen = ref(narrowViewport.matches)
+const phoneScreen = ref(phoneViewport.matches)
 const sidebarCollapsed = computed(() => collapsed.value || narrowScreen.value)
+const topNavigation = computed(() => skin.value === 'mono' && !narrowScreen.value && !focusMode.value)
 const syncNarrowScreen = event => { narrowScreen.value = event.matches }
-onMounted(() => narrowViewport.addEventListener('change', syncNarrowScreen))
-onBeforeUnmount(() => narrowViewport.removeEventListener('change', syncNarrowScreen))
+const syncPhoneScreen = event => { phoneScreen.value = event.matches }
+onMounted(() => {
+  backendMonitor.start()
+  narrowViewport.addEventListener('change', syncNarrowScreen)
+  phoneViewport.addEventListener('change', syncPhoneScreen)
+})
+onBeforeUnmount(() => {
+  backendMonitor.stop()
+  narrowViewport.removeEventListener('change', syncNarrowScreen)
+  phoneViewport.removeEventListener('change', syncPhoneScreen)
+})
 function toggleCollapse() {
   collapsed.value = !collapsed.value
   localStorage.setItem('lh-sidebar-collapsed', collapsed.value ? '1' : '0')
@@ -113,7 +122,7 @@ function toggleCollapse() {
 
 <template>
   <div class="layout">
-    <aside class="side" :class="{ collapsed: sidebarCollapsed }" v-show="!focusMode">
+    <aside v-if="!phoneScreen && skin !== 'mono'" class="side" :class="{ collapsed: sidebarCollapsed }" v-show="!focusMode">
       <div class="logo">
         <!-- 品牌图：展开时用「图标 + 字标」组合标，折叠时只留图标。
              深色模式换一份"把文字提亮"的变体（图标本体两张一样），
@@ -126,23 +135,28 @@ function toggleCollapse() {
           draggable="false"
         />
         <img v-else class="logo-mark" src="/brand-icon.png" alt="学习工作台" draggable="false" />
+        <button v-if="!narrowScreen && !classic" class="theme-btn collapse-btn" type="button" :title="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :aria-label="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!sidebarCollapsed" @click="toggleCollapse">
+          <Expand v-if="sidebarCollapsed" class="foot-icon" aria-hidden="true" />
+          <Fold v-else class="foot-icon" aria-hidden="true" />
+        </button>
       </div>
 
-      <div v-show="!sidebarCollapsed" class="nav-caption">WORKSPACE</div>
       <nav class="workspace-nav" aria-label="主导航">
-        <router-link
-          v-for="n in navItems"
-          :key="n.index"
-          :to="n.index"
-          class="tn-item"
-          :class="{ on: activeMenu === n.index }"
-          :title="sidebarCollapsed ? n.name : undefined"
-          :aria-label="n.name"
-          :aria-current="activeMenu === n.index ? 'page' : undefined"
-        >
-          <span class="tn-ico" aria-hidden="true"><component :is="n.icon" /></span>
-          <span class="tn-name">{{ n.name }}</span>
-        </router-link>
+        <div v-if="classic && !sidebarCollapsed" class="nav-caption">WORKSPACE</div>
+        <template v-for="n in menuItems" :key="n.index">
+          <div v-if="n.group && !classic" class="nav-caption"><span>{{ n.group }}</span></div>
+          <router-link
+            :to="n.index"
+            class="tn-item"
+            :class="{ on: activeMenu === n.index }"
+            :title="sidebarCollapsed ? n.name : undefined"
+            :aria-label="n.name"
+            :aria-current="activeMenu === n.index ? 'page' : undefined"
+          >
+            <span class="tn-ico" aria-hidden="true"><component :is="n.icon" /></span>
+            <span class="tn-name">{{ n.name }}</span>
+          </router-link>
+        </template>
       </nav>
 
       <div v-if="skin === 'firefly' && !sidebarCollapsed" class="firefly-signature" aria-label="流萤主题">
@@ -154,12 +168,12 @@ function toggleCollapse() {
       </div>
 
       <div class="side-foot">
-        <button v-if="!narrowScreen" class="theme-btn collapse-btn" type="button" :title="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :aria-label="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" @click="toggleCollapse">
-          <ArrowRight v-if="sidebarCollapsed" class="foot-icon" aria-hidden="true" />
-          <ArrowLeft v-else class="foot-icon" aria-hidden="true" />
+        <button v-if="classic && !narrowScreen" class="theme-btn" type="button" :title="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :aria-label="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!sidebarCollapsed" @click="toggleCollapse">
+          <Expand v-if="sidebarCollapsed" class="foot-icon" aria-hidden="true" />
+          <Fold v-else class="foot-icon" aria-hidden="true" />
           <span v-show="!sidebarCollapsed">收起侧栏</span>
         </button>
-        <button class="theme-btn" type="button" title="设置" aria-label="设置" @click="openSettings">
+        <button class="theme-btn" type="button" title="设置" aria-label="设置" @click="openSettings()">
           <Setting class="foot-icon" aria-hidden="true" />
           <span v-show="!sidebarCollapsed">设置</span>
         </button>
@@ -168,7 +182,7 @@ function toggleCollapse() {
           <Moon v-else class="foot-icon" aria-hidden="true" />
           <span v-show="!sidebarCollapsed">{{ isDark ? '浅色模式' : '深色模式' }}</span>
         </button>
-        <div class="foot-note" v-show="!sidebarCollapsed">Keep learning, keep growing</div>
+        <div v-if="classic && !sidebarCollapsed" class="foot-note">Keep learning, keep growing</div>
       </div>
     </aside>
 
@@ -186,16 +200,54 @@ function toggleCollapse() {
         </button>
         <button class="ob-close" type="button" aria-label="关闭提示" @click="bannerDismissed = true">×</button>
       </div>
-      <NoteWorkspace v-if="noteTabs.length" v-show="showNoteWorkspace" />
-      <router-view v-if="!isNoteEditor" />
+      <NoteWorkspace :top-navigation="topNavigation">
+        <template #navigation="locations">
+          <div v-if="topNavigation" class="console-heading">
+            <router-link to="/" class="console-brand" aria-label="LearnHub 总览">LearnHub</router-link>
+            <nav class="console-nav" aria-label="主导航">
+              <router-link v-for="n in navItems" :key="n.index"
+                :to="n.index === '/notes' ? locations.notes : n.index === '/files' ? locations.files : n.index"
+                :aria-current="activeMenu === n.index ? 'page' : undefined">
+                <component :is="n.icon" aria-hidden="true" />{{ n.name }}
+              </router-link>
+            </nav>
+          </div>
+          <el-dropdown v-else-if="phoneScreen || focusMode || skin === 'mono'" trigger="click" placement="bottom-start" max-height="78dvh">
+            <button type="button" class="nav-trigger" title="主导航" aria-label="主导航">
+              <Expand aria-hidden="true" />
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="n in menuItems" :key="n.index" :icon="n.icon"
+                  :divided="!classic && !!n.group && n.index !== '/'" :aria-current="activeMenu === n.index ? 'page' : undefined"
+                  @click="$router.push(n.index)">{{ n.name }}</el-dropdown-item>
+                <el-dropdown-item divided :icon="Setting" @click="openSettings()">设置</el-dropdown-item>
+                <el-dropdown-item :icon="isDark ? Sunny : Moon" @click="toggleTheme">{{ isDark ? '浅色模式' : '深色模式' }}</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </template>
+        <template #actions>
+          <div ref="agentToolbarHost" class="toolbar-launcher" />
+          <template v-if="topNavigation">
+            <button type="button" class="nav-trigger" :title="isDark ? '浅色模式' : '深色模式'" :aria-label="isDark ? '浅色模式' : '深色模式'" @click="toggleTheme">
+              <Sunny v-if="isDark" aria-hidden="true" />
+              <Moon v-else aria-hidden="true" />
+            </button>
+            <button type="button" class="nav-trigger" title="设置" aria-label="设置" @click="openSettings()">
+              <Setting aria-hidden="true" />
+            </button>
+          </template>
+        </template>
+        <router-view />
+      </NoteWorkspace>
     </main>
 
-    <!-- 全局智能体（右下角悬浮 + 抽屉）。
-         智能体页本身就是面板，那页不再挂这个悬浮入口 —— 否则右下角多一个"智能体"按钮，点了还是同一页 -->
-    <AgentPanel v-if="route.path !== '/agent'" />
+    <AgentPanel :overlay-host="agentOverlayHost" :toolbar-host="agentToolbarHost"
+      :workspace-host="agentWorkspaceActive ? agentWorkspaceHost : null" @open-model-settings="openSettings('model')" />
 
     <!-- 设置面板：首次打开后才挂载（懒加载，不进首屏包） -->
-    <SettingsDialog v-if="settingsMounted" v-model="settingsOpen" />
+    <SettingsDialog v-if="settingsMounted" v-model="settingsOpen" :initial-pane="settingsPane" />
   </div>
 </template>
 
@@ -209,7 +261,7 @@ function toggleCollapse() {
 }
 
 .side {
-  width: 224px;
+  width: 216px;
   flex-shrink: 0;
   min-height: 0;
   max-height: 100dvh;
@@ -224,12 +276,15 @@ function toggleCollapse() {
 .logo {
   display: flex;
   align-items: center;
-  min-height: 92px;
-  padding: 24px 24px 20px;
+  justify-content: space-between;
+  min-height: 76px;
+  padding: 16px 14px 12px 18px;
+  gap: 8px;
 }
 
 .logo-lockup {
-  height: 38px;
+  height: 42px;
+  min-width: 0;
   max-width: 100%;
   width: auto;
   object-fit: contain;
@@ -248,12 +303,13 @@ function toggleCollapse() {
 }
 
 .nav-caption {
-  padding: 12px 26px 10px;
-  color: var(--app-text-2);
-  font-size: 10px;
+  padding: 24px 14px 6px;
+  color: var(--app-text-3);
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.15em;
+  letter-spacing: 0.05em;
 }
+.nav-caption:first-child { padding-top: 10px; }
 
 .workspace-nav {
   flex: 1;
@@ -261,7 +317,7 @@ function toggleCollapse() {
   padding: 0 12px 24px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -271,12 +327,12 @@ function toggleCollapse() {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 44px;
-  padding: 0 14px;
+  min-height: 42px;
+  padding: 0 13px;
   border: 1px solid transparent;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius);
   color: var(--app-text-2);
-  font-size: 13.5px;
+  font-size: var(--font-body);
   font-weight: 500;
   text-decoration: none;
   transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
@@ -309,15 +365,14 @@ function toggleCollapse() {
   color: var(--app-brand-deep);
   font-weight: 600;
   background: var(--app-brand-soft);
-  border-color: color-mix(in srgb, var(--app-brand) 12%, transparent);
 }
 
 .tn-item.on::after {
   content: '';
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 16px;
   margin-left: auto;
-  border-radius: 50%;
+  border-radius: 4px;
   background: var(--app-brand);
 }
 
@@ -412,21 +467,21 @@ function toggleCollapse() {
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
-  min-height: 36px;
+  min-height: 40px;
   padding: 0 10px;
   border: 1px solid transparent;
   border-radius: var(--radius);
   background: transparent;
   color: var(--app-text-2);
-  font-size: 12px;
+  font-size: 14px;
   font-family: inherit;
   cursor: pointer;
   transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
 }
 
-.foot-icon {
-  width: 16px;
-  height: 16px;
+.nav-trigger svg, .foot-icon {
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
 }
 
@@ -435,19 +490,101 @@ function toggleCollapse() {
   background: var(--app-brand-soft);
 }
 
-.foot-note {
-  margin-top: 14px;
-  padding-left: 10px;
-  font-size: 10px;
+.theme-btn.collapse-btn, .nav-trigger {
+  width: 32px;
+  min-height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
   color: var(--app-text-2);
-  letter-spacing: 0.015em;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  cursor: pointer;
+}
+.nav-trigger:hover, .theme-btn.collapse-btn:hover { background: var(--app-bg); color: var(--app-brand); }
+.toolbar-launcher { display: contents; }
+
+/* 保留经典侧栏的收起入口、分组标题和当前项圆点。 */
+html[data-skin="classic"] .side:not(.collapsed) { width: 224px; }
+html[data-skin="classic"] .side:not(.collapsed) .logo {
+  min-height: 92px;
+  padding: 24px 24px 20px;
+}
+html[data-skin="classic"] .logo-lockup { height: 38px; }
+html[data-skin="classic"] .nav-caption {
+  padding: 12px 14px 5px;
+  color: var(--app-text-2);
+  font-size: 10px;
+  letter-spacing: .15em;
+}
+html[data-skin="classic"] .workspace-nav { gap: 5px; }
+html[data-skin="classic"] .tn-item {
+  min-height: 44px;
+  font-size: 13.5px;
+  border-radius: var(--radius-lg);
+}
+html[data-skin="classic"] .tn-item.on { border-color: color-mix(in srgb, var(--app-brand) 12%, transparent); }
+html[data-skin="classic"] .tn-item.on::after { width: 5px; height: 5px; }
+html[data-skin="classic"] .side-foot .theme-btn { min-height: 36px; font-size: 12px; }
+html[data-skin="classic"] .foot-icon { width: 16px; height: 16px; }
+.foot-note { margin-top: 14px; padding-left: 10px; font-size: 10px; color: var(--app-text-2); }
+@media (max-height: 600px) {
+  .foot-note { display: none; }
+  html[data-skin="classic"] .side:not(.collapsed) .logo { min-height: 56px; padding-block: 10px; }
+}
+
+/* 黑白控制台在宽屏使用一行横向主导航，为文档和图谱让出侧栏宽度。 */
+.console-heading { display: flex; align-items: center; gap: clamp(16px, 2.4vw, 42px); }
+.console-brand {
+  font: 800 22px/1.1 'Segoe UI', system-ui, sans-serif;
+  letter-spacing: -.05em;
+  text-decoration: none;
+  color: var(--app-text-1);
+}
+.console-nav {
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  gap: 3px;
+  background: var(--app-code-bg);
+  border-radius: 14px;
+  border: 1px solid var(--app-border);
+}
+.console-nav a {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 clamp(9px, .9vw, 16px);
+  height: 34px;
+  color: var(--app-text-3);
+  white-space: nowrap;
+  text-decoration: none;
+  border-radius: 10px;
+  font-weight: 500;
+  transition: color var(--dur-fast), background var(--dur-fast);
+}
+.console-nav a:hover { color: var(--app-text-1); }
+.console-nav a[aria-current] {
+  background: var(--app-card);
+  box-shadow: var(--shadow-md);
+  font-weight: 650;
+  color: var(--app-text-1);
+}
+.console-nav svg { height: 16px; width: 16px; }
+@media (max-width: 1220px) {
+  .console-nav svg { display: none; }
+  .console-nav a { padding: 0 10px; font-size: 13px; }
 }
 
 .content {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   background: var(--app-bg);
   transition: background-color var(--dur) ease;
 }
@@ -455,6 +592,7 @@ function toggleCollapse() {
 /* 全局降级横幅：整宽状态条，贴在内容区顶部（滚动时保持可见）。
    用 Element Plus 的 warning 系列，深浅色主题下都由 EP 自己换色。 */
 .offline-bar {
+  flex: none;
   position: sticky;
   top: 0;
   z-index: 5;
@@ -559,10 +697,14 @@ function toggleCollapse() {
 }
 
 .side.collapsed .logo {
-  min-height: 84px;
-  padding: 24px 12px;
+  flex-direction: column;
+  min-height: auto;
+  padding: 16px 8px;
   justify-content: center;
 }
+.side.collapsed .nav-caption:first-child,
+.side.collapsed .nav-caption span { display: none; }
+.side.collapsed .nav-caption { margin: 6px 8px; border-top: 1px solid var(--app-border); padding: 0; }
 
 .side.collapsed .workspace-nav {
   padding: 0 8px 16px;
@@ -601,6 +743,5 @@ function toggleCollapse() {
   .nav-caption { padding-block: 4px; }
   .workspace-nav, .side.collapsed .workspace-nav { padding-bottom: 8px; gap: 2px; }
   .side-foot, .side.collapsed .side-foot { padding-block: 6px; }
-  .foot-note { display: none; }
 }
 </style>

@@ -126,6 +126,27 @@ class AgentToolEvidenceTest {
         assertEquals(1, evidence.references().size());
     }
 
+    @Test void wikiOnlySearchKeepsItsGuideSeparateUntilAnOriginalSourceIsRead() throws Exception {
+        var evidence = new AgentToolEvidence(RetrievalContextService.Context.empty(), json);
+        String guide = "【Wiki 生成导览】请对照合成笔记第七段。";
+        var wikiRef = Map.<String, Object>of("type", "wiki", "id", 3L, "passageKey", "wiki:3:overview");
+        var context = new RetrievalContextService.Context(List.of(guide), List.of(), List.of(wikiRef));
+        evidence.recordSearch(context, json.valueToTree(Map.of("ok", true, "items", List.of(), "context", List.of(guide))));
+
+        assertNotNull(evidence.skipReason());
+        assertTrue(evidence.batches().isEmpty());
+        assertEquals(List.of(wikiRef), evidence.references());
+        evidence.capture("get_note", json.writeValueAsString(Map.of("ok", false, "error", "未找到")));
+        assertNotNull(evidence.skipReason());
+
+        String body = "合成笔记的第七段原文。";
+        evidence.capture("get_note", json.writeValueAsString(Map.of("ok", true, "note_id", 7, "title", "笔记", "content", body)));
+        assertNull(evidence.skipReason());
+        assertTrue(evidence.text().contains(body));
+        assertFalse(evidence.text().contains(guide));
+        assertEquals(2, evidence.references().size());
+    }
+
     @Test void separateFileWindowsKeepTheirRealTextOffsetsAndSourceIdentity() throws Exception {
         var evidence = new AgentToolEvidence(RetrievalContextService.Context.empty(), json);
         evidence.capture("get_file", json.writeValueAsString(Map.of("ok", true, "file_id", 3,
@@ -162,7 +183,7 @@ class AgentToolEvidenceTest {
         var first = new AgentToolEvidence(RetrievalContextService.Context.empty(), json);
         var second = new AgentToolEvidence(RetrievalContextService.Context.empty(), json);
         String excerpt = "【用户提供的当前编辑器内容】\n尚未保存的正文";
-        first.addEditorExcerpt(excerpt);
+        first.addSuppliedExcerpt(excerpt);
 
         assertEquals(excerpt, first.text());
         assertTrue(first.references().isEmpty());

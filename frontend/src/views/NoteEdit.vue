@@ -24,15 +24,25 @@ import {
 } from '../utils/noteSections'
 import { isDark } from '../composables/useTheme'
 import { focusMode } from '../composables/useViewMode'
-import { FORMAT_PRESETS, stripInline } from '../utils/richFormat'
 import { findUnsupported, previewHtmlToMd } from '../utils/htmlToMd'
 import { hasRichHtml, sanitizePastedHtml } from '../utils/pasteHtml'
 import { isPasteInEditor } from '../utils/pasteTarget'
-import { stripFontSizeInHtml } from '../utils/fontSize'
 import FormatBar from '../components/FormatBar.vue'
+import NoteSelectionToolbar from '../components/NoteSelectionToolbar.vue'
+import NoteSelectionActions from '../components/NoteSelectionActions.vue'
+import { noteSelectionToolbarVisible } from '../composables/useNoteSelectionToolbar.js'
+import { agentSelectionMessage, selectionActions } from '../utils/noteSelection.js'
 import CodeBlockEditor from '../components/CodeBlockEditor.vue'
 import BlockPreview from '../components/BlockPreview.vue'
 import NoteLinkDialog from '../components/NoteLinkDialog.vue'
+import NoteFormulaDialog from '../components/NoteFormulaDialog.vue'
+import NoteTableDialog from '../components/NoteTableDialog.vue'
+import NoteImageDialog from '../components/NoteImageDialog.vue'
+import NoteHtmlDialog from '../components/NoteHtmlDialog.vue'
+import NoteDiagramDialog from '../components/NoteDiagramDialog.vue'
+import NoteContainerDialog from '../components/NoteContainerDialog.vue'
+import { calloutAttrs } from '../utils/callout.js'
+import { clipboardTable, tableCells } from '../utils/noteTable'
 import { parseNoteLink, findLinkedHeadingIndex, validateLinkHref } from '../utils/noteLinks.js'
 import { findNoteAnchor } from '../utils/headingAnchorAttr.js'
 import { promoteNoteTab, updateNoteTab, isNoteEditorRoute } from '../composables/useNoteTabs.js'
@@ -40,8 +50,11 @@ import { findTable, addRow, deleteRow, addCol, deleteCol, setHeaderRow, alignCol
 import { ensureColgroup, findColgroup } from '../utils/tableResize'
 import { createPreviewGeometryCache, activeHeadingIndex, mapSparseScroll } from '../utils/previewGeometry'
 import { createDeferredSync } from '../utils/deferredSync'
-import { createSourceInsert } from '../utils/sourceToolbar'
-import { DEFAULT_FLOWCHART_SOURCE } from '../utils/flowchart.js'
+import { sourceToolbarState, runSourceCommand, sourceLinkAtSelection } from '../utils/sourceToolbar'
+import { appearancePatch } from '../utils/sourceInline'
+import { previewAppearance, applyPreviewAppearance } from '../utils/previewAppearance'
+import { disabledTool, formatSample, observeSourceToolbar, shortcutTool } from '../utils/noteToolbar'
+import { DEFAULT_FLOWCHART_SOURCE, DEFAULT_MINDMAP_SOURCE } from '../utils/flowchart.js'
 import { mermaidFrameHtml } from '../utils/mermaidPreview.js'
 import { AGENT_NOTE_UPDATED_EVENT, AGENT_NOTE_PREPARE_EVENT, AGENT_NOTE_INSERT_EVENT, matchesOpenNote } from '../utils/agentNoteEdit'
 import { mergeSectionTargets, generateSectionBatch, composeSectionBatch } from '../utils/noteSectionBatch.js'
@@ -161,31 +174,6 @@ ${FENCE}
 <font style="font-size: 12px">注：脚注与补充说明用 12px 小字；正文不要设字号。</font>
 `
 
-// ---- 格式条（RGB 颜色 / 语雀风格内联格式）----
-/** 把选中文字包进对应标签；md-editor 的 insert() 会自动保留撤销历史 */
-function applyFormat({ kind, value }) {
-  return captureToolbarContext().applyFormat({ kind, value })
-}
-
-function applySourceFormat({ kind, value }) {
-  if (['details', 'callout'].includes(kind)) return runSourceTool(kind, value)
-  const ed = editorRef.value
-  if (!ed || typeof ed.insert !== 'function') {
-    ElMessage.warning('编辑器尚未就绪，请稍后再试')
-    return
-  }
-  if (kind === 'clear') {
-    ed.insert((selected) => {
-      const cleaned = stripInline(selected)
-      if (cleaned === selected) return { targetValue: selected, select: false }
-      return { targetValue: cleaned, select: false }
-    })
-    return
-  }
-  const preset = FORMAT_PRESETS[kind]
-  if (preset) ed.insert(preset(value))
-}
-
 // ---- 预览区直接编辑（所见即所得，改完反推回 Markdown 源码）----
 // 取舍说明：不再有「进入 / 退出预览编辑」这个模式开关，右侧预览区常驻可编辑，
 // 由「焦点」决定工具条作用于哪一侧：
@@ -220,6 +208,7 @@ function onPreviewSelectionChange() {
   const sel = window.getSelection()
   if (el && sel && sel.rangeCount > 0 && sel.anchorNode && el.contains(sel.anchorNode)) {
     savedPreviewRange = sel.getRangeAt(0).cloneRange()
+    scheduleToolbarState()
   }
   // 表格操作栏与行列高亮跟随光标
   updateTableState()
@@ -301,6 +290,7 @@ function onPreviewPaste(e) {
  */
 function onPreviewFocusIn() {
   toolbarSide = 'preview'
+  scheduleToolbarState()
   scrollSyncSource = 'preview'
   if (useBlockPreview) return
   if (previewEditing.value) return
@@ -325,7 +315,7 @@ function onPreviewFocusOut() {
     const el = previewEl()
     if (el && ae && el.contains(ae)) return
     if (ae && ae.closest && ae.closest('.ed-tools, .tb-menu, .block-menu, .color-picker')) return
-    if (document.querySelector('.tb-menu, .block-menu, .color-picker')) return
+    if (insertionTarget || document.querySelector('.tb-menu, .block-menu, .color-picker')) return
     // 没有改动就不必反推（反推会重写 form.content，导致预览区白重渲染一次）
     if (!previewUnsynced.value) {
       exitPreviewEdit()
@@ -1279,10 +1269,16 @@ async function exportNote(fmt = 'md') {
 
 /** Ctrl/⌘+S：整页接管浏览器的「保存网页」，统一走保存笔记 */
 function onGlobalKeydown(e) {
-  if (!props.active) return
+  if (!props.active || e.isComposing) return
+  if (e.key === 'Escape' && painter.value) cancelPainter()
+  if (e.altKey && e.key === 'F10' && editorWrapRef.value?.contains(e.target)) {
+    e.preventDefault()
+    toolbarRef.value?.focus()
+    return
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault()
-    if (!saving.value) save()
+    if (!saving.value && !insertionTarget && !e.target?.closest?.('.el-dialog')) save()
   }
 }
 
@@ -1312,32 +1308,11 @@ const outlineInlineVisible = computed(() => canDockOutline.value && outlineOpen.
 const outlinePanelId = `${editorDomId}-outline`
 let resizeObserver = null
 
-// ---- 第二行工具条：窄屏横向滚动（滚轮横向滚动 + 左右边缘渐隐提示）----
-const toolsRef = ref(null)
-const toolsScroll = reactive({ left: false, right: false })
-function updateToolsScroll() {
-  const el = toolsRef.value
-  if (!el) return
-  const max = el.scrollWidth - el.clientWidth
-  toolsScroll.left = el.scrollLeft > 1
-  toolsScroll.right = el.scrollLeft < max - 1
-  positionToolMenu()
-}
-/** 有横向溢出时把纵向滚轮转成横向滚动，避免窄屏下工具条被悄悄截断 */
-function onToolsWheel(e) {
-  const el = toolsRef.value
-  if (!el || el.scrollWidth <= el.clientWidth) return
-  if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return
-  e.preventDefault()
-  el.scrollLeft += e.deltaY
-}
-
 function measureLayout() {
   if (!props.active) return
   const w = editorWrapRef.value?.clientWidth || window.innerWidth
   layoutWidth.value = w
   layoutMode.value = w >= 1280 ? 'wide' : w >= 860 ? 'mid' : 'tab'
-  updateToolsScroll()
 }
 
 /** Keep both editors usable after resizing, including the space taken by the outline. */
@@ -1370,9 +1345,6 @@ const showPreviewPane = computed(() => {
   if (layoutMode.value === 'tab') return editorTab.value === 'preview'
   return true
 })
-
-// The preview is always editable; its tools remain discoverable before it gains focus.
-const showTools = true
 
 // ---- 拖拽调宽 ----
 let dragging = false
@@ -1663,6 +1635,7 @@ async function bindVisibleSourceEditor() {
   for (let attempt = 0; attempt < 10; attempt++) {
     if (editorDisposed || seq !== sourceScrollBindSeq || !props.active || !showEditorPane.value) return
     if (bindEditorScroll()) {
+      scheduleToolbarState()
       queueScrollSync()
       return
     }
@@ -1714,139 +1687,93 @@ function toggleReading() {
   }
 }
 
-/** 「更多」菜单：导出（函数命令）+ 模式切换（字符串命令） */
+/** 笔记级操作与编辑区样式菜单分开。 */
 function moreCommand(cmd) {
-  if (typeof cmd === 'function') {
-    cmd()
-    return
-  }
+  if (!props.active) return
+  if (cmd === 'exportMd') return exportNote('md')
+  if (cmd === 'exportHtml') return exportNote('html')
   if (cmd === 'toggleOutline') toggleOutline()
   else if (cmd === 'toggleFocus') toggleFocus()
   else if (cmd === 'toggleReading') toggleReading()
   else if (cmd === 'insertTemplate') insertTemplate()
 }
 
-/** 在光标处插入笔记骨架模板（走 md-editor insert，保留撤销历史） */
+/** 在当前编辑区插入笔记骨架模板。 */
 function insertTemplate() {
-  if (captureToolbarContext().runTool('markdown', NEW_NOTE_TEMPLATE)) ElMessage.success('已插入模板，按需删改')
+  if (executeTool('markdown', NEW_NOTE_TEMPLATE)) ElMessage.success('已插入模板，按需删改')
 }
 
-// ---- Markdown 插入（第二行工具条；走 md-editor insert 保留撤销历史）----
-function edInsert(builder) {
-  const ed = editorRef.value
-  if (!ed || typeof ed.insert !== 'function') {
-    ElMessage.warning('编辑器尚未就绪，请稍后再试')
-    return
+// Bind a single dialog to a single saved selection, including paste decisions.
+// Unmount the dialog first so its focus trap cannot steal the restored caret.
+const insertion = ref(null)
+let insertionTarget = null
+function discardInsertion() {
+  insertionTarget?.release?.()
+  insertionTarget = null
+  insertion.value = null
+}
+function openInsertion(kind, options = {}) {
+  if (!props.active || !noteReady.value || insertionTarget) return false
+  cancelPainter()
+  const target = captureToolbarContext(kind)
+  if ((kind === 'selection' || options.convert) && !target.selectedText.trim()) {
+    target.release?.()
+    return false
   }
-  ed.insert(builder)
-}
-const mdBtns = {
-  undo: () => mdUndoRedo(false),
-  redo: () => mdUndoRedo(true),
-  bold: () => mdWrap('**', '**'),
-  italic: () => mdWrap('*', '*'),
-  strike: () => mdWrap('~~', '~~'),
-  underline: () => mdWrap('<u>', '</u>'),
-  para: () => mdLinePrefix(''), // 「正文」= 剥掉行首的标题/引用/列表前缀
-  h1: () => mdLinePrefix('# '),
-  h2: () => mdLinePrefix('## '),
-  h3: () => mdLinePrefix('### '),
-  h4: () => mdLinePrefix('#### '),
-  quote: () => mdLinePrefix('> '),
-  ul: () => mdLinePrefix('- '),
-  ol: () => mdLinePrefix('1. '),
-}
-/** 行内包裹：有选中时包住选中文字并保持其选中，无选中时插入「文本」占位 */
-function mdWrap(before, after) {
-  edInsert((selected) => {
-    const inner = selected || '文本'
-    return {
-      targetValue: before + inner + after,
-      deviationStart: before.length,
-      deviationEnd: -after.length,
-    }
-  })
-}
-/** 行前缀（标题/引用/列表/正文）：走 CM 内部 view 精确落到行首——
- *  选区可在行任意位置；先剥掉已有行前缀再套新的（切换级别/类型即替换而非叠加，
- *  前缀落不到行首会导致大纲/渲染都不认）。失败回退旧的选区前插入行为。 */
-const LINE_PREFIX_RE = /^(#{1,6}\s+|>\s+|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+)/
-/** 行前缀是不是标题（`# `~`###### `）—— 改成标题时要顺手清掉行内字号，见 mdLinePrefix */
-const isHeadingPrefix = (prefix) => /^#{1,6}\s+$/.test(prefix || '')
-function mdLinePrefix(prefix) {
-  const ed = editorScrollEl()
-  const v = ed ? cmView(ed) : null
-  if (v) {
+  if (kind === 'mindmap' || (kind === 'flowchart' && !target.selectedText.trim())) {
     try {
-      const { from, to } = v.state.selection.main
-      const startLine = v.state.doc.lineAt(from)
-      const endLine = v.state.doc.lineAt(to)
-      const changes = []
-      for (let l = startLine.number; l <= endLine.number; l++) {
-        const line = v.state.doc.line(l)
-        const old = line.text.match(LINE_PREFIX_RE)
-        if (old) changes.push({ from: line.from, to: line.from + old[0].length, insert: '' })
-        if (prefix) changes.push({ from: line.from, insert: prefix })
-        // 改成标题时清掉行内字号代码（标题字号由级别决定）。
-        // 与块编辑器走同一条规则（utils/fontSize.js）：只清 font-size，颜色/字体保留。
-        // 不这么做的话，从 Word 粘进来的 font-size 会一直压着标题字号，表现为"转成 H2 没反应"。
-        // 只替换行内容、不动行首前缀，所以光标位置映射不受影响。
-        if (isHeadingPrefix(prefix)) {
-          const bodyFrom = line.from + (old ? old[0].length : 0)
-          const body = line.text.slice(old ? old[0].length : 0)
-          const cleaned = stripFontSizeInHtml(body)
-          if (cleaned !== body) changes.push({ from: bodyFrom, to: line.to, insert: cleaned })
-        }
-      }
-      if (changes.length) v.dispatch({ changes })
-      v.contentDOM?.focus?.()
-      return
-    } catch {
-      /* 回退旧逻辑 */
-    }
+      const value = kind === 'mindmap' ? { source: DEFAULT_MINDMAP_SOURCE, replaceSelection: false } : undefined
+      if (target.runTool('flowchart', value) !== false) flushBlockContent()
+    } finally { target.release?.() }
+    return true
   }
-  edInsert((selected) => {
-    const inner = selected || ''
-    return { targetValue: prefix + inner, deviationStart: prefix.length, deviationEnd: 0 }
-  })
-}
-function mdTool(name, arg) {
-  if (name === 'link' && arg === undefined) return openNoteLinkDialog()
-  if (name === 'undo' || name === 'redo') return mdUndoRedo(name === 'redo')
-  const target = captureToolbarContext()
-  if (['link', 'image'].includes(name) && arg === undefined) {
-    askUrl(name === 'link' ? '链接地址' : '图片地址', 'https://').then(url => {
-      if (url) target.runTool(name, url)
-    }).finally(() => target.release?.())
-    return
+  if (kind === 'link') flushBlockContent()
+  insertionTarget = target
+  const link = kind === 'link' && target.link
+  const finish = async (name, data) => {
+    if (insertionTarget !== target) return
+    insertionTarget = null
+    insertion.value = null
+    await nextTick()
+    try {
+      if (!name) return target.restore()
+      if (target.runTool(name, data) !== false) flushBlockContent()
+    } finally { target.release?.() }
   }
-  return target.runTool(name, arg)
+  insertion.value = {
+    kind, text: link ? link.text : target.selectedText, href: link?.href || '', ...options,
+    close: visible => { if (!visible) return finish() },
+    insert: data => finish(kind === 'link' ? 'noteLink' : kind, data),
+    replace: text => options.canReplace && finish('pasteText', text),
+    unlink: () => finish('unlink'),
+    plain: value => finish('pasteText', value),
+  }
+  return true
 }
 
-const noteLinkVisible = ref(false)
-const noteLinkText = ref('')
-let noteLinkTarget = null
-function releaseNoteLinkTarget() {
-  noteLinkTarget?.release?.()
-  noteLinkTarget = null
-}
-function openNoteLinkDialog() {
-  releaseNoteLinkTarget()
-  noteLinkTarget = captureToolbarContext()
-  noteLinkText.value = noteLinkTarget.selectedText || ''
-  flushBlockContent()
-  noteLinkVisible.value = true
-}
-function insertNoteLink(link) {
-  if (!props.active || !noteLinkTarget) return
-  const applied = noteLinkTarget.runTool('noteLink', link)
-  releaseNoteLinkTarget()
-  if (applied !== false) {
-    flushBlockContent()
-    ElMessage.success('已插入链接')
+function onInsertPaste(event) {
+  if (event.defaultPrevented || event.shiftKey || !props.active || insertionTarget || !noteReady.value) return
+  const el = event.target
+  if (!el?.closest?.('.pane-editor .cm-content, .pane-preview .tiptap, .pane-preview .md-editor-preview')
+      || el.closest('input,textarea,pre,code,[contenteditable=false],.block-preview .cm-content')) return
+  const data = event.clipboardData
+  if (!data) return
+  const raw = data.getData('text/plain') || ''
+  const html = data.getData('text/html') || ''
+  const file = data.files?.length === 1 && data.files[0].type.startsWith('image/') ? data.files[0] : null
+  let shown = false
+  if (raw.includes('\t') || /<table[\s>]/i.test(html)) {
+    const cells = clipboardTable(raw, html)
+    if (cells && !disabledTool(currentToolbarState(), 'table')) {
+      shown = openInsertion('table', { cells, pastedText: raw || cells.map(row => row.join('\t')).join('\n') })
+    }
+  } else if (file && !raw.trim() && !disabledTool(currentToolbarState(), 'image')) {
+    shown = openInsertion('image', { file })
   }
+  if (!shown) return
+  event.preventDefault()
+  event.stopPropagation()
 }
-watch(noteLinkVisible, visible => { if (!visible) releaseNoteLinkTarget() })
 
 /** Internal links use the same workspace as the list, retaining both drafts. */
 const NOTE_LINK_NAVIGATE_EVENT = 'lh-note-link-navigate'
@@ -1934,252 +1861,236 @@ function usesPreviewToolbar() {
     || (showPreviewPane.value && toolbarSide === 'preview')
 }
 
-function runSourceTool(name, arg) {
-  const view = cmView(editorScrollEl())
-  if (!view) return false
-  const plan = createSourceInsert(view.state.doc.toString(), view.state.selection.main, name, arg)
-  if (plan) {
-    view.dispatch({ ...plan, scrollIntoView: true })
-    view.focus()
-    return true
+const toolbarRef = ref(null)
+const toolbarColors = reactive({ last: { color: '#f5222d', bg: '#fff3a3' }, recent: { color: [], bg: [] } })
+const toolbarState = ref({ unavailable: true })
+const painter = ref('')
+let paintSample = null
+let toolbarFrame = 0
+let paintFrame = 0
+let toolbarVersion = 0
+let toolbarDisposed = false
+
+function currentToolbarState() {
+  if (!props.active || !noteReady.value) return { unavailable: true }
+  if (!usesPreviewToolbar()) {
+    const view = cmView()
+    return view?.state?.doc?.lineAt ? sourceToolbarState(view) : { unavailable: true }
   }
-  if (!mdBtns[name]) return false
-  mdBtns[name](arg)
-  return true
+  if (useBlockPreview) return blockPreviewRef.value?.toolbarState?.() || { unavailable: true }
+  const node = savedPreviewRange?.startContainer
+  const el = node?.nodeType === 1 ? node : node?.parentElement
+  const matches = pattern => !!el?.closest(pattern)
+  const heading = el?.closest('h1,h2,h3,h4')
+  return {
+    hasSelection: !!savedPreviewRange && !savedPreviewRange.collapsed,
+    ...previewAppearance(el), inlineCode: matches('code'),
+    para: heading?.tagName.toLowerCase() || (matches('blockquote') ? 'quote' : 'para'),
+    list: matches('ul') ? 'ul' : matches('ol') ? 'ol' : '',
+    align: el?.closest('p,h1,h2,h3,h4')?.style.textAlign || 'left',
+    canUndo: !!pvUndoStack.length, canRedo: !!pvRedoStack.length,
+    disabled: matches('pre,code,.katex') ? [...visualCommands, 'painter', 'bold', 'italic', 'underline', 'strike'] : [],
+  }
+}
+function scheduleToolbarState() {
+  if (!props.active || toolbarDisposed || toolbarFrame || !toolbarRef.value) return
+  toolbarFrame = requestAnimationFrame(() => {
+    toolbarFrame = 0
+    if (!props.active || toolbarDisposed) return
+    if (showEditorPane.value) observeSourceToolbar(cmView(), scheduleToolbarState)
+    toolbarState.value = currentToolbarState()
+  })
+}
+function cancelPainter() {
+  if (paintFrame) cancelAnimationFrame(paintFrame)
+  paintFrame = 0
+  paintSample = null
+  painter.value = ''
+}
+function invalidateToolbar() {
+  toolbarVersion++
+  cancelPainter()
+  toolbarRef.value?.close()
+  discardInsertion()
+  scheduleToolbarState()
+}
+watch([() => props.active, id, showEditorPane, showPreviewPane, noteReady, blockPreviewRef, toolbarRef], invalidateToolbar, { flush: 'sync' })
+
+function runSourceTool(name, arg) {
+  const view = cmView()
+  return !!view && runSourceCommand(view, name, arg) === true
 }
 
-/** Freeze the target before opening a language/URL dialog; never use a hidden pane's caret. */
-function captureToolbarContext() {
-  if (usesPreviewToolbar()) {
-    if (useBlockPreview) {
-      const target = blockPreviewRef.value?.captureToolbarTarget?.()
-      if (target) {
-        const apply = operation => {
-          const result = operation()
-          if (result === false) ElMessage.info('当前位置不支持此操作，请在正文中放置光标后重试')
-          return result
-        }
-        return {
-          selectedText: target.selectedText || '',
-          release: () => target.release(),
-          runTool: (name, arg) => apply(() => target.runTool(name, arg)),
-          applyFormat: format => apply(() => target.applyFormat(format)),
-        }
-      }
-      return { runTool: () => false, applyFormat: () => false }
+const visualCommands = ['color', 'bg', 'size', 'align', 'sup', 'sub', 'paint', 'clear']
+
+// Bind asynchronous actions to the original editor. Changing tabs and coming
+// back must invalidate a pending action even if the editor is still mounted.
+function captureToolbarContext(kind) {
+  const version = toolbarVersion
+  const preview = usesPreviewToolbar()
+  const valid = () => props.active && !toolbarDisposed && version === toolbarVersion && preview === usesPreviewToolbar()
+  let restore, apply, release, link, selectedText = ''
+  if (preview && useBlockPreview) {
+    const target = blockPreviewRef.value?.captureToolbarTarget?.(kind === 'selection')
+    selectedText = target?.selectedText || ''
+    link = target?.link
+    release = () => target?.release?.()
+    restore = () => target?.restore?.()
+    apply = (name, value) => {
+      if (!target) return false
+      if (kind === 'selection' && name === 'pasteText') return target.runTool('replaceSelectionText', value)
+      if (name === 'formula') return target.insertMath(value.tex, value.display, value.replaceSelection)
+      if (visualCommands.includes(name)) return target.applyFormat({ kind: name, value })
+      return target.runTool(name, value)
     }
+  } else if (!preview) {
+    flushBlockContent()
+    const view = cmView()
+    const doc = view?.state.doc
+    if (kind === 'link') link = sourceLinkAtSelection(view)
+    const selection = view?.state.selection
+    if (selection) selectedText = doc.sliceString(selection.main.from, selection.main.to)
+    restore = () => {
+      if (!view || view !== cmView() || view.state.doc !== doc) return false
+      if (!view.state.selection.eq(selection)) view.dispatch({ selection })
+      view.focus()
+      return true
+    }
+    apply = (name, value) => restore() && runSourceTool(name, value)
+  } else {
     ensurePreviewEditing()
-    previewSelText()
+    selectedText = previewSelText()
     const range = savedPreviewRange?.cloneRange()
-    const restore = () => { if (range) savedPreviewRange = range.cloneRange() }
-    return {
-      selectedText: range?.toString() || '',
-      runTool(name, arg) { restore(); return previewMdTool(name, arg) },
-      applyFormat(format) { restore(); return previewApplyFormat(format) },
+    const el = previewEl()
+    const start = range?.startContainer
+    const anchor = kind === 'link' && (start?.nodeType === 1 ? start : start?.parentElement)?.closest('a[href]')
+    if (anchor && el?.contains(anchor) && anchor.contains(range.endContainer)) {
+      link = { href: anchor.getAttribute('href'), text: anchor.textContent }
     }
-  }
-  flushBlockContent()
-  const view = cmView(editorScrollEl())
-  const doc = view?.state.doc
-  const selection = view?.state.selection
-  const restore = () => {
-    if (!view || view.state.doc !== doc) {
-      ElMessage.info('正文已改变，请重新选择插入位置')
-      return false
+    const content = form.value.content
+    restore = () => {
+      if (!el || previewEl() !== el || content !== form.value.content || (range && !el.contains(range.commonAncestorContainer))) return false
+      if (kind === 'selection' && range?.toString() !== selectedText) return false
+      if (range) savedPreviewRange = range.cloneRange()
+      return previewFocusAndRestore()
     }
-    view.dispatch({ selection })
-    return true
+    apply = (name, value) => {
+      if (!restore()) return false
+      if (link && (name === 'noteLink' || name === 'unlink')) {
+        if (!el.contains(anchor)) return false
+        pvPushUndo()
+        if (name === 'unlink') anchor.replaceWith(...anchor.childNodes)
+        else {
+          anchor.setAttribute('href', value.href)
+          if (anchor.textContent !== value.text) anchor.textContent = value.text
+        }
+        return true
+      }
+      if (!value?.replaceSelection && ['formula', 'image', 'hr', 'table', 'flowchart', 'htmlDemo'].includes(name)) {
+        savedPreviewRange?.collapse(false)
+      }
+      return visualCommands.includes(name) || ['details', 'callout'].includes(name)
+        ? previewApplyFormat({ kind: name, value }) : previewMdTool(name, value)
+    }
   }
   return {
-    selectedText: selection ? view.state.doc.sliceString(selection.main.from, selection.main.to) : '',
-    runTool(name, arg) { return restore() && runSourceTool(name, arg) },
-    applyFormat(format) { return restore() && applySourceFormat(format) },
+    selectedText, link, release,
+    restore() { if (valid()) restore() },
+    runTool(name, value) {
+      if (!valid()) return false
+      const result = apply(name, value)
+      if (result === false) ElMessage.info('当前位置不支持此操作或选区已变化，请重新选择正文')
+      scheduleToolbarState()
+      return result
+    },
   }
 }
 
-/**
- * 工具栏「代码块」：**直接插入一个空代码块**，不再先弹语言选择。
- *
- * <p>为什么去掉那个语言弹窗（用户要求：插入空白的，后面再自己选）：
- * 它是插入路径上多余的一步 —— 点"代码块"的此刻，用户往往还没决定用什么语言（甚至还没开始写），
- * 先被迫选一个反而容易选错，事后还得再改一次。
- *
- * <p>语言的入口没有消失，只是**挪到块上**：
- * <ul>
- *   <li>点预览里代码块左上角的语言名 → 弹同一个语言网格（`onPreviewCodeLangClick`）；</li>
- *   <li>或在源码模式直接写围栏（` ```python `）。</li>
- * </ul>
- * `captureToolbarContext()` 仍然要调：它不只是为"弹窗夺焦点"准备的，
- * 还决定这条工具栏作用于**哪个编辑区**（块编辑器 vs Markdown 源码）。
- */
-function onCodeBlockClick() {
+function executeTool(name, value) {
+  if (!props.active) return false
   const target = captureToolbarContext()
-  target.runTool('codeBlock', '')
-  target.release?.()
+  try { return target.runTool(name, value) }
+  finally { target.release?.() }
 }
-
 function onFlowchartClick() {
-  if (!props.active) return
+  return openInsertion('flowchart')
+}
+function restoreToolbarFocus(keepPainter = false) {
+  if (!keepPainter) cancelPainter()
   const target = captureToolbarContext()
-  try {
-    if (target.runTool('flowchart') !== false) flushBlockContent()
-  } finally {
-    target.release?.()
-  }
+  try { target.restore() }
+  finally { target.release?.() }
 }
-
-// ---- 撤销 / 重做 ----
-/** 源码模式：CodeMirror 用自己的 history（execCommand 无效），
- *  合成 Ctrl+Z / Ctrl+Shift+Z 键盘事件交给 CM 的 keymap 处理 */
-function mdUndoRedo(redo) {
-  if (useBlockPreview && usesPreviewToolbar()) {
-    return redo ? blockPreviewRef.value?.redo() : blockPreviewRef.value?.undo()
-  }
-  if (!useBlockPreview && (previewEditing.value || (readingMode.value && ensurePreviewEditing()))) {
-    return previewUndoRedo(redo)
-  }
-  const content = editorScrollEl()?.querySelector('.cm-content')
-  if (!content) return
-  content.focus()
-  const fire = (key, code, shiftKey) =>
-    content.dispatchEvent(
-      new KeyboardEvent('keydown', { key, code, ctrlKey: true, shiftKey, bubbles: true, cancelable: true })
-    )
-  if (!redo) {
-    fire('z', 'KeyZ', false)
-    return
-  }
-  // CM6 重做绑定：Windows/Linux 是 Ctrl+Y，macOS 才是 Cmd+Shift+Z —— 先试 Y，文档没变再补 Shift+Z
-  const v = cmView(editorScrollEl())
-  const before = v ? v.state.doc.toString() : null
-  fire('y', 'KeyY', false)
-  if (v && v.state.doc.toString() === before) fire('z', 'KeyZ', true)
-}
-
-// ---- 格式刷（语雀式：取源选区格式 → 刷到目标选区）----
-const formatPainter = reactive({ active: false, before: '', after: '' })
-
-/** 采集源码选区的最外层格式包裹（** * ~~ ` 或 <font>/<mark> 等内联标签） */
-function collectSourceFormat() {
-  const v = cmView(editorScrollEl())
-  if (!v) return false
-  const { from, to } = v.state.selection.main
-  if (from === to) return false
-  const text = v.state.sliceDoc(from, to)
-  let m = text.match(/^(\*\*|~~|\*)([\s\S]+)\1$/) || text.match(/^(`)([\s\S]+)`$/)
-  if (m) {
-    formatPainter.before = m[1]
-    formatPainter.after = m[1]
-    return true
-  }
-  m = text.match(/^(<(font|mark|u|s|sup|sub|code)\b[^>]*>)([\s\S]+)<\/\2>$/)
-  if (m) {
-    formatPainter.before = m[1]
-    formatPainter.after = `</${m[2]}>`
-    return true
-  }
-  return false
-}
-
-/** 采集预览选区的内联格式标签链（font/mark/u/s/sup/sub/b/i/code 及其样式） */
-function collectPreviewFormat() {
-  const el = previewEl()
-  const sel = window.getSelection()
-  if (!el || !sel || sel.isCollapsed || !sel.anchorNode) return false
-  let node = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement
-  const chain = []
-  while (node && node !== el && el.contains(node)) {
-    if (/^(FONT|MARK|U|S|STRIKE|DEL|SUP|SUB|B|STRONG|I|EM|CODE)$/.test(node.tagName)) chain.unshift(node)
-    node = node.parentElement
-  }
-  if (!chain.length) return false
-  formatPainter.before = chain.map((n) => n.outerHTML.slice(0, n.outerHTML.indexOf('>') + 1)).join('')
-  formatPainter.after = chain.map((n) => `</${n.tagName.toLowerCase()}>`).reverse().join('')
-  return true
-}
-
-/** 格式刷按钮：第一次点 = 取格式；第二次点（选中目标后）= 刷上并复位 */
-function formatPainterClick() {
-  const inPreview = previewEditing.value || (readingMode.value && ensurePreviewEditing())
-  if (!formatPainter.active) {
-    const got = inPreview ? collectPreviewFormat() : collectSourceFormat()
-    if (!got) {
-      ElMessage.info('先拖选一段带格式（加粗/颜色/高亮等）的文字')
-      return
+function onToolbarCommand(name, value) {
+  if (!props.active || !noteReady.value) return
+  if (name === 'painter') {
+    if (value === 2 && painter.value) {
+      painter.value = 'locked'
+    } else if (painter.value) cancelPainter()
+    else {
+      const state = currentToolbarState()
+      if (disabledTool(state, name)) return
+      paintSample = formatSample(state)
+      if (!Object.keys(paintSample).length) return ElMessage.info('请选择样式一致的文字取样')
+      painter.value = 'once'
+      if (value === 0) restoreToolbarFocus(true)
     }
-    formatPainter.active = true
-    ElMessage.success('已取格式，选中目标文字后再点一次格式刷')
     return
   }
-  if (inPreview) previewWrap(formatPainter.before, formatPainter.after, '文本')
-  else mdWrap(formatPainter.before, formatPainter.after)
-  formatPainter.active = false
-}
-
-// ---- 工具条「正文∨」与「对齐∨」下拉（语雀式，自绘小浮层，风格同块菜单）----
-const paraMenuOpen = ref(false)
-const alignMenuOpen = ref(false)
-/** 菜单 fixed 定位坐标（.ed-tools 有 overflow-x:auto，absolute 会被裁，必须 fixed） */
-const toolMenuPos = ref({ x: 0, y: 0 })
-const toolMenuRef = ref(null)
-let toolMenuAnchor = null
-function positionToolMenu() {
-  if (!toolMenuRef.value || !toolMenuAnchor?.isConnected) return
-  const rect = toolMenuAnchor.getBoundingClientRect()
-  const width = toolMenuRef.value.offsetWidth
-  const height = toolMenuRef.value.offsetHeight
-  const viewportWidth = document.documentElement.clientWidth
-  const viewportHeight = window.innerHeight
-  const below = rect.bottom + 5
-  const top = below + height <= viewportHeight - 8 ? below : rect.top - height - 5
-  toolMenuPos.value = {
-    x: Math.max(8, Math.min(rect.left, viewportWidth - width - 8)),
-    y: Math.max(8, Math.min(top, viewportHeight - height - 8)),
+  cancelPainter()
+  if (name === 'undo' || name === 'redo') {
+    if (!usesPreviewToolbar()) runSourceTool(name)
+    else if (useBlockPreview) blockPreviewRef.value?.[name]?.()
+    else previewUndoRedo(name === 'redo')
+    return scheduleToolbarState()
   }
+  if (name === 'tableSize') return openInsertion('table')
+  if (name === 'flowchart') return onFlowchartClick()
+  if (name === 'mindmap') return openInsertion('mindmap')
+  if (['link', 'formula', 'image', 'details', 'callout', 'htmlDemo'].includes(name)) return openInsertion(name)
+  return executeTool(name, name === 'codeBlock' ? '' : value)
 }
-function closeToolMenus() {
-  paraMenuOpen.value = false
-  alignMenuOpen.value = false
-  toolMenuAnchor?.focus({ preventScroll: true })
-}
-function openToolMenu(which, e) {
-  const willOpen = which === 'para' ? !paraMenuOpen.value : !alignMenuOpen.value
-  if (willOpen) {
-    toolMenuAnchor = e.currentTarget
-    const r = e.currentTarget.getBoundingClientRect()
-    toolMenuPos.value = { x: r.left, y: r.bottom + 5 }
+function onSelectionCommand(name, value) {
+  if (!props.active || !noteReady.value || insertionTarget || painter.value) return
+  const state = currentToolbarState()
+  if (!state.hasSelection || disabledTool(state, name)) return
+  if (name === 'agent') {
+    const target = captureToolbarContext('selection')
+    const text = target.selectedText
+    target.release?.()
+    if (!text.trim()) return
+    flushBlockContent()
+    publishAgentNote()
+    const message = agentSelectionMessage(form.value.title, text)
+    window.dispatchEvent(new CustomEvent('lh-agent-compose', { detail: { message } }))
+    return
   }
-  paraMenuOpen.value = which === 'para' ? willOpen : false
-  alignMenuOpen.value = which === 'align' ? willOpen : false
-  if (willOpen) nextTick(positionToolMenu)
+  const canReplace = !disabledTool(state, 'codeBlock') && !disabledTool(state, 'pasteText') && !disabledTool(state, 'replaceSelectionText')
+  if (selectionActions.includes(name)) return openInsertion('selection', { action: name, canReplace })
+  if (name === 'formula') return !disabledTool(state, 'codeBlock') && openInsertion('formula', { convert: true })
+  onToolbarCommand(name, value)
 }
-const PARA_ITEMS = [
-  { key: 'para', label: '正文' },
-  { key: 'h1', label: '一级标题' },
-  { key: 'h2', label: '二级标题' },
-  { key: 'h3', label: '三级标题' },
-  { key: 'h4', label: '四级标题' },
-  { key: 'quote', label: '引用' },
-]
-const ALIGN_ITEMS = [
-  { key: 'left', label: '左对齐', icon: '<path d="M4.5 6h15M4.5 12h9M4.5 18h13"/>' },
-  { key: 'center', label: '居中', icon: '<path d="M4.5 6h15M7.5 12h9M5.5 18h13"/>' },
-  { key: 'right', label: '右对齐', icon: '<path d="M4.5 6h15M10.5 12h9M9.5 18h11"/>' },
-]
-function pickPara(key) {
-  paraMenuOpen.value = false
-  mdTool(key)
+function onToolbarShortcut(event) {
+  if (!props.active || event.defaultPrevented || !event.target.closest('.tiptap, .pane-editor .cm-content, [contenteditable=true]')) return
+  if (event.target.closest('input,textarea,[contenteditable=false],.block-preview .cm-content')) return
+  const key = shortcutTool(event)
+  if (!key || disabledTool(currentToolbarState(), key)) return
+  event.preventDefault()
+  event.stopPropagation()
+  onToolbarCommand(key)
 }
-function pickAlign(key) {
-  alignMenuOpen.value = false
-  applyFormat({ kind: 'align', value: key })
-}
-/** 点下拉以外区域收起（与块手柄的 onDocMouseDown 同一套路） */
-function onDocDownToolMenus(e) {
-  if (!props.active) return
-  if (e.target.closest?.('.tb-dd') || e.target.closest?.('.tb-menu')) return
-  paraMenuOpen.value = false
-  alignMenuOpen.value = false
+function finishPaint(event) {
+  if (!painter.value || !props.active || !event.target.closest('.tiptap, .pane-editor .cm-content, .md-editor-preview')) return
+  if (event.type === 'keyup' && !(event.shiftKey && /^(Arrow|End|Home|Page)/.test(event.key))) return
+  if (event.type === 'pointerup' && event.button !== 0) return
+  if (paintFrame) cancelAnimationFrame(paintFrame)
+  paintFrame = requestAnimationFrame(() => {
+    paintFrame = 0
+    if (!painter.value || !props.active || toolbarDisposed) return
+    const state = currentToolbarState()
+    if (!state.hasSelection || disabledTool(state, 'painter')) return
+    if (executeTool('paint', paintSample) && painter.value !== 'locked') cancelPainter()
+  })
 }
 
 // ---- 预览编辑：直接在可编辑预览区套格式（execCommand/insertHTML，反推时由 Turndown 还原）----
@@ -2363,6 +2274,7 @@ function onSourceFocusIn() {
   flushBlockContent()
   scrollSyncSource = 'editor'
   toolbarSide = 'editor'
+  scheduleToolbarState()
 }
 
 function onSourcePointerDown() {
@@ -2765,96 +2677,6 @@ function askCodeLang(title = '选择代码语言') {
   })
 }
 
-/**
- * 让用户填一个地址（链接 / 图片）。
- *
- * <p>为什么不用 `window.prompt`（原来是它）：
- * <ol>
- *   <li>样式是浏览器原生弹窗，和这个界面完全不搭；</li>
- *   <li>部分浏览器/嵌入式 webview 会**直接屏蔽** prompt（返回 null），功能静默失效；</li>
- *   <li>在 headless/自动化环境里它还会**永久阻塞页面** —— 我自己写审计脚本时就被它卡死过一次。</li>
- * </ol>
- * 换成 Element Plus 的输入弹层（项目里其它确认框本来就用它），取消/空值一律当"没填"处理。
- *
- * @returns {Promise<string|null>} 去掉首尾空白的地址；取消或空值返回 null
- */
-function askUrl(title, initial) {
-  return ElMessageBox.prompt(title, title, {
-    inputValue: initial,
-    confirmButtonText: '插入',
-    cancelButtonText: '取消',
-    inputPlaceholder: 'https://…',
-  })
-    .then(({ value }) => {
-      const v = (value || '').trim()
-      return v === '' || v === initial ? null : v
-    })
-    .catch(() => null)
-}
-
-/**
- * 问一段 LaTeX 公式（与 askUrl 同样的理由：原生 prompt 会被 webview 屏蔽、在自动化里会卡死页面）。
- * 前后带 `$$` 视为块级（独立成行），否则行内。
- */
-function askLatex() {
-  return ElMessageBox.prompt('用 LaTeX 写公式：行内直接写（如 x^2）；要独立成行就在前后加 $$', '插入公式', {
-    inputType: 'textarea',
-    inputPlaceholder: String.raw`\frac{-b \pm \sqrt{b^2-4ac}}{2a}`,
-    confirmButtonText: '插入',
-    cancelButtonText: '取消',
-  })
-    .then(({ value }) => String(value || '').trim() || null)
-    .catch(() => null)
-}
-
-/**
- * 工具栏「公式」：用 LaTeX 在光标处插入公式。
- *
- * 两条落点各走各的路（靠 captureToolbarContext 判断当前作用于哪一栏，与其它工具一致）：
- * · 阅读模式（块编辑器）→ 插入数学**节点**（视觉由 KaTeX 渲染，存的是 LaTeX，双击可再改）；
- * · 源码对照（源码 / md-editor 预览）→ 插入 `$…$` / `$$…$$` 文本，与手写一致。
- */
-async function onFormulaInsert() {
-  const target = captureToolbarContext()
-  const raw = await askLatex()
-  if (!raw) {
-    target.release?.()
-    return
-  }
-  const block = /^\$\$([\s\S]+?)\$\$$/.exec(raw)
-  const tex = (block ? block[1] : raw.replace(/^\$+|\$+$/g, '')).trim()
-  if (!tex) {
-    target.release?.()
-    return
-  }
-  const display = !!block
-  // 只有「阅读模式」才是块编辑器那一栏；源码对照下（左右两栏）都按 Markdown 文本插入，
-  // 否则会把节点插到当前看不见的那一栏里去。
-  if (readingMode.value && useBlockPreview) {
-    if (blockPreviewRef.value?.insertMath(tex, display) !== false) {
-      ElMessage.success(display ? '已插入块级公式' : '已插入行内公式')
-    }
-  } else {
-    const text = display ? `\n\n$$\n${tex}\n$$\n\n` : `$${tex}$`
-    // 源码栏必须**逐字**插入：走 md-editor 的 insert 会被做 Markdown 转义（实测 `\int` 变 `\\int`、
-    // `_` 变 `\_`，公式直接废掉）。这里用与 runSourceTool 同一套 CodeMirror 原语直接改文档。
-    const view = cmView(editorScrollEl())
-    if (view) {
-      const sel = view.state.selection.main
-      view.dispatch({
-        changes: { from: sel.from, to: sel.to, insert: text },
-        selection: { anchor: sel.from + text.length },
-        scrollIntoView: true,
-      })
-      view.focus()
-    } else {
-      target.runTool('markdown', text)
-    }
-    ElMessage.success(display ? '已插入块级公式' : '已插入行内公式')
-  }
-  target.release?.()
-}
-
 /** 预览区里能作为"块"的标签：块级插入要挂到它的兄弟位置 */
 const BLOCK_SELECTOR = 'p,li,h1,h2,h3,h4,h5,h6,blockquote,pre,table,details,div,hr,ul,ol'
 
@@ -2872,14 +2694,19 @@ const BLOCK_SELECTOR = 'p,li,h1,h2,h3,h4,h5,h6,blockquote,pre,table,details,div,
  * 的兄弟位置（找不到块就追加到末尾）。@param placeholderSelected 是否把新块内的文字选中，
  * 方便用户直接打字替换（只在正文是占位文字时才选，避免覆盖用户选中的内容）。
  */
-function previewInsertBlock(el, placeholderSelected = false) {
+function previewInsertBlock(el, placeholderSelected = false, consume = false) {
   const host = previewEl()
   if (!host || !previewFocusAndRestore()) return false
   pvPushUndo()
   const sel = window.getSelection()
   let block = null
   if (sel && sel.rangeCount > 0) {
-    const node = sel.getRangeAt(0).startContainer
+    const range = sel.getRangeAt(0)
+    if (consume && !range.collapsed) {
+      range.deleteContents()
+      savedPreviewRange = range.cloneRange()
+    }
+    const node = range.startContainer
     const start = node.nodeType === 1 ? node : node.parentElement
     block = start ? start.closest(BLOCK_SELECTOR) : null
     if (block && !host.contains(block)) block = null
@@ -2910,20 +2737,20 @@ function previewInsertBlock(el, placeholderSelected = false) {
  * 现在**直接构造 DOM**（textContent 赋值，不经过 HTML 解析），从根上绕开这两次踩坑，
  * 并且把占位文字选中（与源码路径 insertBlock 的行为对齐），用户可以直接打字替换。
  */
-function previewInsertDetails(selectedText) {
+function previewInsertDetails(selectedText, title) {
   const el = previewEl()
   if (!el || !previewFocusAndRestore()) return
   const text = (selectedText || '').trim()
 
   const details = document.createElement('details')
   const summary = document.createElement('summary')
-  summary.textContent = '点击展开'
+  summary.textContent = title || '点击展开'
   const body = document.createElement('p')
   body.textContent = text || DETAILS_PLACEHOLDER
   details.append(summary, body)
 
   // 复用统一的块级插入（构造 DOM + 插到光标块之后），并选中占位文字
-  previewInsertBlock(details, !text)
+  return previewInsertBlock(details, !text, !!text)
 }
 
 /** 用标签包住预览里的选中文字（无选中时插入占位） */
@@ -2956,14 +2783,16 @@ function previewWrap(before, after, placeholder = '文本') {
 /** Markdown 工具条 → 预览区等价操作（Turndown 可反向还原的标签/命令） */
 function previewMdTool(name, arg) {
   switch (name) {
+    case 'htmlDemo':
     case 'flowchart': {
       const pre = document.createElement('pre')
       const code = document.createElement('code')
-      code.className = 'language-mermaid'
-      code.textContent = DEFAULT_FLOWCHART_SOURCE
+      code.className = name === 'htmlDemo' ? 'language-html' : 'language-mermaid'
+      code.textContent = arg?.source || DEFAULT_FLOWCHART_SOURCE
       pre.append(code)
-      return previewInsertBlock(pre, true)
+      return previewInsertBlock(pre, !arg?.source, arg?.replaceSelection)
     }
+    case 'pasteText': return previewExec('insertText', arg)
     case 'noteLink': return previewInsertHtml(`<a href="${escapeHtml(arg.href)}">${escapeHtml(arg.text)}</a>`)
     case 'undo': return previewUndoRedo(false)
     case 'redo': return previewUndoRedo(true)
@@ -2994,23 +2823,15 @@ function previewMdTool(name, arg) {
     case 'hr':
       return previewInsertBlock(document.createElement('hr'))
     case 'inlineCode': return previewWrap('<code>', '</code>', '代码')
-    case 'link': {
-      // 先取选区（会把选区存进 savedPreviewRange），弹层关掉后再插 —— 否则焦点在弹层上，
-      // 插进去的位置就没了。原来用 window.prompt，现在换成页内弹层（见 askUrl 的说明）。
-      const text = previewSelText()
-      askUrl('链接地址', 'https://').then((url) => {
-        if (!url) return
-        // 链接是**行内**元素：插在光标处正是期望行为，继续走 execCommand
-        previewInsertHtml(`<a href="${url}">${escapeHtml(text || url)}</a>`)
-      })
-      return
+    case 'formula': {
+      const text = arg.display ? '$$' + arg.tex + '$$' : '$' + arg.tex + '$'
+      return previewInsertHtml(escapeHtml(text))
     }
     case 'image': {
-      askUrl('图片地址', 'https://').then((url) => {
-        if (!url) return
-        previewInsertHtml(`<img src="${url}" alt="图片描述" />`)
-      })
-      return
+      const image = document.createElement('img')
+      image.src = arg.src
+      image.alt = arg.alt || ''
+      return previewInsertHtml(image.outerHTML)
     }
     case 'codeBlock': {
       // 工具栏插入时传的是**空串**（= 无语言的空块）；没传 arg 的调用方沿用上次选过的语言。
@@ -3040,18 +2861,20 @@ function previewMdTool(name, arg) {
       return
     }
     case 'table': {
+      const cells = tableCells(arg)
+      if (!cells) return false
       const table = document.createElement('table')
-      const thead = table.createTHead()
-      const hr = thead.insertRow()
-      for (const label of ['列A', '列B']) {
+      const header = table.createTHead().insertRow()
+      for (const label of cells[0]) {
         const th = document.createElement('th')
         th.textContent = label
-        hr.append(th)
+        header.append(th)
       }
       const tbody = table.createTBody()
-      const bodyRow = tbody.insertRow()
-      bodyRow.insertCell().textContent = ' '
-      bodyRow.insertCell().textContent = ' '
+      for (const row of cells.slice(1)) {
+        const tr = tbody.insertRow()
+        for (const cell of row) tr.insertCell().textContent = cell
+      }
       return previewInsertBlock(table)
     }
   }
@@ -3059,25 +2882,18 @@ function previewMdTool(name, arg) {
 
 /** 富文本格式条（颜色/字号/上下标等）→ 预览区等价操作 */
 function previewApplyFormat({ kind, value }) {
-  switch (kind) {
-    case 'color': return previewWrap(`<font style="color: ${value}">`, '</font>')
-    case 'bg': return previewWrap(`<font style="background-color: ${value}">`, '</font>')
-    case 'size': return previewWrap(`<font style="font-size: ${value}px">`, '</font>')
-    case 'mark': return previewWrap('<mark>', '</mark>', '高亮文字')
-    case 'underline': return previewExec('underline')
-    case 'strike': return previewExec('strikeThrough')
-    case 'sup': return previewWrap('<sup>', '</sup>', '2')
-    case 'sub': return previewWrap('<sub>', '</sub>', '2')
-    case 'center': {
-      const text = previewSelText()
-      return previewInsertBlock(
-        Object.assign(document.createElement('p'), {
-          style: 'text-align: center',
-          textContent: text || '居中文字',
-        }),
-        !text,
-      )
+  if (kind !== 'align' && visualCommands.includes(kind)) {
+    const patch = appearancePatch(kind, value, currentToolbarState())
+    if (!patch) return false
+    if (!savedPreviewRange || savedPreviewRange.collapsed) {
+      if (kind === 'sup' || kind === 'sub') return previewExec(kind === 'sup' ? 'superscript' : 'subscript')
+      if (kind === 'clear') return previewExec('removeFormat')
+      if (value && (kind === 'bg' || kind === 'color')) return previewExec(kind === 'bg' ? 'hiliteColor' : 'foreColor', value)
+      return false
     }
+    return applyPreviewAppearance(previewEl(), savedPreviewRange, patch, pvPushUndo) && previewFocusAndRestore()
+  }
+  switch (kind) {
     case 'align': {
       // 段落对齐：作用于光标所在块（左对齐 = 移除对齐样式）
       if (!previewFocusAndRestore()) return
@@ -3090,7 +2906,7 @@ function previewApplyFormat({ kind, value }) {
       return
     }
     case 'details': {
-      return previewInsertDetails(previewSelText())
+      return previewInsertDetails(previewSelText(), value?.title)
     }
     case 'callout': {
       const text = previewSelText()
@@ -3098,16 +2914,11 @@ function previewApplyFormat({ kind, value }) {
       // 原来用 insertHTML 在段落中间插 `<div class="md-callout">`，实测被浏览器降级成
       // 一串行内 <span>（只剩个底色），还把原段落劈成两半 —— 用户看到的就是"提示框没生效"。
       const div = document.createElement('div')
-      div.className = 'md-callout md-callout-tip'
+      for (const [key, attr] of Object.entries(calloutAttrs(value?.type, value?.title))) div.setAttribute(key, attr)
       const p = document.createElement('p')
       p.textContent = text || '提示内容'
       div.append(p)
-      return previewInsertBlock(div, !text)
-    }
-    case 'clear': {
-      const text = previewSelText()
-      if (text) previewInsertHtml(escapeHtml(text))
-      return
+      return previewInsertBlock(div, !text, !!text)
     }
   }
 }
@@ -3234,7 +3045,7 @@ const CONV_ITEMS = [
   { key: 'ol', label: '有序列表', icon: '<path d="M9.5 6.5h10M9.5 12h10M9.5 17.5h10"/><path d="M4 5.2 5.2 4.5V8M3.8 10.7c.2-.5.8-.8 1.3-.6.6.2.9.8.6 1.3l-1.9 2.4h2.4"/>' },
   { key: 'todo', label: '待办', icon: '<rect x="4" y="4.5" width="15" height="15" rx="2"/><path d="m8 12 2.5 2.5L16 9"/>' },
   { key: 'code', label: '代码块', icon: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="m9.5 10-1.8 2 1.8 2M14.5 10l1.8 2-1.8 2"/>' },
-  { key: 'callout', label: '高亮块', icon: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9.5h8M8 12h8M8 14.5h5"/>' },
+  { key: 'callout', label: '提示块', icon: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9.5h8M8 12h8M8 14.5h5"/>' },
   { key: 'quote', label: '引用', icon: '<path d="M9.5 7.5c-2.6.6-4 2.3-4 5v4h5v-5h-3c0-1.6.7-2.7 2-3.2Zm9 0c-2.6.6-4 2.3-4 5v4h5v-5h-3c0-1.6.7-2.7 2-3.2Z"/>' },
   { key: 'details', label: '折叠块', icon: '<path d="M4 6h16M4 12h10M4 18h10"/><path d="m17 10 3 3-3 3"/>' },
 ]
@@ -3365,7 +3176,7 @@ function blockConvert(key) {
     }
     case 'callout': {
       const d = document.createElement('div')
-      d.className = 'md-callout md-callout-tip'
+      for (const [key, attr] of Object.entries(calloutAttrs('tip'))) d.setAttribute(key, attr)
       const p = document.createElement('p')
       if (blk.tagName === 'PRE' || blk.tagName === 'TABLE' || blk.tagName === 'DETAILS') p.textContent = blk.innerText
       else p.innerHTML = blk.innerHTML
@@ -3788,8 +3599,7 @@ watch(() => props.active, async active => {
     if (!useBlockPreview && previewUnsynced.value) syncPreviewToSource(true)
     clearTimeout(noteLinkRevealTimer)
     noteLinkRevealSeq++
-    noteLinkVisible.value = false
-    releaseNoteLinkTarget()
+    discardInsertion()
     if (!isNoteEditorRoute(route)) {
       focusMode.value = false
       window.dispatchEvent(new CustomEvent(AGENT_NOTE_CONTEXT_EVENT, { detail: null }))
@@ -3815,7 +3625,6 @@ onMounted(async () => {
   window.addEventListener(AGENT_NOTE_UPDATED_EVENT, onAgentNoteUpdated)
   window.addEventListener(AGENT_NOTE_PREPARE_EVENT, onAgentPrepare)
   window.addEventListener(AGENT_NOTE_INSERT_EVENT, onAgentInsert)
-  document.addEventListener('mousedown', onDocDownToolMenus)
   const initializingNew = isNew.value
   const startupSeq = loadSeq
   // Existing note content is the first request and never waits for metadata.
@@ -3856,7 +3665,7 @@ onBeforeUnmount(() => {
   noteLinkRevealSeq++
   clearTimeout(noteLinkRevealTimer)
   clearTimeout(previewBlurTimer)
-  releaseNoteLinkTarget()
+  discardInsertion()
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('lh-meta-changed', loadMeta)
   window.removeEventListener('keydown', onGlobalKeydown)
@@ -3868,7 +3677,9 @@ onBeforeUnmount(() => {
   window.removeEventListener(AGENT_NOTE_INSERT_EVENT, onAgentInsert)
   // 离开笔记页：广播"现在没开笔记"，面板的主操作随之回退成「保存为笔记」
   if (props.active) window.dispatchEvent(new CustomEvent(AGENT_NOTE_CONTEXT_EVENT, { detail: null }))
-  document.removeEventListener('mousedown', onDocDownToolMenus)
+  toolbarDisposed = true
+  if (toolbarFrame) cancelAnimationFrame(toolbarFrame)
+  cancelPainter()
   document.removeEventListener('keydown', onPreviewKeydown)
   if (boundSourceScroller) boundSourceScroller.removeEventListener('scroll', onEditorScroll)
   boundSourceScroller = null
@@ -3909,7 +3720,28 @@ onBeforeUnmount(() => {
     <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon>
       <el-button text @click="loadNote">重试加载</el-button>
     </el-alert>
-    <NoteLinkDialog v-model="noteLinkVisible" :current-note-id="id" :current-title="form.title" :current-content="form.content" :initial-text="noteLinkText" @insert="insertNoteLink" />
+    <template v-if="insertion">
+      <NoteSelectionActions v-if="insertion.kind === 'selection'" :action="insertion.action" :text="insertion.text"
+                            :can-replace="insertion.canReplace" @replace="insertion.replace" @close="insertion.close(false)" />
+      <NoteFormulaDialog v-else-if="insertion.kind === 'formula'" :initial-replace="insertion.convert" :model-value="true" :initial-text="insertion.text"
+                         @insert="insertion.insert" @update:model-value="insertion.close" />
+      <NoteTableDialog v-else-if="insertion.kind === 'table'" :model-value="true"
+                       :initial-cells="insertion.cells" :pasted-text="insertion.pastedText"
+                       @insert="insertion.insert" @plain="insertion.plain" @update:model-value="insertion.close" />
+      <NoteLinkDialog v-else-if="insertion.kind === 'link'" :model-value="true"
+                      :current-note-id="id" :current-title="form.title" :current-content="form.content"
+                      :initial-text="insertion.text" :initial-href="insertion.href"
+                      @insert="insertion.insert" @unlink="insertion.unlink" @update:model-value="insertion.close" />
+      <NoteImageDialog v-else-if="insertion.kind === 'image'" :model-value="true"
+                       :initial-file="insertion.file" :initial-text="insertion.text"
+                       @insert="insertion.insert" @update:model-value="insertion.close" />
+      <NoteHtmlDialog v-else-if="insertion.kind === 'htmlDemo'" :model-value="true" :initial-text="insertion.text"
+                      @insert="insertion.insert" @update:model-value="insertion.close" />
+      <NoteDiagramDialog v-else-if="insertion.kind === 'flowchart'" :model-value="true" :initial-text="insertion.text"
+                         @insert="insertion.insert" @update:model-value="insertion.close" />
+      <NoteContainerDialog v-else :model-value="true" :kind="insertion.kind" :has-selection="!!insertion.text" :initial-text="insertion.text"
+                           @insert="insertion.insert" @update:model-value="insertion.close" />
+    </template>
     <!-- ======== 顶部第一行：返回 · 标题 · 分类 · 标签 · 保存状态 · AI助手 · 更多 · 保存 ========
          阅读模式**保留**这一行（用户要求：阅读时工具栏不消失，并冻结在顶部）；只把右端的
          「保存」旁边多一个「退出阅读」，因为原来的极简顶栏已经去掉了。 -->
@@ -3920,16 +3752,16 @@ onBeforeUnmount(() => {
         </svg>
       </button>
 
-      <input ref="titleInputRef" v-model="form.title" class="title-input" aria-label="笔记标题" placeholder="输入笔记标题…" maxlength="200" />
+      <input ref="titleInputRef" v-model="form.title" class="title-input" aria-label="笔记标题" :title="form.title" placeholder="输入笔记标题…" maxlength="200" />
 
       <el-select v-model="form.folderId" class="mini-select folder" aria-label="笔记文件夹" title="笔记所属文件夹，修改后保存生效" filterable>
         <el-option label="未收纳" :value="0" />
         <el-option v-for="folder in folderOptions" :key="folder.id" :label="folder.path" :value="folder.id" />
       </el-select>
-      <el-select v-model="form.categoryId" placeholder="分类" clearable class="mini-select cat" size="default">
+      <el-select v-model="form.categoryId" placeholder="分类" aria-label="笔记分类" clearable class="mini-select cat" size="default">
         <el-option v-for="c in categories" :key="c.id" :label="'　'.repeat(c.depth) + c.name" :value="c.id" />
       </el-select>
-      <el-select v-model="form.tagIds" multiple placeholder="标签" clearable collapse-tags collapse-tags-tooltip class="mini-select tag" size="default">
+      <el-select v-model="form.tagIds" multiple placeholder="标签" aria-label="笔记标签" clearable collapse-tags collapse-tags-tooltip class="mini-select tag" size="default">
         <el-option v-for="t in tags" :key="t.id" :label="t.name" :value="t.id" />
       </el-select>
 
@@ -3947,10 +3779,11 @@ onBeforeUnmount(() => {
       >重试保存</button>
 
       <!-- AI 动作直接放顶栏：原来是「点开 AI 助手 → 再选一项」，两步。
-           「打开 AI 对话」已移除 —— 右下角本来就有常驻的智能体悬浮入口，属于重复入口。
+           智能体对话由全局工具栏提供入口。
            默认无边框保持安静，hover 才浮出底色；实心主操作只留给右侧「保存」。 -->
       <button
         class="ai-act"
+        aria-label="润色"
         type="button"
         :disabled="aiBusy"
         title="AI 润色：修正错别字、语病、术语大小写与标点（长文自动分段，弹窗内显示进度）"
@@ -3965,6 +3798,7 @@ onBeforeUnmount(() => {
 
       <button
         class="ai-act"
+        aria-label="整理格式"
         type="button"
         :disabled="aiBusy"
         title="整理格式：规范标题层级、列表、表格与代码块语言标注（长文自动分段，弹窗内显示进度）"
@@ -3979,6 +3813,7 @@ onBeforeUnmount(() => {
 
       <button
         class="read-exit"
+        :aria-label="readingMode ? '源码对照' : '阅读模式'"
         type="button"
         @click="toggleReading"
         :title="readingMode
@@ -3993,11 +3828,12 @@ onBeforeUnmount(() => {
             <path d="M7 3.5h7a3 3 0 0 1 3 3V20.5H7a3 3 0 0 1-3-3v-11a3 3 0 0 1 3-3Z" />
             <path d="M10 9h4M10 12h4M10 15h2" />
           </svg>
-        </span>{{ readingMode ? '源码对照' : '阅读模式' }}
+        </span><span class="action-name">{{ readingMode ? '源码对照' : '阅读模式' }}</span>
       </button>
 
       <button
         class="read-exit outline-toggle"
+        aria-label="大纲"
         :class="{ on: outlineShown }"
         type="button"
         :aria-expanded="outlineShown"
@@ -4007,7 +3843,7 @@ onBeforeUnmount(() => {
         @click="toggleOutline"
       >
         <span class="btn-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 6h14M5 12h9M5 18h12" /></svg></span>
-        大纲
+        <span class="action-name">大纲</span>
       </button>
 
       <el-dropdown trigger="click" @command="moreCommand">
@@ -4018,10 +3854,10 @@ onBeforeUnmount(() => {
         </button>
         <template #dropdown>
           <el-dropdown-menu>
-            <el-dropdown-item v-if="!isNew" command="() => exportNote('md')">
+            <el-dropdown-item v-if="!isNew" command="exportMd">
               <span class="dd-ico"><svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14" /></svg></span>导出 Markdown (.md)
             </el-dropdown-item>
-            <el-dropdown-item v-if="!isNew" command="() => exportNote('html')">
+            <el-dropdown-item v-if="!isNew" command="exportHtml">
               <span class="dd-ico"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z" /><path d="M3.4 12h17.2M12 3c2.35 2.55 3.55 5.55 3.55 9S14.35 18.45 12 21c-2.35-2.55-3.55-5.55-3.55-9S9.65 5.55 12 3Z" /></svg></span>导出网页 HTML
             </el-dropdown-item>
             <el-dropdown-item command="insertTemplate" divided>
@@ -4051,121 +3887,11 @@ onBeforeUnmount(() => {
       <template #title>库中的笔记已更新，当前草稿已保留。<el-button link type="primary" @click="reloadAfterAgentEdit">加载最新笔记</el-button></template>
     </el-alert>
 
-    <!-- ======== 顶部第二行：语雀式工具条（单栏阅读模式也保留，作用于那一栏正文；源码对照下作用于当前有焦点的编辑区） ======== -->
-    <div
-      ref="toolsRef"
-      class="ed-tools"
-      :class="{ 'has-left': toolsScroll.left, 'has-right': toolsScroll.right }"
-      v-if="showTools"
-      @mousedown.prevent
-      @scroll="updateToolsScroll"
-      @wheel="onToolsWheel"
-    >
-      <template v-if="showTools">
-        <!-- 撤销/重做/格式刷（语雀最左组） -->
-        <button class="tb" type="button" title="撤销 (Ctrl+Z)" @click="mdTool('undo')">
-          <svg viewBox="0 0 24 24"><path d="M8.5 5.5 4.5 9.5l4 4M4.5 9.5h9a5.5 5.5 0 0 1 0 11h-2" /></svg>
-        </button>
-        <button class="tb" type="button" title="重做 (Ctrl+Y)" @click="mdTool('redo')">
-          <svg viewBox="0 0 24 24"><path d="m15.5 5.5 4 4-4 4M19.5 9.5h-9a5.5 5.5 0 0 0 0 11h2" /></svg>
-        </button>
-        <button class="tb tb-painter" type="button" :class="{ on: formatPainter.active }" title="格式刷：先选带格式文字点我，再选目标文字点我" @click="formatPainterClick">
-          <!--
-            刷子图标（Lucide `paintbrush`，MIT）。
-            选它的过程：把 5 个候选按真实尺寸（16px）与放大尺寸渲染出来对比过 ——
-            原来的自绘曲线在 16px 下像一个"小勾/音符"（用户："都不是刷子"）；
-            Lucide `brush`（笔+颜料团）和自绘扁刷在 16px 下都像**笔**；`paintbrush-2` 像铲子。
-            只有这一条是"斜置宽头刷 + 三根刷毛 + 手柄"，两个尺寸下都一眼认得出是刷子。
-          -->
-          <svg viewBox="0 0 24 24">
-            <path d="m14.622 17.897-10.68-2.913" />
-            <path d="M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0z" />
-            <path d="M9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15" />
-          </svg>
-        </button>
-
-        <i class="tb-sep" />
-
-        <!-- 段落类型（语雀「正文 ∨」） -->
-        <div class="tb-dd">
-          <button class="tb tb-para" type="button" :class="{ on: paraMenuOpen }" title="段落类型" :aria-expanded="paraMenuOpen" aria-haspopup="true"
-            @click="openToolMenu('para', $event)">
-            正文<svg class="tb-caret" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></svg>
-          </button>
-          <div v-if="paraMenuOpen" ref="toolMenuRef" class="tb-menu" :style="{ left: toolMenuPos.x + 'px', top: toolMenuPos.y + 'px' }" @mousedown.prevent @click.stop @keydown.esc.stop="closeToolMenus">
-            <button v-for="it in PARA_ITEMS" :key="it.key" class="tb-menu-item" type="button" @click="pickPara(it.key)">
-              <span class="tbm-key" :class="{ txt: it.key === 'para' }">{{ it.key === 'para' ? 'T' : it.key === 'quote' ? '❝' : it.key.toUpperCase() }}</span>{{ it.label }}
-            </button>
-          </div>
-        </div>
-
-        <i class="tb-sep" />
-
-        <button class="tb tb-txt" type="button" title="加粗" @click="mdTool('bold')"><b>B</b></button>
-        <button class="tb tb-txt" type="button" title="斜体" @click="mdTool('italic')"><i>I</i></button>
-        <button class="tb tb-txt" type="button" title="删除线" @click="mdTool('strike')"><s>S</s></button>
-        <button class="tb tb-txt" type="button" title="下划线" @click="mdTool('underline')"><u>U</u></button>
-
-        <!-- 颜色/字号/上下标/高亮（FormatBar：色条指示 + 字号∨） -->
-        <i class="tb-sep" />
-        <FormatBar bare class="ed-format" @apply="applyFormat" />
-        <i class="tb-sep" />
-
-        <!-- 对齐（语雀「对齐 ∨」） -->
-        <div class="tb-dd">
-          <button class="tb" type="button" :class="{ on: alignMenuOpen }" title="对齐方式" :aria-expanded="alignMenuOpen" aria-haspopup="true"
-            @click="openToolMenu('align', $event)">
-            <svg viewBox="0 0 24 24"><path d="M4.5 6h15M7.5 12h9M5.5 18h13" /></svg>
-            <svg class="tb-caret" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></svg>
-          </button>
-          <div v-if="alignMenuOpen" ref="toolMenuRef" class="tb-menu" :style="{ left: toolMenuPos.x + 'px', top: toolMenuPos.y + 'px' }" @mousedown.prevent @click.stop @keydown.esc.stop="closeToolMenus">
-            <button v-for="it in ALIGN_ITEMS" :key="it.key" class="tb-menu-item" type="button" @click="pickAlign(it.key)">
-              <svg viewBox="0 0 24 24" v-html="it.icon"></svg>{{ it.label }}
-            </button>
-          </div>
-        </div>
-        <button class="tb" type="button" title="无序列表" @click="mdTool('ul')">
-          <svg viewBox="0 0 24 24"><circle cx="5" cy="6.5" r="1.1" class="fill" /><circle cx="5" cy="12" r="1.1" class="fill" /><circle cx="5" cy="17.5" r="1.1" class="fill" /><path d="M9.5 6.5h10M9.5 12h10M9.5 17.5h10" /></svg>
-        </button>
-        <button class="tb" type="button" title="有序列表" @click="mdTool('ol')">
-          <svg viewBox="0 0 24 24"><path d="M9.5 6.5h10M9.5 12h10M9.5 17.5h10" /><path d="M4 5.2 5.2 4.5V8M3.8 10.7c.2-.5.8-.8 1.3-.6.6.2.9.8.6 1.3l-1.9 2.4h2.4M3.9 16.5h1.3c.5 0 .9.4.9.9s-.4.8-.9.8H4.7c.5 0 .9.4.9.8 0 .5-.4.9-.9.9H3.9" /></svg>
-        </button>
-        <button class="tb" type="button" title="任务列表" @click="mdTool('todo')">
-          <svg viewBox="0 0 24 24"><rect x="4" y="4.5" width="15" height="15" rx="2" /><path d="m8 12 2.5 2.5L16 9" /></svg>
-        </button>
-
-        <i class="tb-sep" />
-
-        <button class="tb" type="button" title="行内代码" @click="mdTool('inlineCode')">
-          <svg viewBox="0 0 24 24"><path d="m9 8.5-3.5 3.5L9 15.5M15 8.5l3.5 3.5L15 15.5" /></svg>
-        </button>
-        <button class="tb" type="button" title="代码块（可选择语言）" @click="onCodeBlockClick">
-          <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="m9 10-1.8 2L9 14M15 10l1.8 2L15 14" /></svg>
-        </button>
-        <button class="tb" type="button" title="插入流程图（Mermaid，源码可编辑）" aria-label="插入流程图" @click="onFlowchartClick">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="5" rx="1.4" /><rect x="2" y="16" width="8" height="5" rx="1.4" /><rect x="14" y="16" width="8" height="5" rx="1.4" /><path d="M12 8v4M6 16v-4h12v4" /></svg>
-        </button>
-        <button class="tb" type="button" title="引用" @click="mdTool('quote')">
-          <svg viewBox="0 0 24 24"><path d="M9.5 7.5c-2.6.6-4 2.3-4 5v4h5v-5h-3c0-1.6.7-2.7 2-3.2Zm9 0c-2.6.6-4 2.3-4 5v4h5v-5h-3c0-1.6.7-2.7 2-3.2Z" /></svg>
-        </button>
-        <button class="tb" type="button" title="分割线" @click="mdTool('hr')">
-          <svg viewBox="0 0 24 24"><path d="M4 12h16" stroke-width="1.8" /></svg>
-        </button>
-        <button class="tb" type="button" title="超链接：网址、笔记或指定章节" aria-label="插入超链接" @click="openNoteLinkDialog">
-          <svg viewBox="0 0 24 24"><path d="M10.5 13.5a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 1 0-5-5l-1.2 1.2M13.5 10.5a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 1 0 5 5l1.2-1.2" /></svg>
-        </button>
-        <button class="tb" type="button" title="图片" @click="mdTool('image')">
-          <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2" /><circle cx="9" cy="10" r="1.4" /><path d="m5.5 17.5 4.5-4.5 3 3 2.5-2.5 3 3" /></svg>
-        </button>
-        <button class="tb" type="button" title="表格" @click="mdTool('table')">
-          <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="M4 10.2h16M4 14.6h16M10 5v14M15.2 5v14" /></svg>
-        </button>
-        <button class="tb" type="button" title="公式（LaTeX：行内 $…$，独立成行 $$…$$）" @click="onFormulaInsert">
-          <!-- Lucide `radical`（MIT）：根号带横线，16px 下也一眼是"数学公式"，不是字母 x -->
-          <svg viewBox="0 0 24 24"><path d="M3 12h3l3 7 6-14h6" /></svg>
-        </button>
-      </template>
-    </div>
+    <NoteSelectionToolbar v-if="active && noteReady && editorWrapRef && noteSelectionToolbarVisible && !painter && !insertion && !aiDialog"
+                          :root="editorWrapRef" :state="toolbarState" :colors="toolbarColors"
+                          @command="onSelectionCommand" @restore="restoreToolbarFocus" />
+    <FormatBar ref="toolbarRef" :colors="toolbarColors" :active="props.active" :state="toolbarState" :painter="painter"
+               @command="onToolbarCommand" @restore="restoreToolbarFocus" />
 
     <!-- 表格操作栏：光标位于表格内时出现（源码模式 & 预览编辑模式共用） -->
     <div v-if="tableInfo" class="table-bar">
@@ -4225,7 +3951,11 @@ onBeforeUnmount(() => {
     <div
       ref="editorWrapRef"
       class="editor-wrap"
-      :class="{ 'is-preview-editing': previewEditing }"
+      :class="{ 'is-preview-editing': previewEditing, 'is-painting': painter }"
+      @paste.capture="onInsertPaste"
+      @keydown.capture="onToolbarShortcut"
+      @pointerup.capture="finishPaint"
+      @keyup.capture="finishPaint"
     >
       <!-- 源码栏 -->
       <section
@@ -4286,7 +4016,7 @@ onBeforeUnmount(() => {
               <div class="pv-empty-s">右侧所见即所得：选中文字后用上方工具条加粗 / 改色 / 设字号，写完点别处即自动同步回 Markdown</div>
             </div>
 
-            <!-- Stage 0/1：块编辑器渲染器（?editor=block 时启用，默认关闭走 md-editor） -->
+            <!-- 默认块编辑器，?editor=md 使用兼容预览。 -->
             <BlockPreview
               v-if="useBlockPreview"
               ref="blockPreviewRef"
@@ -4294,8 +4024,10 @@ onBeforeUnmount(() => {
               :content="form.content"
               :active="active"
               :visible="showPreviewPane"
+              :auto-html-preview="readingMode"
               :source-lines-active="showEditorPane && showPreviewPane"
               :link-base="blockLinkBase"
+              @toolbar-change="scheduleToolbarState"
               @change="onBlockPreviewChange"
               @update="onBlockPreviewUpdate"
               @outline="onBlockOutline"
@@ -4486,6 +4218,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* The floating agent uses the browser's top layer. Keep narrow dialog controls reachable. */
+@media (max-width: 710px) {
+  :global(body:has(.note-insert-overlay) .agent-edge-tab) { visibility: hidden; }
+}
 /* 页面即卡片：满幅、无边框，像文档应用而不是后台系统 */
 .edit-page {
   display: flex;
@@ -4526,7 +4262,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
   margin-inline-start: auto;
-  gap: var(--space-sm);
+  gap: 5px;
 }
 
 .icon-btn {
@@ -4558,7 +4294,8 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
   height: var(--control-h);
-  padding: 0 10px;
+  padding: 0 6px;
+  text-overflow: ellipsis;
   font-size: 16px;
   font-weight: 650;
   letter-spacing: -0.01em;
@@ -4588,8 +4325,14 @@ onBeforeUnmount(() => {
 }
 
 .mini-select {
-  width: var(--control-w);
+  width: clamp(96px, 7.5vw, var(--control-w));
   flex-shrink: 0;
+}
+.mini-select :deep(.el-select__wrapper) {
+  font-size: 13px;
+  padding-inline: 9px;
+  background: color-mix(in srgb, var(--app-card) 70%, transparent);
+  --el-border-color: var(--app-border);
 }
 
 /* 保存状态：安静的圆点 + 文案，绿/灰/琥珀三态 */
@@ -4701,257 +4444,14 @@ onBeforeUnmount(() => {
 
 .save-btn {
   height: var(--control-h);
-  width: var(--control-w);
+  width: 76px;
   max-width: 100%;
   flex-shrink: 0;
   padding: 0 18px;
   border-radius: 8px;
 }
 
-/* ================= 第二行工具条 =================
-   卡片式工具栏：与「预览编辑操作条」同一视觉语言（卡片底 + 细描边 + 圆角），
-   让这一排按钮从「贴边的图标」变成一块有触感的控制面板。 */
-.ed-tools {
-  display: flex;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 2px;
-  padding: 5px 6px;
-  margin-bottom: 8px;
-  min-width: 0;
-  max-height: min(112px, 24dvh);
-  overflow: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--app-border) transparent;
-  position: relative;
-  z-index: 6;
-  background: var(--app-card);
-  border: 1px solid var(--app-border);
-  border-radius: 10px;
-}
-.ed-tools::-webkit-scrollbar { width: 6px; height: 6px; }
-.ed-tools::-webkit-scrollbar-thumb { background: var(--app-border); border-radius: 6px; }
-/* 窄屏溢出时左右边缘渐隐，提示「还有更多工具可横向滚动」 */
-.ed-tools::before,
-.ed-tools::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 26px;
-  pointer-events: none;
-  z-index: 2;
-  opacity: 0;
-  transition: opacity var(--dur-fast) ease;
-}
-.ed-tools::before {
-  left: 0;
-  background: linear-gradient(90deg, var(--app-card), transparent);
-}
-.ed-tools::after {
-  right: 0;
-  background: linear-gradient(-90deg, var(--app-card), transparent);
-}
-.ed-tools.has-left::before {
-  opacity: 1;
-}
-.ed-tools.has-right::after {
-  opacity: 1;
-}
-.tb {
-  min-width: 28px;
-  flex-shrink: 0;
-  height: 28px;
-  padding: 0 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  font-size: 13px;
-  font-family: inherit;
-  color: var(--app-text-2);
-  background: transparent;
-  border: none;
-  border-radius: 6px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) ease;
-}
-.tb svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.tb svg .fill {
-  fill: currentColor;
-  stroke: none;
-}
-/* 字母类按钮（B/I/S/H2/H3）走文字，与图标按钮同视觉重量 */
-.tb-txt b {
-  font-size: 13.5px;
-}
-.tb-txt i {
-  font-style: italic;
-  font-family: Georgia, serif;
-  font-size: 14px;
-}
-.tb-txt s {
-  text-decoration-thickness: 1.2px;
-}
-.tb:hover {
-  background: color-mix(in srgb, var(--app-text-1) 8%, transparent);
-  color: var(--app-text-1);
-}
-.tb:active {
-  background: color-mix(in srgb, var(--app-text-1) 13%, transparent);
-  transform: scale(0.93);
-}
-.tb-h {
-  font-size: 12px;
-  font-weight: 700;
-}
-.tb code {
-  font-family: ui-monospace, Consolas, monospace;
-}
-.tb-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--app-border-weak);
-  margin: 0 7px;
-  flex-shrink: 0;
-}
-.ed-format {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-.ed-format.format-bar { flex-wrap: wrap; }
-
-/* 「正文∨」「对齐∨」下拉（语雀式小浮层，视觉与块菜单一致） */
-.tb-dd {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-}
-.tb-para {
-  gap: 3px;
-  font-size: 13px;
-  padding: 0 4px 0 9px;
-}
-.tb svg.tb-caret {
-  width: 11px;
-  height: 11px;
-  stroke-width: 2;
-  opacity: 0.65;
-}
-.tb.on {
-  background: var(--app-brand-soft);
-  color: var(--app-brand-deep);
-}
-html.dark .tb.on {
-  color: var(--app-brand);
-}
-/*
-  格式刷是**两步操作**（先取格式、再刷到目标），所以"已取格式"这个中间态必须看得见 ——
-  只靠背景变色在满屏工具栏里容易被忽略，这里再补一圈细描边 + 右下角一个小圆点。
-*/
-.tb-painter {
-  position: relative;
-}
-.tb-painter.on {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--app-brand) 55%, transparent);
-}
-.tb-painter.on::after {
-  content: '';
-  position: absolute;
-  right: 3px;
-  bottom: 3px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: currentColor;
-}
-.tb-menu {
-  position: fixed; /* .ed-tools 有 overflow-x:auto，absolute 会被裁；fixed 按视口坐标定位 */
-  min-width: 132px;
-  max-width: calc(100vw - 16px);
-  max-height: calc(100dvh - 16px);
-  overflow: auto;
-  padding: 5px;
-  background: var(--app-card);
-  border: 1px solid var(--app-border);
-  border-radius: 10px;
-  box-shadow: var(--shadow-md);
-  z-index: 2000;
-  animation: toolMenuIn var(--dur-fast) var(--ease) both;
-  transform-origin: top left;
-}
-@keyframes toolMenuIn {
-  from {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.tb-menu-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  padding: 7px 10px;
-  font-size: 13px;
-  color: var(--app-text-1);
-  background: none;
-  border: none;
-  border-radius: 6px;
-  cursor: pointer;
-  text-align: left;
-  white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.tb-menu-item:hover {
-  background: var(--app-brand-soft);
-  color: var(--app-brand-deep);
-}
-.tb-menu-item:hover svg {
-  stroke: var(--app-brand-deep);
-}
-.tb-menu-item svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
-  fill: none;
-  stroke: var(--app-text-2);
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.tbm-key {
-  width: 20px;
-  height: 18px;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--app-text-3);
-  letter-spacing: -0.2px;
-  background: var(--app-bg);
-  border-radius: 5px;
-}
-.tbm-key.txt {
-  font-size: 13px;
-}
-
+.is-painting :deep(.tiptap), .is-painting :deep(.cm-content) { cursor: crosshair; }
 
 /* ---- 表格操作栏（光标在表格内出现）---- */
 .table-bar {
@@ -5415,17 +4915,17 @@ html.dark .pane-editor :deep(.md-editor) {
 .pane-outline {
   flex: 0 0 232px;
   border-left: 1px solid var(--app-border-weak);
-  background: var(--app-card);
+  background: color-mix(in srgb, var(--app-card) 50%, var(--app-bg));
 }
 .ol-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 10px 6px 14px;
-  font-size: 12.5px;
+  padding: 14px 12px 10px 16px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.03em;
-  color: var(--app-text-3);
+  color: var(--app-text-1);
 }
 .ol-list {
   flex: 1;
@@ -5499,14 +4999,14 @@ html.dark .ol-item.active {
   align-items: center;
   gap: 5px;
   height: var(--control-h);
-  padding: 0 12px;
+  padding: 0 9px;
   flex-shrink: 0;
   font-size: 12.5px;
   font-family: inherit;
   color: var(--app-text-2);
   background: var(--app-card);
   border: 1px solid var(--app-border);
-  border-radius: 99px;
+  border-radius: var(--radius);
   cursor: pointer;
 }
 .read-exit .btn-ico svg {
@@ -5619,13 +5119,22 @@ html.dark .ol-item.active {
   color: var(--app-text-2);
 }
 
-.is-compact-layout .title-input { flex-basis: calc(100% - var(--control-h) - var(--space-sm)); }
-.is-compact-layout .mini-select { flex: 1 1 100px; width: auto; min-width: 0; }
+.is-compact-layout .mini-select { flex: 0 1 20%; width: auto; min-width: 0; }
 .is-compact-layout .ed-actions { flex-basis: 100%; }
-.is-small-layout .ed-actions { gap: 4px; }
-.is-small-layout .ai-act { padding-inline: 6px; }
-.is-small-layout .read-exit { padding-inline: 8px; }
-.is-small-layout .save-state { margin-right: auto; }
+.is-compact-layout .save-state { margin-right: auto; }
+.is-small-layout { padding: 6px; }
+.is-small-layout .ed-top { gap: 5px; padding: 0 2px 6px; }
+.is-small-layout .title-input { flex-basis: calc(100% - var(--control-h) - 5px); }
+.is-small-layout .mini-select { flex: 1 1 0; }
+.is-small-layout .ed-actions { gap: 2px; }
+.is-small-layout .ai-act, .is-small-layout .read-exit, .is-small-layout .ed-actions .icon-btn {
+  width: 34px;
+  padding: 0;
+  justify-content: center;
+}
+.is-small-layout .ai-act svg, .is-small-layout .read-exit .btn-ico svg { width: 17px; height: 17px; }
+.is-small-layout .ai-act span, .is-small-layout .action-name { display: none; }
+.is-small-layout .save-btn { padding: 0; width: 58px; }
+.is-small-layout .tb { min-width: 34px; height: 32px; }
 .is-small-layout .pv-inner:not(:has(> .block-preview)) { padding: 14px 12px 32px; }
-.is-small-layout .tb-sep { margin-inline: 3px; }
 </style>

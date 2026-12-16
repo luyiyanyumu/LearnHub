@@ -443,8 +443,6 @@ class AgentAppCommandIntegrationTest {
         when(client.isConfigured()).thenReturn(true);
         when(sessions.ensure(isNull(), isNull(), eq(requestText))).thenReturn(SESSION);
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("合成系统约定");
-        when(retrieval.build(eq(requestText), anyInt(), eq("fused"), eq(false), eq(false)))
-                .thenReturn(RetrievalContextService.Context.empty());
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(new ModelRouting.ModelTarget(
                 "synthetic", "synthetic", "http://unused.invalid", "dummy", "mock", true));
         var toolMessage = json.createObjectNode().put("role", "assistant");

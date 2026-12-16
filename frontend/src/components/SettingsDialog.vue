@@ -1,17 +1,20 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ChatLineSquare, Collection, Connection, CopyDocument, FolderOpened, Histogram, MagicStick, Monitor, Operation, PriceTag, Setting, Upload } from '@element-plus/icons-vue'
+import { ChatLineSquare, Collection, Connection, CopyDocument, FolderOpened, Histogram, MagicStick, Monitor, Moon, Operation, Plus, PriceTag, Setting, Sunny, Upload } from '@element-plus/icons-vue'
 import { categoryApi, tagApi, settingsApi, aiApi, wikiApi, modelApi } from '../api'
 import { knowledgeMaintenanceApi } from '../api/knowledgeMaintenance.js'
 import { sourceWorkspaceApi } from '../api/sourceWorkspace.js'
-import { isDark, setSkin, setThemeMode, skin, themeMode } from '../composables/useTheme'
+import { APPEARANCE_SKINS, isDark, setSkin, setThemeMode, skin, themeMode } from '../composables/useTheme'
+import { agentLauncherVisible, setAgentLauncherVisible } from '../composables/useAgentLauncher.js'
+import { noteSelectionToolbarVisible, setNoteSelectionToolbarVisible } from '../composables/useNoteSelectionToolbar.js'
 import { maintenanceUpdateHint } from '../utils/knowledgeIndexView'
 import { extractPromptFromMd } from '../utils/promptFromMd'
 import { MODEL_CONFIGURATION_CHANGED_EVENT, MODEL_GROUPS as MODEL_PROFILE_GROUPS, canRemoveProfile, chatProfiles, createModelDiscoveryLoader,
   discoveredModelSelection, embeddingProfileSpaceChanged, isEmbeddingTask, paramProfileSelection,
   preferredDiscoveredModels, profilePurpose, profileSaveBody, profileTargetsForTask, routingPurpose, routingTargetLabel } from '../utils/modelProfileView'
 
+const props = defineProps({ initialPane: { type: String, default: '' } })
 const visible = defineModel({ type: Boolean, default: false })
 const maintenanceStatus = ref(null)
 const embeddingMaintenanceHint = computed(() => maintenanceUpdateHint(maintenanceStatus.value))
@@ -53,10 +56,7 @@ const emptyForm = () => ({
 const pane = ref('appearance')
 const paneScroll = ref(null)
 const paneHeading = ref(null)
-const APPEARANCE_SKINS = [
-  { id: 'default', name: '默认', detail: '经典青绿配色' },
-  { id: 'firefly', name: '流萤', detail: '流萤壁纸 · 透光面板 · 桌宠陪伴' },
-]
+const profileNameInput = ref(null)
 const KnowledgeSettingsPanel = defineAsyncComponent(() => import('./KnowledgeSettingsPanel.vue'))
 const ModelUsagePanel = defineAsyncComponent(() => import('./ModelUsagePanel.vue'))
 const knowledgeMounted = ref(false)
@@ -308,6 +308,7 @@ function openProfileEditor(p, pre) {
       jsonPrefill: pre?.jsonPrefill === true,
     }
   }
+  nextTick(() => profileNameInput.value?.focus())
 }
 
 function addEmbeddingProfile() {
@@ -993,9 +994,10 @@ async function confirmSkillUpload() {
 // 外观只读取本地偏好；首次进入其它分组时才加载后端设置，每次打开最多加载一次。
 let settingsLoadedThisOpen = false
 let settingsLoadTicket = 0
-watch(visible, (open) => {
+watch([visible, () => props.initialPane], ([open, target]) => {
   if (open) {
-    pane.value = 'appearance'
+    if (PANES.some(section => section.id === target)) pane.value = target
+    if (target === 'model' && !editor.value.open) modelGroup.value = 'chat'
     activeTab.value = 'ai'
     presetLabel.value = ''
   } else {
@@ -1274,11 +1276,11 @@ function notifyMetaChanged() {
       <div ref="paneScroll" class="settings-pane" role="region" :aria-label="currentPane.name" tabindex="0">
         <header v-if="pane !== 'knowledge'" class="settings-page-heading">
           <h2 ref="paneHeading" class="settings-page-title" tabindex="-1">{{ currentPane.name }}</h2>
-          <p v-if="pane === 'appearance'">皮肤与深浅模式可分别设置，选择后立即生效。</p>
+          <p v-if="pane === 'appearance'">外观偏好保存在当前浏览器，更改立即生效。</p>
           <p v-else-if="pane === 'prompt'" id="chat-prompt-purpose">用于 LearnHub 智能体的每轮对话，设定讲解方式、回答格式和工具使用规则。</p>
           <p v-else-if="pane === 'cli'">终端和 LearnHub 智能体共用应用命令目录。</p>
         </header>
-        <div v-if="pane === 'appearance'">
+        <div v-if="pane === 'appearance'" class="appearance-pane">
           <section class="sec">
             <h3 class="sec-title">界面皮肤</h3>
             <el-radio-group :model-value="skin" class="appearance-skins" aria-label="界面皮肤" @update:model-value="setSkin">
@@ -1304,10 +1306,34 @@ function notifyMetaChanged() {
           <section class="sec">
             <h3 class="sec-title">显示模式</h3>
             <el-radio-group :model-value="themeMode" class="appearance-modes" aria-label="显示模式" @update:model-value="setThemeMode">
-              <el-radio value="auto">跟随系统</el-radio>
-              <el-radio value="light">浅色</el-radio>
-              <el-radio value="dark">深色</el-radio>
+              <el-radio-button value="auto"><el-icon aria-hidden="true"><Monitor /></el-icon>跟随系统</el-radio-button>
+              <el-radio-button value="light"><el-icon aria-hidden="true"><Sunny /></el-icon>浅色</el-radio-button>
+              <el-radio-button value="dark"><el-icon aria-hidden="true"><Moon /></el-icon>深色</el-radio-button>
             </el-radio-group>
+          </section>
+          <section class="sec appearance-toggle">
+            <div>
+              <h3 class="sec-title"><label for="appearance-note-selection-toolbar">笔记选区浮动工具栏</label></h3>
+              <p id="note-selection-toolbar-hint" class="hint">在笔记中选中文字时，显示格式和 AI 快捷操作。关闭后仍可使用顶部工具栏。</p>
+            </div>
+            <el-switch
+              id="appearance-note-selection-toolbar"
+              aria-describedby="note-selection-toolbar-hint"
+              :model-value="noteSelectionToolbarVisible"
+              @update:model-value="setNoteSelectionToolbarVisible"
+            />
+          </section>
+          <section class="sec appearance-toggle launcher-option">
+            <div>
+              <h3 class="sec-title"><label for="appearance-agent-launcher">智能体快捷入口</label></h3>
+              <p id="launcher-hint" class="hint">显示在顶部工具栏和弹窗右侧。隐藏后仍可从主导航打开智能体。</p>
+            </div>
+            <el-switch
+              id="appearance-agent-launcher"
+              aria-describedby="launcher-hint"
+              :model-value="agentLauncherVisible"
+              @update:model-value="setAgentLauncherVisible"
+            />
           </section>
         </div>
         <KnowledgeSettingsPanel
@@ -1354,16 +1380,16 @@ function notifyMetaChanged() {
                 <el-button size="small" @click="openProfileEditor(p)">编辑</el-button>
                 <el-button size="small" :loading="probingId === p.id" @click="probeProfile(p)">{{ p.provider === 'deepseek_ocr' && profilePurpose(p) === 'ocr' ? '检查配置' : '测试连接' }}</el-button>
                 <el-button v-if="profilePurpose(p) === 'chat'" size="small" :disabled="p.active" @click="activateProfile(p)">启用</el-button>
-                <el-button size="small" :disabled="!canRemoveProfile(p, profiles)" @click="removeProfile(p)">删除</el-button>
+                <el-button size="small" text type="danger" :disabled="!canRemoveProfile(p, profiles)" @click="removeProfile(p)">删除</el-button>
               </div>
             </div>
             <p v-if="!groupProfiles.length" class="hint">{{ modelGroup === 'ocr' ? '尚未保存 OCR 档案。' : '此类别尚无自定义档案。' }}</p>
 
             <div class="preset-chips">
-              <el-button type="primary" plain size="small" @click="addModelProfile">{{ modelGroup === 'ocr' ? '新增 OCR 档案' : '新增档案' }}</el-button>
+              <el-button type="primary" :icon="Plus" size="small" @click="addModelProfile">{{ modelGroup === 'ocr' ? '新增 OCR 档案' : '新增档案' }}</el-button>
               <button v-for="pre in groupPresets" :key="pre.provider + pre.name" type="button" class="preset-chip"
                       @click="openProfileEditor(null, pre)">
-                ＋{{ pre.name }}
+                <Plus aria-hidden="true" />{{ pre.name }}
               </button>
               <button v-if="modelGroup === 'chat'" type="button" class="preset-chip preset-migrate" @click="migrateProfiles">
                 迁移旧配置
@@ -1372,11 +1398,11 @@ function notifyMetaChanged() {
           </section>
 
           <!-- 档案编辑器：新增/编辑共用 -->
-          <section v-if="editor.open" class="sec">
+          <section v-if="editor.open" class="sec profile-editor">
             <h3 class="sec-title">{{ editor.id ? '编辑档案' : '新增档案' }}</h3>
             <div class="form-grid">
               <label class="fl" for="model-profile-name">名称</label>
-              <el-input id="model-profile-name" v-model="editor.name" placeholder="输入档案名称" />
+              <el-input ref="profileNameInput" id="model-profile-name" v-model="editor.name" placeholder="输入档案名称" />
               <label class="fl">用途</label>
               <div>
                 <el-radio-group v-model="editor.purpose" aria-label="档案类别" @change="changeEditorPurpose">
@@ -1411,8 +1437,7 @@ function notifyMetaChanged() {
               <template v-if="editorMissingKey && editor.purpose !== 'ocr'">
                 <span />
                 <p class="model-msg bad">
-                  这个地址像是云端服务，但还没填密钥 —— 调用会返回 401，应用里显示为「该档案的 API Key 无效或未配置」
-                  （上游原文是 “Your api key: null is invalid”）。填好密钥后点上面的「获取模型」可当场验证它是否有效。
+                  云端服务通常需要 API Key。填写后点击「获取模型」验证，缺少密钥可能导致 401 错误。
                 </p>
               </template>
               <label class="fl" for="model-profile-model">{{ editor.purpose === 'ocr' ? '模型标识' : '模型名' }}</label>
@@ -1483,9 +1508,9 @@ function notifyMetaChanged() {
           <section class="sec">
             <h3 class="sec-title">生成参数</h3>
             <div class="field">
-              <label class="lbl">模型档案</label>
+              <label class="lbl" for="parameter-profile">模型档案</label>
               <div class="inline">
-                <el-select v-model="paramProfile" style="width: 280px" @change="loadParamOf">
+                <el-select id="parameter-profile" v-model="paramProfile" style="width: 280px" @change="loadParamOf">
                   <el-option v-for="p in chatProfileOptions" :key="p.id" :label="p.name + '（' + p.model + '）'" :value="p.id" />
                 </el-select>
                 <el-button :loading="paramTesting" :disabled="!paramProfile" @click="testParamProfile">测试连接</el-button>
@@ -1499,7 +1524,7 @@ function notifyMetaChanged() {
             <div class="field">
               <label class="lbl">思考模式</label>
               <div class="inline">
-                <el-radio-group :model-value="param.thinking" @change="(v) => saveParam('thinking', v)">
+                <el-radio-group :model-value="param.thinking" aria-label="思考模式" @change="(v) => saveParam('thinking', v)">
                   <el-radio-button value="">跟随默认</el-radio-button>
                   <el-radio-button value="enabled">开启</el-radio-button>
                   <el-radio-button value="disabled">关闭</el-radio-button>
@@ -1507,6 +1532,7 @@ function notifyMetaChanged() {
                 <el-select
                   :model-value="param.reasoningEffort"
                   class="effort-select"
+                  aria-label="思考强度"
                   :disabled="!paramThinkingOn"
                   placeholder="思考强度"
                   @change="(v) => saveParam('reasoningEffort', v)"
@@ -1529,9 +1555,10 @@ function notifyMetaChanged() {
             </div>
             <div class="field-row">
               <div class="field grow">
-                <label class="lbl">最大输出</label>
+                <label class="lbl" for="parameter-max-tokens">最大输出</label>
                 <div class="inline">
                   <el-input
+                    id="parameter-max-tokens"
                     :model-value="param.maxTokens"
                     placeholder="跟随默认（8192）"
                     style="width: 170px"
@@ -1547,6 +1574,7 @@ function notifyMetaChanged() {
                 </label>
                 <div class="inline">
                   <el-slider
+                    aria-label="温度"
                     :model-value="param.temperature === null ? 0.3 : Number(param.temperature)"
                     :min="0"
                     :max="2"
@@ -1691,7 +1719,7 @@ function notifyMetaChanged() {
             <h3 class="sec-title">
               已安装技能
               <span class="sec-actions">
-                <el-button @click="pickSkillFile('')">上传技能</el-button>
+                <el-button type="primary" :icon="Upload" @click="pickSkillFile('')">上传技能</el-button>
                 <el-link type="primary" :underline="false" class="skill-reload" :disabled="skillsLoading" @click="loadSkills">
                   重新读取
                 </el-link>
@@ -1721,6 +1749,7 @@ function notifyMetaChanged() {
                   <span class="hint">{{ skillText(skillImport).length }} 字</span>
                   <el-select
                     :model-value="skillImport.mode"
+                    aria-label="技能导入方式"
                     class="import-mode"
                     @change="reSkillMode"
                   >
@@ -1735,6 +1764,7 @@ function notifyMetaChanged() {
                   v-if="!skillImport.id"
                   v-model="skillImport.newId"
                   class="skill-newid"
+                  aria-label="技能名"
                   placeholder="技能名（小写字母开头）"
                 />
                 <span v-else class="hint">将替换 <b>{{ skillImport.id }}</b></span>
@@ -1756,7 +1786,7 @@ function notifyMetaChanged() {
       <!-- 分类管理 -->
         <div class="mgmt-head">
           <span class="hint">分类用于组织笔记 / 速查卡 / 资料，支持多级</span>
-          <el-button type="primary" plain @click="addCategory(0)">＋ 新建顶级分类</el-button>
+          <el-button type="primary" :icon="Plus" @click="addCategory(0)">新建顶级分类</el-button>
         </div>
         <el-table
           :data="categories"
@@ -1770,7 +1800,7 @@ function notifyMetaChanged() {
           <el-table-column prop="name" label="分类名称" min-width="160" />
           <el-table-column label="操作" width="240">
             <template #default="{ row }">
-              <el-button link type="primary" size="small" @click="addCategory(row.id)">＋ 子分类</el-button>
+              <el-button link type="primary" :icon="Plus" size="small" @click="addCategory(row.id)">子分类</el-button>
               <el-button link type="primary" size="small" @click="renameCategory(row)">改名</el-button>
               <el-button link type="danger" size="small" @click="removeCategory(row)">删除</el-button>
             </template>
@@ -1782,7 +1812,7 @@ function notifyMetaChanged() {
       <!-- 标签管理 -->
         <div class="mgmt-head">
           <span class="hint">标签可跨分类给笔记打标，一篇笔记可挂多个标签</span>
-          <el-button type="primary" plain @click="addTag">＋ 新建标签</el-button>
+          <el-button type="primary" :icon="Plus" @click="addTag">新建标签</el-button>
         </div>
         <el-table :data="tags" v-loading="tagLoading" size="small" empty-text="还没有标签">
           <el-table-column prop="name" label="标签名称" min-width="160">
@@ -1847,9 +1877,9 @@ function notifyMetaChanged() {
 <style scoped>
 :global(.settings-dialog.el-dialog) {
   --settings-gutter: clamp(20px, 2.5vw, 32px);
-  --settings-page-size: clamp(21px, 2.2vw, 26px);
+  --settings-page-size: clamp(20px, 2.2vw, var(--font-title));
   --settings-page-line: var(--lh-title);
-  --settings-section-size: var(--font-heading);
+  --settings-section-size: 16px;
   --settings-section-line: var(--lh-heading);
   --settings-body-size: var(--font-body);
   --settings-body-line: var(--lh-body);
@@ -1867,10 +1897,10 @@ function notifyMetaChanged() {
 }
 :global(.settings-dialog > .el-dialog__header) {
   margin: 0;
-  padding: 14px 56px 14px var(--settings-gutter);
-  border-bottom: 1px solid var(--app-border-weak);
+  padding: 14px 56px 14px 20px;
+  border-bottom: 1px solid var(--app-border);
 }
-:global(.settings-dialog > .el-dialog__header .el-dialog__headerbtn) { top: 0; }
+:global(.settings-dialog > .el-dialog__header .el-dialog__headerbtn) { top: 4px; right: 6px; }
 :global(.settings-dialog > .el-dialog__body) {
   padding: 0;
   overflow: hidden;
@@ -1878,19 +1908,25 @@ function notifyMetaChanged() {
   line-height: var(--settings-body-line);
 }
 :global(.settings-dialog > .el-dialog__footer) {
-  padding: 10px var(--settings-gutter);
-  border-top: 1px solid var(--app-border-weak);
+  padding: 12px var(--settings-gutter);
+  border-top: 1px solid var(--app-border);
 }
 .settings-title {
   display: flex;
   align-items: center;
   gap: 10px;
   color: var(--app-text-1);
-  font-size: var(--settings-section-size);
+  font-size: 18px;
   font-weight: 650;
   line-height: var(--settings-section-line);
 }
-.settings-title .el-icon { color: var(--app-brand-deep); }
+.settings-title .el-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  color: var(--app-brand-deep);
+  background: var(--app-brand-soft);
+}
 .knowledge-footer-hint { margin-right: auto; font-size: var(--settings-caption-size); color: var(--app-text-3); }
 .knowledge-reset { margin-right: auto; color: var(--app-text-3); }
 .knowledge-footer-hint + .knowledge-reset { margin-right: 0; }
@@ -1926,10 +1962,10 @@ function notifyMetaChanged() {
 }
 
 .sec-title {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
   font-size: var(--settings-section-size);
   line-height: var(--settings-section-line);
-  font-weight: 600;
+  font-weight: 650;
   color: var(--app-text-1);
   display: flex;
   align-items: center;
@@ -2075,11 +2111,10 @@ function notifyMetaChanged() {
   gap: var(--space-sm);
 }
 
-/* 联网开关的说明：一段话讲清"能干什么 + 花什么 + 安全边界" */
 /* ---- 设置面板排版：左侧分组菜单 + 右侧单组内容 ---- */
 .settings-body {
   display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
+  grid-template-columns: 184px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
   min-width: 0;
@@ -2088,10 +2123,10 @@ function notifyMetaChanged() {
 .settings-nav {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 12px;
-  border-inline-end: 1px solid var(--app-border-weak);
-  background: color-mix(in srgb, var(--app-bg) 78%, var(--app-card));
+  gap: var(--space-xs);
+  padding: 18px 12px;
+  border-inline-end: 1px solid var(--app-border);
+  background: var(--app-bg);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -2108,26 +2143,25 @@ function notifyMetaChanged() {
   font-size: var(--settings-body-size);
   line-height: var(--settings-body-line);
   color: var(--app-text-2);
-  min-height: 38px;
-  padding: 8px 11px;
+  min-height: 40px;
+  padding: 7px 12px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }
-.nav-item .el-icon, .settings-nav-mobile .el-icon { flex: none; font-size: var(--space-md); }
+.nav-item .el-icon, .settings-nav-mobile .el-icon { flex: none; font-size: 17px; }
 .nav-item:hover {
   background: var(--app-card);
   color: var(--app-text-1);
 }
 .nav-item.on {
   background: var(--app-brand-soft);
-  box-shadow: inset 3px 0 var(--app-brand);
   color: var(--app-brand-deep);
   font-weight: 600;
 }
 .settings-pane {
   overflow-y: auto;
-  padding: 22px var(--settings-gutter) 24px;
+  padding: var(--space-lg) var(--settings-gutter);
   min-width: 0;
   min-height: 0;
   overscroll-behavior: contain;
@@ -2143,6 +2177,7 @@ function notifyMetaChanged() {
   }
   :global(.settings-dialog > .el-dialog__header) { padding: 10px 52px 10px var(--settings-gutter); }
   :global(.settings-dialog > .el-dialog__footer) { padding-block: 10px; }
+  :global(.settings-dialog > .el-dialog__header .el-dialog__headerbtn) { top: 0; right: 0; }
   .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-nav { display: none; }
   .settings-nav-mobile {
@@ -2159,12 +2194,12 @@ function notifyMetaChanged() {
 }
 /* 分组内的 section 不再各占一大块：收紧间距与留白 */
 .settings-pane .sec + .sec {
-  margin-top: var(--space-md);
-  padding-top: var(--space-md);
-  border-top: 1px dashed var(--app-border-weak);
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--app-border);
 }
 .settings-page-heading {
-  margin-bottom: var(--space-md);
+  margin-bottom: 20px;
 }
 .settings-page-title {
   margin: 0;
@@ -2175,14 +2210,15 @@ function notifyMetaChanged() {
 .settings-page-heading p {
   margin: var(--space-xs) 0 0;
   color: var(--app-text-2);
-  font-size: var(--settings-body-size);
-  line-height: var(--settings-body-line);
+  font-size: 13px;
+  line-height: 1.6;
 }
-/* 外观预览的颜色固定代表各皮肤。 */
-.appearance-skins {
+/* 每款缩略图保留自己的颜色，切换皮肤后仍可对比。 */
+.appearance-pane { container-type: inline-size; }
+.appearance-skins.el-radio-group {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-sm);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
   align-items: stretch;
 }
 .appearance-skin.el-radio {
@@ -2190,11 +2226,11 @@ function notifyMetaChanged() {
   grid-template-columns: auto minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   align-items: start;
-  gap: var(--space-sm);
+  gap: 9px 8px;
   height: auto;
   min-width: 0;
   margin: 0;
-  padding: var(--space-sm);
+  padding: 9px;
   white-space: normal;
   background: var(--app-card);
   border: 1px solid var(--app-border);
@@ -2202,8 +2238,9 @@ function notifyMetaChanged() {
 }
 .appearance-skin:hover { border-color: var(--app-brand); }
 .appearance-skin.is-checked {
-  border-color: var(--app-brand-deep);
-  background: var(--app-brand-soft);
+  border-color: var(--app-brand);
+  background: color-mix(in srgb, var(--app-brand-soft) 28%, var(--app-card));
+  box-shadow: 0 0 0 1px var(--app-brand);
 }
 .appearance-skin:has(:focus-visible) {
   outline: 2px solid var(--app-brand-deep);
@@ -2211,12 +2248,14 @@ function notifyMetaChanged() {
 }
 .appearance-skin :deep(.el-radio__input) {
   grid-area: 2 / 1;
-  margin-top: 3px;
+  margin-top: 4px;
 }
 .appearance-skin :deep(.el-radio__label) { display: contents; }
 .skin-caption {
   display: grid;
   grid-area: 2 / 2;
+  gap: 2px;
+  min-width: 0;
   color: var(--app-text-2);
   font-size: var(--settings-caption-size);
   line-height: var(--settings-caption-line);
@@ -2227,20 +2266,19 @@ function notifyMetaChanged() {
 }
 .skin-preview {
   --sample-panel: #fff;
-  --sample-side: #f7f8fa;
+  --sample-side: #f3faf8;
   --sample-line: #d0dcda;
-  --sample-accent: #0e9f8e;
+  --sample-accent: #047b6e;
   --sample-border: #d0dfdc;
   position: relative;
   grid-area: 1 / 1 / 2 / -1;
   display: grid;
-  align-items: center;
-  min-height: 100px;
+  place-items: center;
   overflow: hidden;
-  padding: var(--space-md);
-  border-radius: var(--radius);
+  padding: 10px;
+  border-radius: 6px;
   border: 1px solid var(--sample-border);
-  background: linear-gradient(135deg, #f3f7f7, #deeeeb);
+  background: #e9f4f1;
 }
 .skin-preview.preview-dark {
   --sample-panel: #182221;
@@ -2248,7 +2286,35 @@ function notifyMetaChanged() {
   --sample-line: #465d58;
   --sample-accent: #2dd4bf;
   --sample-border: #324f48;
-  background: linear-gradient(135deg, #182321, #1d3832);
+  background: #1d3330;
+}
+.skin-preview--classic {
+  --sample-panel: #f7f8fa;
+  --sample-side: #fff;
+  --sample-line: #dce3e6;
+  --sample-accent: #0e9f8e;
+  --sample-border: #dce1e7;
+  background: #edf0f3;
+}
+.skin-preview--classic.preview-dark {
+  --sample-panel: #121b1a;
+  --sample-side: #1a2624;
+  background: #23302e;
+}
+.skin-preview--mono {
+  --sample-side: #fafafa;
+  --sample-line: #cacaca;
+  --sample-accent: #171717;
+  --sample-border: #d6d6d6;
+  background: #f2f2f2;
+}
+.skin-preview--mono.preview-dark {
+  --sample-panel: #151515;
+  --sample-side: #0b0b0b;
+  --sample-line: #4b4b4b;
+  --sample-accent: #fafafa;
+  --sample-border: #404040;
+  background: #242424;
 }
 .skin-preview.skin-preview--firefly {
   --sample-panel: rgb(255 255 255 / 72%);
@@ -2272,30 +2338,92 @@ function notifyMetaChanged() {
   z-index: 1;
   display: grid;
   grid-template-columns: 28% minmax(0, 1fr);
-  width: min(76%, 158px);
-  height: 66px;
+  width: min(100%, 156px);
+  height: 64px;
   overflow: hidden;
   border: 1px solid var(--sample-border);
-  border-radius: var(--radius);
+  border-radius: 5px;
   background: var(--sample-panel);
-  box-shadow: 0 6px 18px #0e352519;
+  box-shadow: 0 2px 6px #0000000d;
 }
 .skin-preview-sidebar,
 .skin-preview-paper {
   position: relative;
 }
-.skin-preview-sidebar { background: var(--sample-side); }
+.skin-preview-sidebar { background: var(--sample-side); border-right: 1px solid var(--sample-border); }
 .skin-preview-sidebar::before,
 .skin-preview-paper::before {
   content: '';
   position: absolute;
-  inset: 11px 20% auto;
-  height: 4px;
+  inset: 10px 20% auto;
+  height: 3px;
   border-radius: 4px;
   background: var(--sample-accent);
-  box-shadow: 0 10px var(--sample-line), 0 20px var(--sample-line);
+  box-shadow: 0 12px var(--sample-line), 0 22px var(--sample-line), 0 32px var(--sample-line), 0 42px var(--sample-line);
 }
-.skin-preview-paper::before { inset: 17px 15% auto; }
+.skin-preview-paper::before {
+  inset: 10px 47% auto 12%;
+  height: 5px;
+  box-shadow: none;
+}
+.skin-preview-paper::after {
+  content: '';
+  position: absolute;
+  inset: 24px 12% auto;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--sample-line);
+  box-shadow: 0 11px var(--sample-line), 0 22px var(--sample-line);
+}
+.skin-preview--classic .skin-preview-paper::before {
+  inset: 9px 10% auto;
+  height: 13px;
+  border-radius: 2px;
+  background: repeating-linear-gradient(90deg, var(--sample-accent) 0 21%, transparent 21% 26%);
+}
+.skin-preview--classic .skin-preview-paper::after {
+  top: 32px;
+  box-shadow: 0 10px var(--sample-line);
+}
+.skin-preview--mono .skin-preview-window {
+  grid-template-columns: 1fr;
+  grid-template-rows: 14px 1fr;
+  border-radius: 1px;
+  box-shadow: none;
+}
+.skin-preview--mono .skin-preview-sidebar {
+  border: 0;
+  border-bottom: 1px solid var(--sample-border);
+}
+.skin-preview--mono .skin-preview-sidebar::before {
+  inset: 5px 8% auto;
+  border-radius: 1px;
+  background: repeating-linear-gradient(90deg, var(--sample-line) 0 15%, transparent 15% 21%);
+  box-shadow: none;
+}
+.skin-preview--mono .skin-preview-sidebar::after {
+  content: '';
+  position: absolute;
+  inset: 5px auto auto 8%;
+  width: 13%;
+  height: 3px;
+  background: var(--sample-accent);
+}
+.skin-preview--mono .skin-preview-paper::before {
+  inset: 9px 8% auto;
+  border-radius: 0;
+  height: 7px;
+  background: repeating-linear-gradient(90deg, var(--sample-accent) 0 12%, transparent 12% 27.5%);
+}
+.skin-preview--mono .skin-preview-paper::after {
+  inset: 23px 8% auto;
+  height: 1px;
+  box-shadow: 0 8px var(--sample-line), 0 16px var(--sample-line);
+}
+.skin-preview--firefly .skin-preview-window {
+  justify-self: start;
+  width: min(70%, 140px);
+}
 .skin-preview-pet {
   position: absolute;
   z-index: 2;
@@ -2305,14 +2433,34 @@ function notifyMetaChanged() {
   height: 50px;
   background: url('../assets/firefly-pet.webp') center / contain no-repeat;
 }
-.appearance-modes {
-  gap: var(--space-sm) var(--space-md);
+.appearance-modes :deep(.el-radio-button__inner) {
+  justify-content: center;
+  gap: 6px;
+  min-width: 100px;
 }
-.appearance-modes :deep(.el-radio) { margin-right: 0; }
+.appearance-modes .el-icon { font-size: 16px; }
+.settings-pane :deep(.el-radio-button:has(:focus-visible) .el-radio-button__inner) {
+  outline: 2px solid var(--app-brand-deep);
+  outline-offset: 2px;
+  z-index: 1;
+}
+.appearance-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.appearance-toggle .sec-title { margin-bottom: var(--space-xs); }
+.appearance-toggle .sec-title label { cursor: pointer; }
+.appearance-toggle .el-switch { flex: none; }
+@container (max-width: 688px) {
+  .appearance-skins.el-radio-group { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .appearance-skin.el-radio { padding: var(--space-sm); }
+  .skin-preview { padding: var(--space-sm); }
+}
+@container (max-width: 332px) {
+  .skin-caption > span { display: none; }
+}
 @media (max-width: 520px) {
-  .appearance-skins { grid-template-columns: minmax(0, 1fr); }
-  .skin-preview { min-height: 76px; padding: var(--space-sm) var(--space-md); }
-  .skin-preview-window { height: 56px; }
+  .appearance-modes { display: flex; width: 100%; }
+  .appearance-modes :deep(.el-radio-button) { flex: 1 1 auto; }
+  .appearance-modes :deep(.el-radio-button__inner) { width: 100%; min-width: 0; padding-inline: 6px; font-size: 13px; }
+  .settings-pane .sec + .sec { margin-top: var(--space-md); padding-top: var(--space-md); }
 }
 /* 模型档案列表 */
 .model-groups {
@@ -2324,19 +2472,19 @@ function notifyMetaChanged() {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 8px 10px;
-  border: 1px solid var(--app-border-weak);
-  border-radius: 8px;
-  margin-bottom: 8px;
+  padding: 12px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-sm);
+  margin-block: 10px;
 }
 .profile-row.profile-active {
-  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
-  background: var(--app-brand-soft);
+  border-color: color-mix(in srgb, var(--app-brand) 30%, var(--app-card));
+  background: color-mix(in srgb, var(--app-brand-soft) 26%, var(--app-card));
 }
 .profile-main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   min-width: 0;
   flex: 1 1 220px;
   overflow-wrap: anywhere;
@@ -2347,13 +2495,11 @@ function notifyMetaChanged() {
   color: var(--app-text-1);
 }
 .profile-meta {
+  flex-basis: 100%;
   font-size: var(--settings-caption-size);
   line-height: var(--settings-caption-line);
 }
-.profile-endpoint {
-  flex-basis: 100%;
-  overflow-wrap: anywhere;
-}
+.profile-acts .el-button + .el-button, .inline .el-button + .el-button, .ai-actions .el-button + .el-button { margin-left: 0; }
 .profile-acts {
   display: flex;
   gap: 6px;
@@ -2366,33 +2512,45 @@ function notifyMetaChanged() {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 12px;
 }
 .preset-chip {
-  border: 1px dashed var(--app-border);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  border: 1px solid var(--app-border);
   background: transparent;
   color: var(--app-text-2);
+  font-family: inherit;
   font-size: var(--settings-caption-size);
   min-height: var(--settings-inline-control-height);
   padding: var(--space-xs) var(--space-sm);
   border-radius: 8px;
   cursor: pointer;
-  transition: all var(--dur-fast) ease;
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
 }
+.preset-chip svg { width: 14px; height: 14px; }
 .preset-chip:hover {
   color: var(--app-brand-deep);
   border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
   background: var(--app-brand-soft);
 }
 .preset-migrate {
-  border-style: solid;
+  border-color: transparent;
 }
 /* 档案编辑表单 */
+.profile-editor {
+  padding: var(--space-md);
+  border-radius: var(--radius-lg);
+  background: var(--app-bg);
+}
+.settings-pane .sec + .profile-editor { border: 1px solid var(--app-border); }
+.profile-editor :deep(#model-profile-name) { scroll-margin-top: 80px; }
 .form-grid {
   display: grid;
   grid-template-columns: 84px minmax(0, 1fr);
   align-items: center;
-  gap: var(--space-sm) var(--space-md);
+  gap: 12px var(--space-md);
 }
 .form-grid .fl {
   font-size: var(--settings-body-size);
@@ -2412,7 +2570,7 @@ function notifyMetaChanged() {
 }
 .badge-ok {
   background: var(--app-brand-soft);
-  color: var(--app-brand);
+  color: var(--app-brand-deep);
 }
 .badge-warn {
   background: rgba(180, 83, 9, 0.14);
@@ -2459,8 +2617,8 @@ html.dark .model-warn {
   grid-template-columns: minmax(0, 1fr) 240px;
   align-items: center;
   gap: 12px;
-  padding: 6px 0;
-  border-bottom: 1px dashed var(--app-border-weak);
+  padding: 10px 0;
+  border-bottom: 1px solid var(--app-border-weak);
 }
 /* 下拉填满它那一列（宽度由上面的列宽统一决定） */
 .route-row :deep(.el-select) {
@@ -2471,6 +2629,7 @@ html.dark .model-warn {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 .route-label {
   font-size: var(--settings-body-size);
@@ -2521,6 +2680,7 @@ html.dark .model-warn {
 }
 
 .skill-name {
+  overflow-wrap: anywhere;
   font-size: var(--settings-body-size);
   font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -2615,6 +2775,7 @@ html.dark .model-warn {
 .field.grow {
   flex: 1 1 180px;
 }
+.field + .field-row, .hint + .field { margin-top: var(--space-md); }
 
 .lbl {
   display: flex;
@@ -2694,7 +2855,7 @@ html.dark .model-warn {
   margin: 0;
   font-size: var(--settings-caption-size);
   line-height: var(--settings-caption-line);
-  color: var(--app-text-3);
+  color: var(--app-text-2);
 }
 
 .mgmt-head {
@@ -2717,18 +2878,18 @@ html.dark .model-warn {
 .sec-title, .sec-actions { flex-wrap: wrap; min-width: 0; }
 
 @media (max-width: 600px) {
-  .model-groups {
+  .model-groups, .form-grid :deep(.el-radio-group), .field :deep(.el-radio-group) {
     width: 100%;
     flex-wrap: nowrap;
   }
-  .model-groups :deep(.el-radio-button) { flex: 1 1 0; }
-  .model-groups :deep(.el-radio-button__inner) { width: 100%; padding-inline: 6px; }
+  .settings-pane :deep(.el-radio-button) { flex: 1 1 auto; }
+  .settings-pane :deep(.el-radio-button__inner) { width: 100%; padding-inline: 6px; justify-content: center; font-size: 13px; }
+  .profile-editor { padding: 10px; }
   .form-grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); }
   .form-grid .fl { margin-top: var(--space-xs); text-align: left; }
   .form-grid > span:empty { display: none; }
   .model-msg, .model-hint { grid-column: 1; margin: 0; }
   .route-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .profile-acts .el-button + .el-button { margin-left: 0; }
   .profile-main { flex-basis: 100%; }
   .skill-newid { max-width: 100%; }
   .knowledge-footer-hint { flex-basis: 100%; }

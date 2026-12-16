@@ -208,20 +208,25 @@ try {
     // 用临时目录里的一个小 Markdown：不联网、不进版本库、跑完就删
     const dir = await mkdtemp(path.join(tmpdir(), 'learnhub-smoke-'))
     const sample = path.join(dir, 'mcp-smoke.md')
-    const marker = 'MCP冒烟标记：入库后应当能被抽出来'
+    const marker = 'MCP冒烟标记：手动清洗后应当能读到'
     await writeFile(sample, `# MCP 冒烟文档\n\n${marker}\n`, 'utf8')
     let uploadedId = null
     try {
       const up = await call('upload_file', { path: sample })
       uploadedId = up.data?.uploaded?.id || null
       check('upload_file 入库', !up.isError && uploadedId > 0, `id=${uploadedId}`)
-      check('★ 入库即抽正文（textStatus=ok）', up.data?.uploaded?.textStatus === 'ok',
+      check('上传后待清洗且正文字数为零', up.data?.uploaded?.textStatus === 'not_processed' && up.data?.uploaded?.textChars === 0,
         `status=${up.data?.uploaded?.textStatus} ${up.data?.uploaded?.textChars} 字`)
-      check('抽不出正文时会给提示（这里应为 null）', up.data?.notice === null, `notice=${up.data?.notice}`)
+      check('上传返回待清洗提示', up.data?.notice?.includes('待清洗'), `notice=${up.data?.notice}`)
 
       if (uploadedId) {
+        const before = await call('get_file_text', { id: uploadedId, maxChars: 1000 })
+        check('手动清洗前正文为空', !before.isError && before.data?.textStatus === 'not_processed' && before.data?.text === '')
+        const response = await fetch(`${BASE}/api/files/${uploadedId}/reextract`, { method: 'POST' })
+        const cleaned = await response.json()
+        check('手动清洗成功', response.ok && cleaned.code === 200 && cleaned.data?.textStatus === 'ok', `status=${cleaned.data?.textStatus}`)
         const got = await call('get_file_text', { id: uploadedId, maxChars: 1000 })
-        check('★ 抽出来的正文里能找到标记', (got.data?.text || '').includes('MCP冒烟标记'))
+        check('手动清洗后正文包含标记', !got.isError && (got.data?.text || '').includes(marker))
         const hit = await call('search_all', { kw: marker })
         check('★ 统一检索能命中这份新资料',
           (hit.data?.items || []).some((i) => i.type === 'file' && i.id === uploadedId))

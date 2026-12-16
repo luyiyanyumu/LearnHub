@@ -1,7 +1,7 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { postChatStream } from '../utils/chatStream.js'
-import { isLinkError, markBackendDown, markBackendUp } from '../utils/connectionState.js'
+import { isLinkError, backendMonitor, markBackendUp } from '../utils/connectionState.js'
 
 // 统一请求实例：/api 在开发环境由 Vite 代理到后端 8080
 const request = axios.create({ baseURL: '/api', timeout: 15000 })
@@ -27,9 +27,9 @@ request.interceptors.response.use(
     const msg = data?.msg || (err.response?.status === 413 && err.config?.url === '/files/upload'
       ? '资料超过上传大小限制。请按页拆分或压缩后重试。'
       : err.message || '网络错误')
-    // 链路层失败（连不上/5xx）登记成全局状态：页面级失败态说"这一块没加载出来"，
-    // 横幅说"后端没连上"，两者分工不同。业务失败（4xx）不拉横幅。
-    if (isLinkError(err)) markBackendDown(err)
+    // Business errors stay local. Only independent health checks can raise the banner.
+    if (isLinkError(err)) backendMonitor.suspect()
+    else if (err.response) markBackendUp()
     if (!err.config?.silentError) ElMessage.error(msg)
     // 把后端的可读信息回填到 .message：阅读器翻译、公式识别等直接显示 err.message
     // 的面板会因此看到「翻译调用失败（档案：xxx）」而不是 axios 的英文默认文案
@@ -230,8 +230,15 @@ async function streamPost(path, data, onEvent, signal, wantPayload = false, head
 }
 
 export const aiApi = {
+  prepareAttachment(file, signal) {
+    const form = new FormData()
+    form.append('file', file, file.name)
+    return request.post('/ai/attachments/prepare', form, { signal, timeout: CHAT_TIMEOUT, silentError: true })
+  },
   /** 配置状态：{ configured, model } */
   status: () => request.get('/ai/status'),
+  /** 仅处理笔记选文，不创建会话，不调用智能体工具。 */
+  noteSelection: (data, signal) => request.post('/ai/note-selection', data, { signal, timeout: AI_TIMEOUT, silentError: true }),
   /** 语言润色 / 整理格式：{ text, mode: 'polish'|'format' } → 处理后的 Markdown（无进度） */
   polish: (data) => request.post('/ai/polish', data, { timeout: AI_TIMEOUT }),
   /** 同上，但带分段进度（SSE）。编辑器里的润色/整理格式走这个 */
@@ -429,7 +436,10 @@ export const fileApi = {
   /** Persisted extraction evidence; fetching this report never runs OCR. */
   extraction: (id) => request.get(`/files/${id}/extraction`, { silentError: true }),
   resetScanResults: (id, resetRevision) => request.post(`/files/${id}/reset-scan-results`, { resetRevision }, { silentError: true, timeout: 0 }),
-  markdown: (id, version = 'latest') => request.get(`/files/${id}/markdown`, { params: { version }, silentError: true }),
+  markdown: (id, version = 'latest', signal) => request.get(`/files/${id}/markdown`, {
+    params: { version, reader: true }, signal, timeout: 120000,
+    timeoutErrorMessage: '结构化 MD 加载超时，请重新加载。', silentError: true
+  }),
   downloadMarkdown: (id, bundle = false, { version = 'latest', sourceRevision, artifactRevision } = {}) => request.get(`/files/${id}/markdown/${bundle ? 'bundle' : 'download'}`, { params: { version, sourceRevision, artifactRevision }, responseType: 'blob', timeout: 0 }),
   publishScan: (id, { sourceRevision, artifactRevision }) => request.post(`/files/${id}/publish-scan`, { sourceRevision, artifactRevision }, { silentError: true }),
   retainPublishedFormula: (id, data) => request.post(`/files/${encodeURIComponent(id)}/retain-published-formula`, data, { silentError: true }),

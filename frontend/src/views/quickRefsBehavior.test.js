@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import * as icons from '@element-plus/icons-vue'
 import * as htmlQuotes from '../utils/htmlQuotes.js'
 import * as sourceRouteReader from '../utils/sourceRouteReader.js'
 
@@ -118,6 +119,7 @@ async function renderQuickRefs({ list = async () => [], tree = async () => [] } 
   const calls = { list: 0, tree: 0 }
   const component = compile(QUICK_REFS_FILE, 'quick-refs-behavior')({
     vue,
+    '@element-plus/icons-vue': icons,
     'element-plus': { ElMessage: { warning() {}, success() {}, error() {} }, ElMessageBox: { async confirm() { return 'confirm' } } },
     'vue-router': { useRoute: () => ({ query: {}, path: '/refs' }) },
     '../components/BlockPreview.vue': stub('block-preview'),
@@ -135,6 +137,21 @@ async function renderQuickRefs({ list = async () => [], tree = async () => [] } 
 }
 
 const ROWS = [{ id: 1, title: '合成速查卡', content: 'kubectl get pods', categoryName: '', updatedAt: '2026-01-01T00:00' }]
+
+test('卡片保留点击预览，键盘由独立的放大与更多操作按钮接收，避免内部按键触发整卡预览', async () => {
+  const h = await renderQuickRefs({ list: async () => ROWS })
+  try {
+    const card = h.byClass('ref-card')
+    assert.equal(card.props.role, undefined)
+    assert.equal(card.props.onKeydown, undefined)
+    assert.equal(typeof card.props.onClick, 'function')
+    const tools = h.subtree(h.byClass('ref-acts')).filter(node => node.props?.['data-stub'] === 'el-button')
+    assert.deepEqual(tools.map(tool => tool.props['aria-label']), ['放大查看「合成速查卡」', '合成速查卡，更多操作'])
+    tools[0].props.onClick()
+    await h.flush()
+    assert.equal(h.allStubs('el-dialog')[0].props.title, '合成速查卡')
+  } finally { h.app.unmount() }
+})
 
 test('库为空（无筛选）：说「还没有速查卡」，动作是「新建第一张」', async () => {
   const h = await renderQuickRefs()

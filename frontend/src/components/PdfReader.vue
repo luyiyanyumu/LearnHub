@@ -1,16 +1,22 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist'
 // 官方 viewer 样式：文字层（textLayer）的定位与命中规则都在里面 ——
 // 手写那几条能让 span 位置算对，但鼠标点不到它（实测 elementFromPoint 落在容器上、拖拽选区为空）。
 import 'pdfjs-dist/web/pdf_viewer.css'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { openReaderPdf } from '../utils/readerPdf.js'
 import { ElMessage } from 'element-plus'
 import { fileApi } from '../api'
 import ReaderTranslation from './ReaderTranslation.vue'
 import SourceCropSelection from './SourceCropSelection.vue'
 import { resolveCropPageSelection } from './sourceCropGeometry.js'
 import { sourceRegionStyle } from '../utils/sourceLocation.js'
+import { addMarkdownMatches, markdownMatchAt, markdownMatchRange, markdownSearchPattern } from '../utils/markdownReaderSearch.js'
+import { pdfPageSearchText, pdfTextLayerOffset } from '../utils/pdfReaderSearch.js'
+import { pdfSelectionPages } from '../utils/pdfSelection.js'
+import { generatePdfOutline } from '../utils/pdfOutline.js'
+import { pdfHeadingTarget, pdfOutlineCache, readPdfBookmarks } from '../utils/pdfBookmarks.js'
+import { highlightReaderRange } from '../utils/readerSearchHighlight.js'
 
 /**
  * 自研 PDF 阅读器（不用浏览器内置查看器）。
@@ -18,7 +24,7 @@ import { sourceRegionStyle } from '../utils/sourceLocation.js'
  * <h3>四件事</h3>
  * <ol>
  *   <li><b>文字层</b>：canvas 之上叠一层透明文字（pdf.js TextLayer）→ 页面里的文字可以**选中**，
- *       选中即出译文。没有它，PDF 就是个"图片"，读英文论文只能来回切标签。</li>
+ *       选中后可复制、翻译、查找或引用。</li>
  *   <li><b>目录</b>：读论文的 `getOutline()`，侧栏跳转（上百页没有目录没法读）。</li>
  *   <li><b>记住位置</b>：页码/缩放/模式存到资料上，下次打开接着读。</li>
  *   <li><b>三种模式</b>：单页 / 双页 / 连续滚动。连续模式下按视口懒渲染，翻到哪画到哪。</li>
@@ -34,6 +40,8 @@ import { sourceRegionStyle } from '../utils/sourceLocation.js'
  */
 const props = defineProps({
   fileId: { type: [Number, String], required: true },
+  filename: String,
+  active: { type: Boolean, default: true },
   src: { type: String, required: true },
   /** 上次的阅读位置（来自资料详情），打开时恢复 */
   initial: { type: Object, default: () => ({}) },
@@ -41,19 +49,7 @@ const props = defineProps({
   sourceLocation: { type: Object, default: null },
   cropSelection: { type: Object, default: null },
 })
-const emit = defineEmits(['crop-change', 'reading-state'])
-
-/**
- * 工作线程 URL 后面挂一个版本查询串。
- *
- * 为什么必须这么做：早期部署里 nginx 没给 `.mjs` 正确 MIME（发成
- * application/octet-stream），而它在 /assets/ 下又带着
- * `Cache-Control: public, immutable; max-age=2592000`，浏览器于是把这份**坏响应**
- * 缓存了 30 天。服务器修好之后，同一个 URL 依然命中旧缓存，现象就是"还是失败"。
- * 换 URL 是唯一能让已存在的老缓存立刻失效的办法。
- * 以后再动 MIME / worker 相关配置，把这个版本号 +1 即可。
- */
-pdfjsLib.GlobalWorkerOptions.workerSrc = `${workerUrl}?v=mjs-mime-fix`
+const emit = defineEmits(['crop-change', 'reading-state', 'find'])
 
 const wrap = ref(null)
 const loading = ref(true)
@@ -63,8 +59,8 @@ const pageNo = ref(1)
 const scale = ref(1)
 const fitWidth = ref(true)
 const mode = ref('single')          // single | double | continuous
-const outline = ref([])
-const showOutline = ref(false)
+const bookmarks = shallowRef([])
+const generatedOutline = shallowRef([])
 const rendering = ref(false)
 /** 连续模式的页容器：key = 页码，value = { canvas, textLayer } 的 ref 集合 */
 const pages = ref([])               // [{ n, canvas, text }] —— 连续模式用
@@ -73,6 +69,41 @@ const continuousPageSize = ref(null)
 const continuousAvailableWidth = ref(0)
 
 const translationReader = ref(null)
+
+// Keep the browser selection intact for copying and the action menu. Only
+// replace its paint when a selection actually maps to rendered PDF text.
+const liveSelection = shallowRef(null)
+const translatedSelection = shallowRef(null)
+const selectionPages = computed(() => liveSelection.value ?? translatedSelection.value)
+const pdfMarker = {
+  mode: 'page',
+  get size() { return translatedSelection.value?.size ?? 0 },
+  set(selection, root) { translatedSelection.value = pdfSelectionPages(root, selection) },
+  clear() { translatedSelection.value = null },
+}
+watch(pages, () => {
+  liveSelection.value = null
+  pdfMarker.clear()
+})
+watch([wrap, () => props.active], ([root, active], _, onCleanup) => {
+  if (!root || !active) return
+  const owner = root.ownerDocument
+  let frame
+  function refresh() {
+    frame = null
+    liveSelection.value = pdfSelectionPages(root, owner.getSelection())
+  }
+  function changed() {
+    if (frame == null) frame = requestAnimationFrame(refresh)
+  }
+  owner.addEventListener('selectionchange', changed)
+  changed()
+  onCleanup(() => {
+    owner.removeEventListener('selectionchange', changed)
+    if (frame != null) cancelAnimationFrame(frame)
+    liveSelection.value = null
+  })
+})
 
 let doc = null
 let renderTask = null
@@ -84,6 +115,11 @@ let saveTimer = null
 let closed = false
 let pendingJump = null
 let pendingLocate = null
+const searchReady = computed(() => !loading.value && !error.value && totalPages.value > 0)
+const searchEmptyMessage = ref('')
+const searchPages = new Map()
+const pageRenders = new WeakMap()
+let searchGeneration = 0, searchResults = null, selectedMatch = null, paintedMatch = null
 
 const displayScale = computed(() => scale.value)
 const pageLabel = computed(() => `${pageNo.value} / ${totalPages.value || '–'}`)
@@ -106,14 +142,17 @@ const activeCropSelection = computed(() => resolveCropPageSelection(props.cropSe
 // ------------------------------------------------------------------
 
 async function open() {
+  clearOriginalSearch()
+  searchPages.clear()
   loading.value = true
   error.value = ''
-  outline.value = []
+  bookmarks.value = []
+  generatedOutline.value = []
   pages.value = []
   continuousPageSize.value = null
   cropPageDimensions.clear()
   try {
-    doc = await pdfjsLib.getDocument({ url: props.src, withCredentials: false }).promise
+    doc = await openReaderPdf(props.src).promise
     totalPages.value = doc.numPages
     // 恢复上次位置（页码越界就落回第 1 页）
     const initPage = Number(pendingJump ?? props.initial?.readPage ?? 1)
@@ -128,7 +167,8 @@ async function open() {
     if (['single', 'double', 'continuous'].includes(initMode)) {
       mode.value = initMode
     }
-    outline.value = await loadOutline()
+    bookmarks.value = await readPdfBookmarks(doc)
+    generatedOutline.value = pdfOutlineCache(props.fileId, doc).read()
     await nextTick()
     await render()
     observeResize()
@@ -144,36 +184,14 @@ async function open() {
   }
 }
 
-/** 读目录：dest → 页码（dest 可能是命名目标，要 resolve） */
-async function loadOutline() {
-  try {
-    const raw = await doc.getOutline()
-    if (!raw || !raw.length) return []
-    const build = async (items) => {
-      const out = []
-      for (const it of items) {
-        let n = null
-        try {
-          const dest = typeof it.dest === 'string' ? await doc.getDestination(it.dest) : it.dest
-          if (dest && dest[0]) {
-            const idx = await doc.getPageIndex(dest[0])
-            n = idx + 1
-          }
-        } catch (e) {
-          n = null // 有些条目点不过去（坏 dest），留着但不给跳转
-        }
-        out.push({
-          title: it.title,
-          page: n,
-          items: it.items && it.items.length ? await build(it.items) : [],
-        })
-      }
-      return out
-    }
-    return await build(raw)
-  } catch (e) {
-    return []
+async function generateOutline(options) {
+  const pdf = doc
+  const entries = await generatePdfOutline(pdf, options)
+  if (entries.length && !options?.signal?.aborted && pdf === doc && !closed) {
+    generatedOutline.value = entries
+    pdfOutlineCache(props.fileId, pdf).write(entries)
   }
+  return entries
 }
 
 // ------------------------------------------------------------------
@@ -208,9 +226,9 @@ async function buildFixed() {
   // 固定模式：容器里重建（页数少，重建成本可忽略）
   pages.value = numbers.map((n) => ({ n, canvas: null, text: null, spans: 0, holder: null }))
   await nextTick()
-  const holders = host.querySelectorAll('.pdf-page-box')
-  for (let i = 0; i < numbers.length; i++) {
-    await renderOne(numbers[i], holders[i], true)
+  for (const n of numbers) {
+    if (mode.value === 'continuous' || !visiblePages().includes(n)) return
+    await renderOne(n, host.querySelector(`.pdf-page-box[data-page="${n}"]`), true)
   }
 }
 
@@ -246,7 +264,10 @@ async function buildContinuous() {
   const cur = host.querySelector(`.pdf-page-box[data-page="${pageNo.value}"]`)
   if (cur) {
     cur.scrollIntoView({ block: 'start' })
-    if (Number(pendingLocate?.page) === pageNo.value) await renderOne(pageNo.value, cur, false)
+    if (Number(pendingLocate?.page) === pageNo.value || selectedMatch?.scroll && selectedMatch.page === pageNo.value) {
+      await renderOne(pageNo.value, cur, false)
+      if (selectedMatch?.scroll) paintOriginalMatch(cur)
+    }
   }
 }
 
@@ -254,14 +275,21 @@ async function buildContinuous() {
  * 渲染一页：canvas + 文字层。
  * @param fixed true = 固定模式（单页/双页），false = 连续模式里的懒渲染
  */
-async function renderOne(n, holder, fixed) {
+function renderOne(n, holder, fixed) {
   if (!holder) return
-  if (holder.dataset.done === '1') { await revealSourceLocation(n, holder); return }
-  if (holder.dataset.done === 'rendering') return
+  if (holder.dataset.done === '1') return revealSourceLocation(n, holder)
+  if (pageRenders.has(holder)) return pageRenders.get(holder)
+  const pending = drawPage(n, holder, fixed).finally(() => pageRenders.delete(holder))
+  pageRenders.set(holder, pending)
+  return pending
+}
+
+async function drawPage(n, holder, fixed) {
   holder.dataset.done = 'rendering'
   try {
     const currentDocument = doc
     const page = await currentDocument.getPage(n)
+    if (closed || currentDocument !== doc || !holder.isConnected) return
     let s = scale.value
     if (fitWidth.value && wrap.value) {
       const base = page.getViewport({ scale: 1 })
@@ -306,8 +334,14 @@ async function renderOne(n, holder, fixed) {
       holder.style.setProperty('--total-scale-factor', String(viewport.scale * (viewport.userUnit || 1)))
       textHost.style.width = Math.floor(viewport.width) + 'px'
       textHost.style.height = Math.floor(viewport.height) + 'px'
+      // PDF.js measures generic fonts on a canvas using the PDF's language.
+      // Keep the DOM spans in the same locale, particularly for Latin identifiers
+      // inside Chinese text, or the fallback fonts can have different advances.
+      const textContentSource = await page.getTextContent()
+      textContentSource.lang ||= textHost.ownerDocument.documentElement.lang
+      textHost.lang = textContentSource.lang
       const layer = new pdfjsLib.TextLayer({
-        textContentSource: await page.getTextContent(),
+        textContentSource,
         container: textHost,
         viewport,
       })
@@ -318,11 +352,100 @@ async function renderOne(n, holder, fixed) {
     }
     holder.dataset.done = '1'
     await revealSourceLocation(n, holder)
+    if (selectedMatch?.page === n) paintOriginalMatch(holder)
   } catch (e) {
     holder.dataset.done = '0'
     if (!/cancel/i.test(String(e?.name || e?.message))) {
       error.value = '渲染第 ' + n + ' 页失败：' + (e?.message || e)
     }
+  }
+}
+
+function clearOriginalSearch() {
+  searchGeneration++
+  selectedMatch = null
+  searchResults = null
+  searchEmptyMessage.value = ''
+  paintedMatch?.clear()
+  paintedMatch = null
+}
+
+async function searchOriginal(query, signal) {
+  clearOriginalSearch()
+  const term = query.trim()
+  if (!term || !searchReady.value) return 0
+  const version = searchGeneration
+  const source = doc
+  const current = () => !closed && !signal?.aborted && searchGeneration === version && doc === source
+  const result = { groups: [], total: 0, length: term.length }
+  const pattern = markdownSearchPattern(term)
+  let hasText = false
+  let lastYield = performance.now()
+  for (let page = 1; page <= source.numPages; page++) {
+    if (!current()) return 0
+    let index = searchPages.get(page)
+    if (!index) {
+      const pdfPage = await source.getPage(page)
+      if (!current()) return 0
+      const content = await pdfPage.getTextContent()
+      if (!current()) return 0
+      index = pdfPageSearchText(content.items)
+      searchPages.set(page, index)
+    }
+    hasText ||= !!index.text.trim()
+    addMarkdownMatches(result, page, [index.text], pattern)
+    if (performance.now() - lastYield > 20) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      if (!current()) return 0
+      lastYield = performance.now()
+    }
+  }
+  searchResults = result
+  if (!hasText) searchEmptyMessage.value = '这份 PDF 没有可搜索的文字层'
+  return result.total
+}
+
+function paintOriginalMatch(holder) {
+  const match = selectedMatch
+  if (!match || match.signal?.aborted || !holder.isConnected || holder.dataset.page !== String(match.page)) return
+  paintedMatch?.clear()
+  paintedMatch = null
+  const textLayer = holder.querySelector('.pdf-textlayer')
+  const nodes = [...textLayer.querySelectorAll('span[role="presentation"]')].map(span => span.firstChild).filter(node => node?.nodeType === 3)
+  const range = markdownMatchRange({ nodes }, match.start, match.length)
+  if (!range) return
+  paintedMatch = highlightReaderRange(range, wrap.value)
+  if (match.scroll) {
+    const scroll = wrap.value, box = scroll.getBoundingClientRect(), rect = paintedMatch.range.getBoundingClientRect()
+    scroll.scrollTop += rect.top - box.top - (scroll.clientHeight - rect.height) / 2
+    if (rect.left < box.left || rect.right > box.right) scroll.scrollLeft += rect.left - box.left - 12
+    match.scroll = false
+  }
+}
+
+async function showOriginalMatch(index, signal) {
+  const hit = searchResults && markdownMatchAt(searchResults, index)
+  if (!hit || signal?.aborted) return
+  paintedMatch?.clear()
+  paintedMatch = null
+  const page = hit.section
+  const spaces = searchPages.get(page).spaces
+  const start = pdfTextLayerOffset(spaces, hit.start)
+  const end = pdfTextLayerOffset(spaces, hit.start + searchResults.length)
+  const match = { page, start, length: end - start, signal, scroll: true }
+  selectedMatch = match
+  const boxForPage = () => wrap.value?.querySelector(`.pdf-page-box[data-page="${page}"]`)
+  pageNo.value = page
+  scheduleSave()
+  let holder = boxForPage()
+  if (!holder) await render()
+  else if (holder) await renderOne(page, holder, mode.value !== 'continuous')
+  if (selectedMatch !== match || signal?.aborted || !match.scroll) return
+  holder = boxForPage()
+  if (holder?.dataset.done === '1') paintOriginalMatch(holder)
+  if (match.scroll) {
+    selectedMatch = null
+    throw new Error('无法定位该处 PDF 文字，请重试。')
   }
 }
 
@@ -332,8 +455,21 @@ async function revealSourceLocation(n, holder) {
   await nextTick()
   const target = location.rect ? holder.querySelector('.source-crop-box, .pdf-source-highlight') || holder : holder
   if (pendingLocate !== location || !target?.getClientRects().length) return
-  target.scrollIntoView({ block: location.rect ? 'center' : 'start', inline: 'nearest' })
+  const heading = location.outlineTitle && pdfHeadingTarget(
+    holder.querySelectorAll('.pdf-textlayer span[role="presentation"]'), location.outlineTitle)
+  if (heading) {
+    const scroll = wrap.value, box = scroll.getBoundingClientRect(), rect = heading.getBoundingClientRect()
+    scroll.scrollTop += rect.top - box.top - 24
+    if (rect.left < box.left || rect.right > box.right) scroll.scrollLeft += rect.left - box.left - 12
+  } else target.scrollIntoView({ block: location.rect ? 'center' : 'start', inline: 'nearest' })
   pendingLocate = null
+}
+
+function jumpToOutlineEntry(entry) {
+  if (!searchReady.value || !entry.page || entry.page > totalPages.value) return false
+  pendingLocate = { page: entry.page, outlineTitle: entry.title }
+  jump(entry.page)
+  return true
 }
 
 function go(delta) {
@@ -368,6 +504,7 @@ function setFitWidth() {
 }
 
 function setMode(m) {
+  retainVisibleSearchMatch()
   mode.value = m
   pages.value = []
   nextTick(() => render())
@@ -377,6 +514,7 @@ function setMode(m) {
 async function rerenderAll() {
   const host = wrap.value
   if (!host) return
+  retainVisibleSearchMatch()
   host.querySelectorAll('.pdf-page-box').forEach((box) => {
     box.dataset.done = '0'
     if (mode.value === 'continuous') {
@@ -393,6 +531,15 @@ async function rerenderAll() {
     await buildFixed()
   }
   scheduleSave()
+}
+
+function retainVisibleSearchMatch() {
+  if (!selectedMatch || !paintedMatch?.range.startContainer.isConnected || !wrap.value) return
+  const box = wrap.value.getBoundingClientRect(), hit = paintedMatch.range.getBoundingClientRect()
+  if (hit.height > 0 && hit.bottom > box.top && hit.top < box.bottom && hit.right > box.left && hit.left < box.right) {
+    selectedMatch.scroll = true
+    pageNo.value = selectedMatch.page
+  }
 }
 
 function observeResize() {
@@ -478,9 +625,13 @@ watch(cropPage, page => {
   const holder = wrap.value?.querySelector(`.pdf-page-box[data-page="${page}"]`)
   if (holder?.dataset.done === '1') revealSourceLocation(page, holder)
 }, { immediate: true, flush: 'post' })
-defineExpose({ jump, focusSource: () => wrap.value?.focus({ preventScroll: true }) })
+defineExpose({ jump, focusSource: () => wrap.value?.focus({ preventScroll: true }), searchReady, searchEmptyMessage,
+  bookmarks, generatedOutline, generateOutline, jumpToOutlineEntry, outlineReady: searchReady, pageNo, totalPages,
+  searchOriginal, showOriginalMatch, clearOriginalSearch })
 onBeforeUnmount(() => {
   closed = true
+  clearOriginalSearch()
+  searchPages.clear()
   if (renderTask) { try { renderTask.cancel() } catch (e) { /* ignore */ } }
   if (resizeObserver) resizeObserver.disconnect()
   if (resizeTimer) clearTimeout(resizeTimer)
@@ -498,48 +649,29 @@ window.addEventListener('pagehide', flushReadingState)
   <div class="pdfreader">
     <!-- 控件样式走全局 .reader-btn / .reader-toolbar：与「抽取正文」那一行共用同一套观感 -->
     <div class="reader-toolbar pdf-toolbar">
-      <button type="button" class="reader-btn" title="目录" @click="showOutline = !showOutline">
-        ☰ 目录<template v-if="outline.length">（{{ outline.length }}）</template>
-      </button>
-      <button type="button" class="reader-btn" :disabled="pageNo <= 1" @click="go(-1)">‹</button>
+      <button type="button" class="reader-btn pdf-step" aria-label="上一页" :disabled="pageNo <= 1" @click="go(-1)">‹</button>
       <span class="pdf-page">
         <input :value="pageNo" class="pdf-input" inputmode="numeric" aria-label="PDF 页码" @change="(e) => jump(e.target.value)" />
         {{ pageLabel.replace(String(pageNo), '').trim() }}
       </span>
-      <button type="button" class="reader-btn" :disabled="pageNo >= totalPages" @click="go(1)">›</button>
+      <button type="button" class="reader-btn pdf-step" aria-label="下一页" :disabled="pageNo >= totalPages" @click="go(1)">›</button>
       <span class="reader-sep" />
-      <button type="button" class="reader-btn" @click="zoom(-0.15)">−</button>
+      <button type="button" class="reader-btn pdf-step" aria-label="缩小" @click="zoom(-0.15)">−</button>
       <span class="pdf-zoom">{{ Math.round(scale * 100) }}%</span>
-      <button type="button" class="reader-btn" @click="zoom(0.15)">＋</button>
-      <button type="button" class="reader-btn" :class="{ on: fitWidth }" @click="setFitWidth">适宽</button>
+      <button type="button" class="reader-btn pdf-step" aria-label="放大" @click="zoom(0.15)">＋</button>
+      <button type="button" class="reader-btn" :class="{ on: fitWidth }" :aria-pressed="fitWidth" @click="setFitWidth">适宽</button>
       <span class="reader-sep" />
-      <button type="button" class="reader-btn" :class="{ on: mode === 'single' }" @click="setMode('single')">单页</button>
-      <button type="button" class="reader-btn" :class="{ on: mode === 'double' }" @click="setMode('double')">双页</button>
-      <button type="button" class="reader-btn" :class="{ on: mode === 'continuous' }" @click="setMode('continuous')">连续</button>
+      <button type="button" class="reader-btn" :class="{ on: mode === 'single' }" :aria-pressed="mode === 'single'" @click="setMode('single')">单页</button>
+      <button type="button" class="reader-btn" :class="{ on: mode === 'double' }" :aria-pressed="mode === 'double'" @click="setMode('double')">双页</button>
+      <button type="button" class="reader-btn" :class="{ on: mode === 'continuous' }" :aria-pressed="mode === 'continuous'" @click="setMode('continuous')">连续</button>
       <span class="reader-spacer" />
       <button type="button" class="reader-btn" @click="translateFullPage">翻译本页</button>
-      <span class="reader-hint">划词/选段翻译 · PageUp/Down 翻页</span>
+      <span class="reader-hint">选中文字查看操作 · PageUp/Down 翻页</span>
     </div>
 
-    <ReaderTranslation ref="translationReader" :file-id="fileId" :source-root="wrap" :capabilities="translationCaps">
+    <ReaderTranslation ref="translationReader" :file-id="fileId" :filename="filename" :source-root="wrap" :active="active"
+      :selection-marker="pdfMarker" :capabilities="translationCaps" :findable="searchReady" @find="emit('find', $event)">
     <div class="pdf-main">
-      <!-- 目录侧栏 -->
-      <aside v-if="showOutline" class="pdf-outline">
-        <div class="outline-head">目录</div>
-        <p v-if="!outline.length" class="pdf-hint outline-empty">这份 PDF 没有书签目录</p>
-        <template v-for="it in outline" :key="it.title">
-          <div class="outline-item" :class="{ link: it.page }" @click="it.page && jump(it.page)">
-            <span class="outline-title">{{ it.title }}</span>
-            <span v-if="it.page" class="outline-page">p{{ it.page }}</span>
-          </div>
-          <div v-for="sub in it.items" :key="sub.title" class="outline-item sub" :class="{ link: sub.page }"
-               @click="sub.page && jump(sub.page)">
-            <span class="outline-title">{{ sub.title }}</span>
-            <span v-if="sub.page" class="outline-page">p{{ sub.page }}</span>
-          </div>
-        </template>
-      </aside>
-
       <div ref="wrap" class="pdf-canvas-wrap reader-scroll-surface" tabindex="0" role="region" aria-label="PDF 原文页面" @scroll="onScroll" @keydown="onKey">
         <div v-if="loading" class="pdf-state">正在解析 PDF…</div>
         <div v-else-if="error" class="pdf-state pdf-error">{{ error }}</div>
@@ -552,6 +684,10 @@ window.addEventListener('pagehide', flushReadingState)
             :data-done="0"
           >
             <canvas class="pdf-canvas"></canvas>
+            <div v-if="selectionPages?.has(p.n)" class="pdf-selection" :class="{ live: liveSelection }" aria-hidden="true">
+              <i v-for="(line, index) in selectionPages.get(p.n)" :key="index"
+                :style="{ left: line.left + 'px', top: line.top + 'px', width: line.width + 'px', height: line.height + 'px' }" />
+            </div>
             <!-- 透明文字层：让页面里的文字可选中（pdf.js 的 textLayer 样式在全局 CSS 里） -->
             <div class="pdf-textlayer textLayer"></div>
             <SourceCropSelection
@@ -585,6 +721,17 @@ window.addEventListener('pagehide', flushReadingState)
   flex-wrap: wrap;
   max-height: min(120px, 28dvh);
   overflow: auto;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.pdf-step { min-width: 30px; height: 30px; padding: 0; font-size: 18px; line-height: 1; }
+@media (max-width: 1220px) {
+  .pdf-toolbar .reader-hint { display: none; }
+}
+@media (max-width: 680px) {
+  .pdf-toolbar { gap: 2px; padding: 4px; }
+  .pdf-toolbar .reader-sep { display: none; }
+  .pdf-toolbar .reader-btn { padding-inline: 6px; }
 }
 .pdf-page {
   color: var(--app-text-2);
@@ -618,60 +765,13 @@ window.addEventListener('pagehide', flushReadingState)
   display: flex;
   gap: 8px;
 }
-.pdf-outline {
-  width: 240px;
-  flex-shrink: 0;
-  overflow: auto;
-  border: 1px solid var(--app-border-weak);
-  border-radius: 8px;
-  background: var(--app-card);
-  padding: 8px;
-  font-size: 12.5px;
-}
-.outline-head {
-  font-weight: 600;
-  color: var(--app-text-1);
-  margin-bottom: 6px;
-}
-.outline-empty {
-  margin: 0;
-}
-.outline-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 4px;
-  border-radius: 5px;
-  color: var(--app-text-2);
-}
-.outline-item.sub {
-  padding-left: 16px;
-  font-size: 12px;
-}
-.outline-item.link {
-  cursor: pointer;
-}
-.outline-item.link:hover {
-  background: var(--app-brand-soft);
-  color: var(--app-brand-deep);
-}
-.outline-title {
-  flex: 1 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.outline-page {
-  font-size: 11px;
-  color: var(--app-text-3);
-}
 /* 画布区 */
 .pdf-canvas-wrap {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  background: #6b7280;
+  background: color-mix(in srgb, var(--app-text-2) 14%, var(--app-bg));
   border-radius: 8px;
   padding: 12px;
   position: relative;
@@ -690,9 +790,26 @@ window.addEventListener('pagehide', flushReadingState)
 }
 .pdf-page-box {
   position: relative;
+  isolation: isolate;
   background: #fff;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 1px 3px rgb(19 40 42 / 13%), 0 5px 16px rgb(19 40 42 / 9%);
   flex-shrink: 0;
+}
+.pdf-selection {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  mix-blend-mode: multiply;
+}
+.pdf-selection i {
+  position: absolute;
+  background: var(--pdf-selection);
+  border-radius: 3px;
+  /* Leave a hairline between close-set lines, even when the selection wraps. */
+  transform: scaleY(.93);
 }
 .pdf-source-highlight {
   position: absolute;
@@ -745,7 +862,6 @@ window.addEventListener('pagehide', flushReadingState)
   border-radius: 6px;
 }
 @media (max-width: 600px) {
-  .pdf-outline { width: min(180px, 42%); min-width: 0; }
   .pdf-main { min-width: 0; gap: 4px; }
   .pdf-canvas-wrap { min-width: 0; padding: 6px; }
 }

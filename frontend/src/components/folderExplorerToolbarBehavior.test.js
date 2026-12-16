@@ -63,6 +63,7 @@ function harness(options = {}) {
     setup: () => () => vue.h(component, {
       ...props,
       'onUpdate:modelValue': value => { events.push(['scope', value]); props.modelValue = value },
+      'onUpdate:keyword': value => { events.push(['keyword', value]); props.keyword = value },
       onChanged: value => events.push(['changed', value]),
     }),
   }
@@ -76,6 +77,22 @@ function harness(options = {}) {
     dispose() { app.unmount() },
   }
 }
+
+test('a shared search stays in sync without changing the folder or its navigation history', async () => {
+  const h = harness({ props: { keyword: '' } })
+  try {
+    h.state.keyword = '示例章节'
+    await flush()
+    assert.deepEqual(h.events, [['keyword', '示例章节']])
+    assert.deepEqual(h.state.history, [0])
+    await h.navigate(1)
+    assert.equal(h.state.keyword, '示例章节')
+    h.props.keyword = ''
+    await flush()
+    assert.equal(h.state.keyword, '')
+    assert.deepEqual(h.state.history, [0, 1])
+  } finally { h.dispose() }
+})
 
 test('history follows root, parent and child and preserves forward navigation until a new branch', async () => {
   const h = harness()

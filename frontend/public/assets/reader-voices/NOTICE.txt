@@ -1,0 +1,89 @@
+LearnHub 阅读发音 · 语音包使用条款及来源
+
+这里的发音由计算机在本机合成。LearnHub 使用预设音色，合成的读音可能有误。
+本说明适用于阅读器随附的两套语音资源。下列 /assets/ 路径均指当前 LearnHub 站点。
+
+一、Supertonic 3 模型使用及下游分发条款
+
+Supertone Inc. 的 Supertonic 3 模型、预设音色及模型衍生版本适用
+BigScience Open RAIL-M License（2022 年 8 月 18 日）。英文全文含附件 A，见
+/assets/reader-voices/licenses/Supertonic-3-OpenRAIL-M.txt
+https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE
+
+本条款纳入该许可证第 5 条及附件 A 的全部使用限制。使用或分发该模型及其
+衍生版本时，您须遵守这些限制，并要求使用您所提供模型的用户遵守第 5 条。
+您对生成内容及其后续用途负责。以下为中文提示，完整限制以随附原文为准。
+
+• 使用或传播生成内容时，须清楚说明内容由机器生成。不得未经同意冒充他人。
+• 不得违法、侵害未成年人、恶意传播虚假信息、泄露可用于伤害个人的身份信息，
+  也不得诽谤、贬损或骚扰他人。
+• 不得用于损害个人法定权利或设定、变更有约束力义务的全自动决策，不得利用
+  特定群体的弱点造成伤害，也不得用于附件 A 所列的歧视或伤害行为。
+• 不得用于提供医疗建议或解读医疗结果，不得为司法、执法、移民或庇护程序
+  生成或传播有关信息。
+
+向第三方提供模型或衍生版本（包括通过网络提供访问）时，须依第 4 条将
+第 5 条的使用限制纳入有约束力的使用或分发协议，明确告知后续用户，并向
+接收者提供完整许可证（含附件 A）。保留适用的版权、专利、商标及署名声明。
+修改文件时，须在被修改的文件中显著注明修改。
+
+模型与转换说明
+https://huggingface.co/Supertone/supertonic-3
+https://modelscope.cn/models/Supertone/supertonic-3/resolve/master/LICENSE
+https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.4/scripts/supertonic
+
+上游 sherpa-onnx 将时长预测器、文本编码器和向量估计器动态量化为 INT8，
+将声码器静态量化为 INT8，并转换了预设音色与 Unicode 索引。对应的资源为
+duration_predictor.int8.onnx、text_encoder.int8.onnx、vector_estimator.int8.onnx、
+vocoder.int8.onnx、voice.bin、unicode_indexer.bin 和配置文件 tts.json。
+
+Supertone 示例代码的 MIT 许可仅适用于相应代码。模型许可见本节开头。
+Copyright (c) 2025 Supertone Inc.
+/assets/reader-voices/licenses/Supertonic-code-MIT.txt
+https://github.com/supertone-inc/supertonic/blob/main/LICENSE
+
+二、Matcha 中英语音模型与中文词典
+
+dengcunqin 发布的 matcha_tts_zh_en_20251010 模型包包含 Matcha 声学模型
+model-steps-3.onnx 和 Vocos 声码器 vocos-16khz-univ.onnx。模型卡标注
+Apache License 2.0。基础模型、微调模型及转换说明见
+https://modelscope.cn/models/dengcunqin/matcha_tts_zh_en
+https://modelscope.cn/models/dengcunqin/matcha_tts_zh_en_20251010
+https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.4/scripts/matcha-tts/zh-en
+/assets/reader-voices/licenses/Apache-2.0.txt
+
+上游生成 tokens.txt 和 lexicon.txt，并引入日期、数字及电话的中文转换规则
+date-zh.fst、number-zh.fst 和 phone-zh.fst。规则来源标注 Apache License 2.0。
+https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/.github/workflows/export-matcha-zh-en.yaml
+https://huggingface.co/csukuangfj/icefall-tts-aishell3-vits-low-2024-04-06
+
+中文词典由上游使用 pypinyin 生成。相关项目及各自的 MIT 许可见
+https://github.com/mozillazg/python-pinyin
+/assets/reader-voices/licenses/pypinyin-MIT.txt
+https://github.com/mozillazg/pinyin-data
+/assets/reader-voices/licenses/pinyin-data-MIT.txt
+https://github.com/mozillazg/phrase-pinyin-data
+/assets/reader-voices/licenses/phrase-pinyin-data-MIT.txt
+
+三、运行库与打包来源
+
+LearnHub 从 k2-fsa/sherpa-onnx v2.0.4 的官方 WebAssembly SIMD 发布包中
+提取浏览器脚本、Worker、WASM 及数据文件，按语音包分目录存放。上游已将
+上述模型转换并打包，LearnHub 保留这些运行文件的原始内容。
+
+发布包
+https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-wasm-simd-2.0.4-matcha-icefall-zh-en.tar.bz2
+https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-wasm-simd-2.0.4-sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2
+
+sherpa-onnx v2.0.4 · Apache License 2.0
+https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/LICENSE
+https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/scripts/wasm/generate-tts.py
+/assets/reader-voices/licenses/Apache-2.0.txt
+
+ONNX Runtime 1.28.2 · MIT License
+Copyright (c) Microsoft Corporation
+https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/cmake/onnxruntime-wasm-simd.cmake
+https://github.com/microsoft/onnxruntime/blob/v1.28.2/LICENSE
+https://github.com/microsoft/onnxruntime/blob/v1.28.2/ThirdPartyNotices.txt
+/assets/reader-voices/licenses/ONNXRuntime-MIT.txt
+/assets/reader-voices/licenses/ONNXRuntime-ThirdPartyNotices.txt

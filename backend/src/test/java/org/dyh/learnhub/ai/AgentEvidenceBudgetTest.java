@@ -17,8 +17,8 @@ class AgentEvidenceBudgetTest {
         assertNull(evidence.skipReason());
         assertEquals(List.of(source), evidence.batches());
 
-        evidence.addEditorExcerpt(editor);
-        evidence.addEditorExcerpt(extra);
+        evidence.addSuppliedExcerpt(editor);
+        evidence.addSuppliedExcerpt(extra);
 
         assertEquals(List.of(source + "\n\n" + editor, extra), evidence.batches());
         assertNull(evidence.skipReason());

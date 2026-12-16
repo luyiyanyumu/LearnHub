@@ -1,0 +1,84 @@
+/* Shared with the standalone HTML export. The icon sits over the rule in the
+   margin, leaving the title and editable text on the same baseline grid.
+   CSS masks keep the decorations out of copied text and the Markdown body. */
+.md-callout, .callout-choice {
+  --callout-ink: var(--callout-light, #096f68);
+  --callout-rule: linear-gradient(#000, #000);
+  --callout-rule-width: 2px;
+  --callout-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M9 14c0-2-3-2.7-3-6a6 6 0 0 1 12 0c0 3.3-3 4-3 6M9 18h6M10 22h4'/%3E%3C/svg%3E");
+}
+.callout-choice[data-tone="info"], .md-callout-info, .md-callout-note {
+  --callout-light: #2d5eb3;
+  --callout-dark: #90bcff;
+  --callout-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 16v-4M12 8h.01'/%3E%3C/svg%3E");
+}
+.callout-choice[data-tone="success"], .md-callout-success {
+  --callout-light: #227143;
+  --callout-dark: #83dba5;
+  --callout-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='m8 12 2.5 2.5L16 9'/%3E%3C/svg%3E");
+}
+.callout-choice[data-tone="warning"], .md-callout-warning, .md-callout-attention {
+  --callout-light: #985500;
+  --callout-dark: #f6c270;
+  --callout-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01'/%3E%3C/svg%3E");
+}
+.callout-choice[data-tone="danger"], .md-callout-danger, .md-callout-error {
+  --callout-light: #bd333f;
+  --callout-dark: #ff9b9f;
+  --callout-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2h8l6 6v8l-6 6H8l-6-6V8zM12 8v4M12 16h.01'/%3E%3C/svg%3E");
+}
+
+html.dark :is(.md-callout, .callout-choice) { --callout-ink: var(--callout-dark, #70d9ca); }
+@media (prefers-color-scheme: dark) {
+  html.note-export .md-callout { --callout-ink: var(--callout-dark, #70d9ca); }
+}
+html[data-skin="mono"] :is(.md-callout, .callout-choice) { --callout-ink: var(--app-text-1); }
+html[data-skin="mono"] :is(.md-callout-info, .md-callout-note) {
+  --callout-rule: repeating-linear-gradient(#000 0 2px, transparent 2px 5px);
+}
+html[data-skin="mono"] .md-callout-success { --callout-rule-width: 3px; }
+html[data-skin="mono"] :is(.md-callout-warning, .md-callout-attention) {
+  --callout-rule: repeating-linear-gradient(#000 0 6px, transparent 6px 10px);
+}
+html[data-skin="mono"] :is(.md-callout-danger, .md-callout-error) {
+  --callout-rule-width: 5px;
+  --callout-rule: linear-gradient(90deg, #000 0 2px, transparent 2px 3px, #000 3px);
+}
+
+.md-callout {
+  position: relative;
+  display: flow-root;
+  margin: 1.25em 0;
+  padding: 0 0 0 2em;
+  background: transparent;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.md-callout::before {
+  content: attr(aria-label);
+  display: block;
+  color: var(--callout-ink);
+  font-size: 1em;
+  line-height: 1.5;
+  font-weight: 700;
+  min-height: 1.5em;
+  margin-bottom: .28em;
+  white-space: pre-wrap;
+  user-select: none;
+}
+.md-callout::after {
+  content: "";
+  position: absolute;
+  inset: .1em auto .18em 0;
+  width: 1.32em;
+  pointer-events: none;
+  background-color: var(--callout-ink);
+  mask: var(--callout-icon) top center / 100% auto no-repeat,
+        var(--callout-rule) bottom center / var(--callout-rule-width) calc(100% - 1.68em) no-repeat;
+}
+.md-callout[role="note"] > :first-child { margin-top: 0; }
+.md-callout[role="note"] > :last-child { margin-bottom: 0; }
+.tiptap[contenteditable="true"] .md-callout::before { cursor: pointer; }
+@media (forced-colors: active) {
+  .md-callout::after { forced-color-adjust: none; background-color: CanvasText; }
+}

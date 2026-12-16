@@ -3,6 +3,7 @@
 # 依赖与产物（镜像里会重新装/重新构建）
 frontend/node_modules
 frontend/dist
+frontend/public/assets/reader-voices/2.0.4
 backend/target
 
 # 运行期数据：上传的资料原文走卷挂载，不打进镜像

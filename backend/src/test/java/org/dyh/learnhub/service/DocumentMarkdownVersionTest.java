@@ -4,7 +4,9 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.dyh.learnhub.common.GlobalExceptionHandler;
 import org.dyh.learnhub.common.KnowledgeChangedEvent;
+import org.dyh.learnhub.controller.DocumentExtractionController;
 import org.dyh.learnhub.entity.FileInfo;
 import org.dyh.learnhub.mapper.FileInfoMapper;
 import org.junit.jupiter.api.AfterEach;
@@ -13,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import javax.imageio.ImageIO;
 import java.awt.Color;
@@ -28,11 +31,18 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipInputStream;
 
 import static org.dyh.learnhub.service.DocumentIngestionService.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class DocumentMarkdownVersionTest {
     @TempDir Path work;
@@ -72,6 +82,41 @@ class DocumentMarkdownVersionTest {
 
     private void publish(Extraction value) throws Exception {
         store.save(93L,source,value); info.setTextContent(value.text()); info.setTextChars(value.chars());
+    }
+
+    @Test void confirmationPreflightAllowsConcurrentSaveAndDiscardsTheOldPreview() throws Exception {
+        var draft = extraction("Synthetic formula report", STRUCTURED_PIPELINE_VERSION, null, true);
+        store.savePendingScan(93L, source, draft);
+        String revision = store.artifactRevision(draft);
+        var blocks = List.of(new FileStorageService.BlockRecognitionRef(1, "p1-formula"));
+        var check = new FileStorageService.SelectedConfirmations("candidate", sourceRevision, revision, blocks, null, true);
+        var save = new FileStorageService.SelectedConfirmations("candidate", sourceRevision, revision, blocks, null, false);
+        var item = new DocumentBlockRecognitionJobs.Item(1, "p1-formula",
+                new DocumentBlockRecognition.Preview("x=18", "formula", "vision"), null);
+        var readingCandidate = new CountDownLatch(1);
+        var resumePreflight = new CountDownLatch(1);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var preview = worker.submit(() -> files.confirmSelected(93L, check, (target, required) -> {
+                readingCandidate.countDown();
+                try {
+                    if (!resumePreflight.await(10, TimeUnit.SECONDS)) throw new AssertionError("Preflight was not released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return item;
+            }));
+            try {
+                assertTrue(readingCandidate.await(10, TimeUnit.SECONDS));
+                var updated = files.confirmSelected(93L, save, (target, required) -> item);
+                assertEquals(1, updated.confirmed());
+                assertNotEquals(revision, updated.artifactRevision());
+            } finally {
+                resumePreflight.countDown();
+            }
+            var rejectedPreview = assertThrows(ExecutionException.class, () -> preview.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(FileStorageService.BlockRecognitionRevisionChanged.class, rejectedPreview.getCause());
+        }
     }
 
     @Test void scanResetClearsPublishedDraftHistoryAndRecognitionButKeepsOriginalReaderAndOtherFiles() throws Exception {
@@ -315,11 +360,41 @@ class DocumentMarkdownVersionTest {
         assertFalse(candidate.markdown().contains("图片识别状态"));
         assertEquals(old.text(), shown.get("indexedMarkdown"));
         assertEquals(candidate.text(), shown.get("reviewMarkdown"));
+        var reader = files.markdownOf(93L, "latest", sourceRevision, (String) shown.get("artifactRevision"), true);
+        var projected = new LinkedHashMap<>(shown);
+        projected.remove("reviewMarkdown");
+        projected.remove("indexedMarkdown");
+        projected.put("indexedMarkdownChars", old.text().length());
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        assertEquals(json.valueToTree(projected), json.valueToTree(reader));
         for (var version : List.of("latest", "published")) {
             var retrieval = (Map<?, ?>) files.markdownOf(93L, version, null, null).get("retrievalReview");
             assertEquals(4L, retrieval.get("excludedOtherCount"));
             assertEquals(false, retrieval.get("canPublish"));
         }
+        verify(mapper, never()).updateById(any(FileInfo.class));
+        verifyNoInteractions(events);
+    }
+
+    @Test void removedCandidateReturnsConflictForReaderAndExportsWithoutServingPublishedContent() throws Exception {
+        publish(extraction("Published heading", PIPELINE_VERSION, null, false));
+        var candidate = extraction("Draft heading", STRUCTURED_PIPELINE_VERSION, null, false);
+        store.savePendingScan(93L, source, candidate);
+        var mvc = MockMvcBuilders.standaloneSetup(new DocumentExtractionController(files, null, null, null, null, null, null))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        String path = "/api/files/93/markdown";
+        mvc.perform(get(path).param("version", "candidate").param("reader", "true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.selectedVersion").value("candidate"));
+        store.clearPendingScan(93L, source);
+        for (String endpoint : List.of(path, path + "/download", path + "/bundle")) {
+            mvc.perform(get(endpoint).param("version", "candidate").param("reader", "true"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value(409))
+                    .andExpect(jsonPath("$.msg").value("新扫描版本已变化或已入库，请重新加载 Markdown"))
+                    .andExpect(jsonPath("$.data").doesNotExist());
+        }
+        mvc.perform(get(path)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.selectedVersion").value("published"));
         verify(mapper, never()).updateById(any(FileInfo.class));
         verifyNoInteractions(events);
     }

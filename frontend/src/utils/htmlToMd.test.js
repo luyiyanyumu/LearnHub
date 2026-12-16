@@ -4,6 +4,7 @@ import domino from '@mixmark-io/domino'
 import MarkdownIt from 'markdown-it'
 import { findUnsupported, previewHtmlToMd } from './htmlToMd.js'
 import { mdMath, renderMathToHtml } from './mdMath.js'
+import mdCallout from './mdCallout.js'
 
 const md = new MarkdownIt({ html: true, breaks: true }).use(mdMath)
 const biEncoder = String.raw`s(q,d)\;=\;\big\langle E_q(q),\;E_d(d)\big\rangle`
@@ -228,4 +229,49 @@ test('Mermaid source containing fences chooses a longer safe fence and retains b
   wrapper.className = 'md-editor-mermaid'
   wrapper.setAttribute('data-content', source)
   assert.equal(previewHtmlToMd(wrapper.outerHTML), `\`\`\`\`mermaid\n${source}\n\`\`\`\``)
+}))
+
+test('table rows and cell text round-trip even when cells are empty or contain pipe symbols', () => withDocument(document => {
+  const rows = [['A|B', 'C'], ['', ''], ['d|e', '']]
+  const table = '<table><tbody>' + rows.map((row, index) => {
+    const tag = index === 0 ? 'th' : 'td'
+    return '<tr>' + row.map(value => '<' + tag + '><p>' + value + '</p></' + tag + '>').join('') + '</tr>'
+  }).join('') + '</tbody></table>'
+  const markdown = previewHtmlToMd(table)
+  const box = document.createElement('div')
+  box.innerHTML = md.render(markdown)
+  const values = box.querySelectorAll('tr').map(row => Array.from(row.querySelectorAll('th,td'), cell => cell.textContent))
+  assert.deepEqual(values, rows)
+  assert.equal(box.querySelectorAll('p').length, 0)
+}))
+
+test('saving a code fence keeps final blank lines without adding one on every save', () => withDocument(() => {
+  const content = '   one\n\n\tsecond\n\n\n'
+  let html = '<pre><code class="language-python">' + content + '</code></pre>'
+  for (let index = 0; index < 3; index++) {
+    const markdown = previewHtmlToMd(html)
+    assert.equal(markdown, '\x60\x60\x60python\n' + content + '\x60\x60\x60')
+    html = md.render(markdown)
+  }
+}))
+
+test('titled and legacy callouts preserve their type and title across three edit cycles', () => withDocument(() => {
+  const renderer = new MarkdownIt({ html: true }).use(mdCallout)
+  for (const opener of [':::', ':::tip', ':::note', ':::error', ':::attention', ':::example-kind', ':::tip 提示',
+    ':::warning 注意 <示例> & "标题" **非粗体**', ':::success <span>结果</span>']) {
+    const original = opener + '\n内容 **加粗**\n\n第二段\n:::'
+    let source = original
+    for (let i = 0; i < 3; i++) {
+      source = previewHtmlToMd(renderer.render(source))
+      assert.equal(source, original)
+    }
+  }
+}))
+
+test('only explicit titles are persisted even for empty callouts and externally supplied labels', () => withDocument(() => {
+  const empty = '<div class="md-callout md-callout-info" data-callout-title="自定义标题" role="note"><p></p></div>'
+  assert.equal(previewHtmlToMd(empty), ':::info 自定义标题\n\n:::')
+  assert.equal(previewHtmlToMd('<div class="md-callout md-callout-warning" aria-label="注意"><p>正文</p></div>'), ':::warning\n正文\n:::')
+  const pasted = '<div class="md-callout md-callout-note" data-callout-title="示例&#10;:::&#13;另起一行">内容</div>'
+  assert.equal(previewHtmlToMd(pasted), ':::note 示例 ::: 另起一行\n内容\n:::')
 }))

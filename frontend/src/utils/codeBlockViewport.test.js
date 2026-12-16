@@ -5,11 +5,11 @@ import { history, undo } from '@codemirror/commands'
 import { codeBlockChange, codeBlockDocument } from './codeBlockViewState.js'
 import { createCodeBlockViewport, setCodeBlockViewportActivity, clearCodeBlockViewportActivity } from './codeBlockViewport.js'
 
-function harness({ observer = true, active = true } = {}) {
+function harness({ observer = true, active = true, autoHtml = false } = {}) {
   const editor = { isDestroyed: false }
   const root = { name: 'preview scroll container' }
   let visible = true, nextFrame = 0, activations = 0
-  const frames = new Map(), activity = []
+  const frames = new Map(), activity = [], modes = []
   const element = { isConnected: true, closest: selector => selector === '.pv-scroll' ? root : null, getClientRects: () => visible ? [{}] : [] }
   let io
   class Observer {
@@ -17,14 +17,14 @@ function harness({ observer = true, active = true } = {}) {
     observe(target) { this.observed.push(target) }
     disconnect() { this.disconnects++ }
   }
-  setCodeBlockViewportActivity(editor, active)
+  setCodeBlockViewportActivity(editor, active, autoHtml)
   let onActivate = () => { activations++ }
   const viewport = createCodeBlockViewport({ editor, element, Observer: observer ? Observer : undefined,
-    activate: () => onActivate(), onActivity: value => activity.push(value),
+    activate: () => onActivate(), onActivity(value, reading) { activity.push(value); modes.push(reading) },
     schedule(callback) { frames.set(++nextFrame, callback); return nextFrame },
     cancel: handle => frames.delete(handle),
   })
-  return { editor, element, root, viewport, frames, activity,
+  return { editor, element, root, viewport, frames, activity, modes,
     get observer() { return io }, get activations() { return activations },
     setVisible(value) { visible = value }, setActivate(operation) { onActivate = operation },
     intersect(value) { io.callback([{ target: element, isIntersecting: value }]) },
@@ -32,6 +32,25 @@ function harness({ observer = true, active = true } = {}) {
     destroy() { viewport.dispose(); clearCodeBlockViewportActivity(editor) },
   }
 }
+
+test('HTML reading preference reaches newly mounted blocks and changes without hiding the whole pane', () => {
+  const h = harness({ autoHtml: true })
+  try {
+    assert.deepEqual(h.modes, [true])
+    h.flush()
+    assert.equal(h.activations, 0)
+    h.intersect(true)
+    h.flush()
+    setCodeBlockViewportActivity(h.editor, true, false)
+    h.flush()
+    setCodeBlockViewportActivity(h.editor, true, true)
+    h.flush()
+    setCodeBlockViewportActivity(h.editor, true, true)
+    h.flush()
+    assert.deepEqual(h.modes, [true, false, true])
+    assert.equal(h.activations, 3)
+  } finally { h.destroy() }
+})
 
 test('offscreen blocks defer work, observe the preview root and coalesce near-viewport frames', () => {
   const h = harness()

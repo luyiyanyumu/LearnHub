@@ -123,6 +123,11 @@ const typeOptions = computed(() => {
 const manualCodeCorrection = computed(() => props.allowCodeCorrection && editing.value && !recognitionDraft.value)
 const recognitionSupported = computed(() => !!props.recognizeBlock && !!props.recognitionKey)
 const selectedRecognitionMethod = computed(() => props.recognitionMethods.find(option => option.value === recognitionMethod.value && option.available))
+const formulaRecognitionHint = computed(() => recognitionMethod.value === 'vision' && props.block.type === 'formula' && !props.block.localImageScanReview
+  ? '仅对复杂公式额外核对，将原文裁图、LaTeX 和渲染图发给同一模型。有差异时最多重试 2 次，可能增加费用。修正结果由你确认。'
+  : '')
+const cloudFormulaReviewHint = computed(() =>
+  `将这条公式的原文裁图和现有 LaTeX 发给 ${props.cloudFormulaTarget}，一致时自动确认。复杂公式另附渲染图，有差异时最多重试 2 次，可能增加费用。修正结果由你确认。`)
 const imageRecognitionHint = computed(() => {
   switch (recognitionMethod.value) {
     case 'ocr': return selectedRecognitionMethod.value?.localEndpoint === true
@@ -636,7 +641,7 @@ function insertImage() {
           >云端核对这条</el-button>
         </div>
         <p v-if="mayCloudReview" :id="cloudHelpId" class="review-hint review-cloud-disclosure">
-          只发送这条公式的原文裁图和现有 LaTeX 给 {{ cloudFormulaTarget }}。
+          {{ cloudFormulaReviewHint }}
         </p>
         <div v-if="recognitionOpen" :id="`${methodId}-picker`" class="review-recognition">
           <label :for="methodId" class="review-method-label">识别方式</label>
@@ -667,6 +672,7 @@ function insertImage() {
             <template v-else-if="formulaContentOnly">只识别当前原文裁图。图中的多条公式按原图顺序预览。</template>
             <template v-else-if="recognitionMethod === 'vision' && block.type === 'formula'">只识别当前裁图，并按原图顺序预览其中的正文和公式。</template>
             <template v-else>只识别当前内容块。</template>
+            {{ formulaRecognitionHint }}
           </p>
           <p v-if="recognitionError" class="review-error" role="alert">{{ recognitionError }}</p>
           <div class="review-actions">

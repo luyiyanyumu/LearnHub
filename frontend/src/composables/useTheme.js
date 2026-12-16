@@ -3,6 +3,15 @@ import { ref } from 'vue'
 const STORAGE_KEY = 'learnhub-theme'
 const SKIN_STORAGE_KEY = 'learnhub-skin'
 
+// 绿色沿用原有的 default（不写 data-skin），已有用户升级后保持当前外观。
+export const APPEARANCE_SKINS = [
+  { id: 'classic', name: '经典', detail: '宽松布局，独立统计卡' },
+  { id: 'default', name: '绿色', detail: '青绿强调，分组导航' },
+  { id: 'mono', name: '黑白极简', detail: '顶部导航，细线分隔' },
+  { id: 'firefly', name: '流萤', detail: '透光面板，桌宠陪伴' },
+]
+const skinIds = new Set(APPEARANCE_SKINS.map(option => option.id))
+
 /** 当前是否深色 */
 export const isDark = ref(false)
 
@@ -61,7 +70,8 @@ export function initTheme() {
   const saved = readPreference(STORAGE_KEY)
   themeMode.value = saved === 'dark' || saved === 'light' ? saved : 'auto'
   apply(themeMode.value === 'auto' ? systemDark() : themeMode.value === 'dark')
-  applySkin(readPreference(SKIN_STORAGE_KEY) === 'firefly' ? 'firefly' : 'default')
+  const savedSkin = readPreference(SKIN_STORAGE_KEY)
+  applySkin(skinIds.has(savedSkin) ? savedSkin : 'default')
   // 系统偏好变化时，仅在“跟随系统”模式下跟随
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
     if (themeMode.value === 'auto') apply(e.matches)
@@ -82,7 +92,7 @@ export function setThemeMode(mode) {
 }
 
 export function setSkin(value) {
-  if (value !== 'default' && value !== 'firefly') return
+  if (!skinIds.has(value)) return
   savePreference(SKIN_STORAGE_KEY, value === 'default' ? null : value)
   applySkin(value)
 }

@@ -4,9 +4,14 @@ import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import domino from '@mixmark-io/domino'
-import { documentHtmlToMd } from './htmlToMd.js'
+import MarkdownIt from 'markdown-it'
+import { getSchema } from '@tiptap/core'
+import StarterKit from '@tiptap/starter-kit'
+import { DOMParser, DOMSerializer } from '@tiptap/pm/model'
+import { documentHtmlToMd, previewHtmlToMd } from './htmlToMd.js'
+import mdMath from './mdMath.js'
 
-// Match the two Vite import conveniences used by this module without starting a
+// Match the Vite import conveniences used by this module without starting a
 // dev server or loading project configuration. Production rendering is unmodified.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -18,12 +23,15 @@ const hooks = registerHooks({
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
+    // Only the schema is needed for editor serialization, not the Vue node view.
+    if (url.endsWith('/CodeBlockNodeView.vue')) return { format: 'module', source: 'export default {}', shortCircuit: true }
     if (!url.endsWith('?raw')) return nextLoad(url, context)
     const css = readFileSync(fileURLToPath(url.slice(0, -4)), 'utf8')
     return { format: 'module', source: `export default ${JSON.stringify(css)}`, shortCircuit: true }
   },
 })
 const { renderNoteHtml, renderMarkdownFragment } = await import('./mdToHtml.js')
+const { CodeBlockCm } = await import('./codeBlockCm.js')
 test.after(() => hooks.deregister())
 
 const flowchart = 'flowchart LR\n  A[合成输入] --> B[合成结果]\n'
@@ -62,6 +70,57 @@ function withImportDocument(operation) {
     globalThis.DOMParser = previousParser
   }
 }
+
+const sampleHtml = [
+  '',
+  '<div id="sample">',
+  '  <style>#sample button { color: var(--ink) }</style>',
+  '  <svg><text>合成图形 &amp; $x$</text></svg>',
+  '  <button>下一步</button>',
+  '  <script>',
+  '    const template = `<span>${index}</span>`',
+  '    /*',
+  '```',
+  '    */',
+  '    const label = "</code></pre>"  ',
+  '  </script>',
+  '</div>',
+  '',
+  '',
+  '',
+].join('\n')
+const sampleNote = '````html\n' + sampleHtml + '````'
+
+test('HTML fences remain literal through repeated editor saves and reopens', () => withImportDocument(() => {
+  const schema = getSchema([StarterKit.configure({ codeBlock: false }), CodeBlockCm])
+  const shell = new MarkdownIt({ html: true, breaks: true }).use(mdMath, { renderKatex: false })
+  const box = document.createElement('div')
+  let markdown = sampleNote
+  for (let i = 0; i < 2; i++) {
+    box.innerHTML = shell.render(markdown)
+    assert.ok(!box.querySelector('script,style,svg,button,#sample'))
+    const doc = DOMParser.fromSchema(schema).parse(box)
+    assert.equal(doc.childCount, 1)
+    assert.equal(doc.firstChild.type.name, 'codeBlock')
+    assert.equal(doc.firstChild.attrs.language, 'html')
+    assert.equal(doc.firstChild.attrs.code, sampleHtml)
+    box.innerHTML = ''
+    box.appendChild(DOMSerializer.fromSchema(schema).serializeFragment(doc.content, { document }))
+    assert.ok(!box.querySelector('script,style,svg,button,#sample'))
+    markdown = previewHtmlToMd(box.innerHTML)
+    assert.equal(markdown, sampleNote)
+  }
+}))
+
+test('HTML fences export as inert, visible source and reimport without changing the snippet', async () => {
+  const exported = await renderNoteHtml({ title: '合成交互示例', content: sampleNote })
+  for (const html of [renderMarkdownFragment(sampleNote), exported]) {
+    const doc = inspect(html)
+    assert.ok(!doc.querySelector('script,iframe,body style,svg,button,#sample'))
+    assert.equal(doc.querySelector('pre:not([hidden]) code.language-html').textContent, sampleHtml)
+  }
+  assert.equal(withImportDocument(() => documentHtmlToMd(exported)).content, sampleNote)
+})
 
 test('clipboard fragment remains synchronous source code rather than a rendered diagram', () => {
   const html = renderMarkdownFragment(fence(flowchart))
@@ -175,4 +234,21 @@ test('user text resembling an export placeholder remains literal', async () => {
   const html = await renderNoteHtml({ title: '合成占位符', content: `${literal}\n\n${fence(flowchart)}` }, { renderDiagram })
   assert.ok(html.includes(literal))
   assert.equal(inspect(html).querySelectorAll('.note-mermaid-export').length, 1)
+})
+
+test('standalone HTML shares transparent callout rules and carries a single custom heading through reimport', async () => {
+  const title = '检查 <符号> & "引号"'
+  const content = ':::warning ' + title + '\n**合成正文**\n:::\n\n:::success\n操作完成\n:::'
+  const html = await renderNoteHtml({ title: '合成笔记', content })
+  const doc = inspect(html)
+  const box = doc.querySelector('.md-callout-warning')
+  assert.equal(box.getAttribute('aria-label'), title)
+  assert.equal(box.querySelector('strong').textContent, '合成正文')
+  assert.equal(doc.querySelector('.md-callout-success').getAttribute('aria-label'), '成功')
+  assert.match(doc.querySelector('style').textContent, /\.md-callout::before\s*\{\s*content: attr\(aria-label\)/)
+  assert.match(doc.querySelector('style').textContent, /\.md-callout\s*\{[^{}]*background: transparent;/)
+  const { content: md } = withImportDocument(() => documentHtmlToMd(html))
+  assert.equal(md.split(title).length, 2)
+  assert.ok(md.includes(':::warning ' + title + '\n'))
+  assert.match(md, /:::success\n/)
 })

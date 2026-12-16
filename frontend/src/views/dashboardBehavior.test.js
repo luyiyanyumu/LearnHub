@@ -8,6 +8,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import * as icons from '@element-plus/icons-vue'
+import { newNoteDraftQuery } from '../composables/useNoteTabs.js'
 
 const DASHBOARD_FILE = new URL('./Dashboard.vue', import.meta.url)
 const STATE_VIEW_FILE = new URL('../components/StateView.vue', import.meta.url)
@@ -95,8 +97,12 @@ const flush = async () => { for (let i = 0; i < 8; i++) { await Promise.resolve(
 /** 造一个 Dashboard 实例：dashboard()/activity() 的行为由用例决定 */
 async function renderDashboard({ dashboard, activity = async () => ({ year: 2026, total: 0, activeDays: 0, max: 0, days: [] }) }) {
   const calls = { dashboard: 0, activity: 0 }
+  const skin = vue.ref('default')
   const component = compile(DASHBOARD_FILE, 'dashboard-behavior')({
     vue,
+    '@element-plus/icons-vue': icons,
+    '../composables/useTheme': { skin },
+    '../composables/useNoteTabs.js': { newNoteDraftQuery },
     'vue-router': { useRouter: () => ({ push() {} }) },
     '../api': {
       statsApi: {
@@ -109,7 +115,7 @@ async function renderDashboard({ dashboard, activity = async () => ({ year: 2026
   })
   const harness = mount(component)
   await flush()
-  return { ...harness, calls }
+  return { ...harness, calls, skin }
 }
 
 const STATS_OK = {
@@ -118,7 +124,7 @@ const STATS_OK = {
   categoryTotal: 2,
   tagTotal: 5,
   categoryStats: [{ id: 1, name: '运维', noteCount: 2, refCount: 1 }],
-  recentNotes: [],
+  recentNotes: [{ id: 1, title: '图的遍历', categoryName: '算法', updatedAt: '2025-02-01T13:25:00' }],
 }
 
 test('成功：统计卡渲染真实数字，且不出现失败提示（给失败态断言当对照）', async () => {
@@ -129,6 +135,41 @@ test('成功：统计卡渲染真实数字，且不出现失败提示（给失�
     const numbers = h.byClassAll('stat-num').map(node => h.text(node))
     assert.deepEqual(numbers, ['12', '3', '2', '5'])
     assert.equal(h.byClass('sv-title'), undefined, '成功时不应出现失败提示')
+  } finally { h.app.unmount() }
+})
+
+test('切换经典外观恢复卡片、问候和表头，其他皮肤保持精简，切换不重新请求数据', async () => {
+  const h = await renderDashboard({ dashboard: async () => STATS_OK })
+  try {
+    for (const skin of ['classic', 'default', 'classic', 'mono', 'firefly']) {
+      h.skin.value = skin
+      await vue.nextTick()
+      const classic = skin === 'classic'
+      assert.equal(h.byClassAll('stat-icon').length, classic ? 4 : 0)
+      assert.equal(Boolean(h.byClass('recent-columns')), classic)
+      assert.equal(h.text(h.byClass('date')).includes('今天也积累一点点'), classic)
+      assert.deepEqual(h.byClassAll('stat-num').map(node => h.text(node)), ['12', '3', '2', '5'])
+    }
+    assert.deepEqual(h.calls, { dashboard: 1, activity: 1 })
+  } finally { h.app.unmount() }
+})
+
+test('分类条按实际最大值缩放，保留零值和超过六条的数量差异', async () => {
+  const categoryStats = [0, 15, 30].map((count, id) => ({ id, name: '分类' + id, noteCount: count, refCount: id * 2 }))
+  const h = await renderDashboard({ dashboard: async () => ({ ...STATS_OK, categoryStats }) })
+  try {
+    assert.deepEqual(h.byClassAll('cat-count').map(node => h.text(node)), ['34', '17', '0'])
+    assert.deepEqual(h.byClassAll('cat-bar').map(node => node.props.style.width), ['100%', '50%', '0%'])
+    assert.deepEqual(categoryStats.map(item => item.id), [0, 1, 2])
+  } finally { h.app.unmount() }
+})
+
+test('没有笔记时给出新建入口，且没有加载失败提示', async () => {
+  const h = await renderDashboard({ dashboard: async () => ({ ...STATS_OK, noteTotal: 0, recentNotes: [] }) })
+  try {
+    assert.equal(h.byClass('sv-title')?.text, '还没有笔记')
+    assert.equal(h.byClass('state-view')?.props.role, 'status')
+    assert.equal(h.text(h.actionButton()), '新建笔记')
   } finally { h.app.unmount() }
 })
 

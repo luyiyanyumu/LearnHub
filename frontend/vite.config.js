@@ -2,11 +2,13 @@ import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
+import { readerVoices } from './scripts/readerVoices.mjs'
 
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     vue(),
+    readerVoices(),
     // Element Plus 按需引入：模板里出现的 <el-xxx> 由插件在编译期补上
     //   import { ElXxx } from 'element-plus/es/components/xxx/index.mjs'
     //   import 'element-plus/es/components/xxx/style/css'
@@ -44,6 +46,8 @@ export default defineConfig({
       'element-plus/es/components/alert/style/css',
       'element-plus/es/components/button/style/css',
       'element-plus/es/components/card/style/css',
+      'element-plus/es/components/checkbox/style/css',
+      'element-plus/es/components/color-picker/style/css',
       'element-plus/es/components/collapse/style/css',
       'element-plus/es/components/collapse-item/style/css',
       'element-plus/es/components/dialog/style/css',
@@ -83,6 +87,7 @@ export default defineConfig({
     ],
   },
   server: {
+    watch: { ignored: ['**/public/assets/reader-voices/2.0.4/**'] },
     // 固定 5174：5173 可能被其他项目（如 ai-portal）占用，strictPort 避免静默改端口导致打开错页面
     port: 5174,
     strictPort: true,

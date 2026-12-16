@@ -5,6 +5,9 @@ import { compileScript, parse } from '@vue/compiler-sfc'
 import domino from '@mixmark-io/domino'
 import * as vue from 'vue'
 import * as preview from '../utils/originalPreviewHtml.js'
+import * as outline from '../utils/originalOutline.js'
+import * as search from '../utils/markdownReaderSearch.js'
+import * as highlight from '../utils/readerSearchHighlight.js'
 
 const source = readFileSync(new URL('./OriginalDocumentView.vue', import.meta.url), 'utf8')
 const compiled = compileScript(parse(source).descriptor, { id: 'original-document' }).content
@@ -24,11 +27,17 @@ function chapter(page, outline = false) {
   return { format: 'epub', page, title: `合成书节 ${page}`, html: `<div id="epub-chapter-${page}">正文 ${page}</div>`,
     chapters: outline ? [1, 2, 3, 4, 5].map(n => ({ page: n, title: `标题 ${n}`, anchor: `epub-chapter-${n}` })) : [] }
 }
-function reader({ saved = null, props = {}, illustrations = [] } = {}) {
+function reader({ saved = null, props = {}, illustrations = [], onRequest } = {}) {
   const calls = [], writes = []
   const component = factory({ vue, '@element-plus/icons-vue': {}, '../utils/originalPreviewHtml': preview,
+    '../utils/originalOutline.js': outline,
+    '../utils/markdownReaderSearch.js': search, '../utils/readerSearchHighlight.js': highlight,
     '../utils/originalReadingProgress': { readOriginalPosition: () => saved, saveOriginalPosition: (id, position) => writes.push([id, position]) },
-    '../api': { fileApi: { originalPreview: (id, options) => new Promise((resolve, reject) => calls.push({ id, ...options, resolve, reject })) } },
+    '../api': { fileApi: { originalPreview: (id, options) => new Promise((resolve, reject) => {
+      const request = { id, ...options, resolve, reject }
+      calls.push(request)
+      onRequest?.(request)
+    }) } },
   })
   component.render = () => null
   const inputs = vue.reactive({ fileId: 31, filename: '合成书.epub', active: true, ...props })
@@ -51,6 +60,52 @@ function reader({ saved = null, props = {}, illustrations = [] } = {}) {
     selector === '[data-reader-chapter]' ? state.loadedChapters.map(ch => target(ch.page)) : [] })
   return { app, state, scroll, inputs, calls, writes }
 }
+
+test('Word outline jumps to the selected duplicate and keeps it in view until the user scrolls', async () => {
+  const h = reader({ saved: {page: 1, offset: 70}, props: { filename: '合成.docx' } })
+  try {
+    assert.equal(h.state.outlineReady, false)
+    const paper = document.createElement('article')
+    paper.innerHTML = '<h1>样本</h1><h2>观察</h2><p>文字</p><h2>观<strong>察</strong></h2>'
+    let offset = 440
+    paper.lastChild.getBoundingClientRect = () => ({ top: 10 + offset - h.scroll.scrollTop })
+    h.state.article = vue.markRaw(paper)
+    h.calls[0].resolve({ format: 'word', html: paper.innerHTML })
+    await flush()
+    assert.equal(h.state.outlineReady, true)
+    assert.equal(h.state.hasOutline, false)
+    const entries = await h.state.generateOutline()
+    assert.deepEqual(entries.map(item => item.title), ['样本', '观察', '观察'])
+    assert.equal(h.scroll.scrollTop, 70)
+    assert.equal(h.state.jumpToOutlineEntry({ ...entries[2], blockIndex: 99 }), false)
+    assert.equal(h.state.jumpToOutlineEntry({ ...entries[2] }), true)
+    assert.equal(h.scroll.scrollTop, 440)
+    offset += 50
+    h.state.positionReader()
+    assert.equal(h.scroll.scrollTop, 490)
+    h.state.onReadingInput()
+    h.scroll.scrollTop = 520
+    h.state.positionReader()
+    assert.equal(h.scroll.scrollTop, 520)
+    assert.equal(h.calls.length, 1)
+  } finally { h.app.unmount() }
+})
+
+test('multi-chapter EPUB shares its existing chapter titles without requesting more text', async () => {
+  const h = reader()
+  try {
+    h.calls[0].resolve(chapter(1, true))
+    await flush()
+    assert.equal(h.state.hasOutline, true)
+    const entries = await h.state.generateOutline()
+    assert.deepEqual(entries, h.state.bookmarks)
+    assert.deepEqual(entries[1], { page: 2, title: '标题 2', level: 1 })
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.state.jumpToOutlineEntry({ page: 12 }), false)
+    assert.equal(h.state.jumpToOutlineEntry(entries[1]), true)
+    assert.equal(h.calls[1].chapter, 2)
+  } finally { h.app.unmount() }
+})
 
 test('EPUB restores a chapter in a single request, appends only on reading input, and retains the scroll bookmark while hidden', async () => {
   const h = reader({ saved: { page: 2, offset: 160 } })
@@ -225,4 +280,41 @@ test('an invalid saved EPUB chapter falls back to the actual first chapter; Word
     word.app.unmount()
     assert.deepEqual(word.writes.at(-1), [31, { page: 1, offset: 380 }])
   } finally { if (word.app._instance) word.app.unmount() }
+})
+
+test('search indexes unread EPUB chapters on demand and reuses chapter text without changing the reading position', async () => {
+  const content = (page, outline) => ({ ...chapter(page, outline),
+    html: `<div id="epub-chapter-${page}"><p>合成<strong>示</strong>例 ${page}</p></div>` })
+  const h = reader({ saved: { page: 3, offset: 50 }, onRequest: request => {
+    if (request.outline === false) request.resolve(content(request.chapter))
+  } })
+  try {
+    h.calls[0].resolve(content(3, true))
+    await flush()
+    assert.equal(h.calls.length, 1)
+    assert.equal(await h.state.searchOriginal('合成示例'), 5)
+    assert.deepEqual(h.calls.slice(1).map(call => [call.chapter, call.outline]), [[1, false], [2, false], [4, false], [5, false]])
+    assert.deepEqual(h.state.loadedChapters.map(item => item.page), [3])
+    assert.equal(h.scroll.scrollTop, 50)
+    assert.equal(await h.state.searchOriginal('例 5'), 1)
+    assert.equal(h.calls.length, 5)
+  } finally { h.app.unmount() }
+})
+
+test('changing the original cancels an unfinished full-book search before its response can populate the new index', async () => {
+  const h = reader()
+  try {
+    h.calls[0].resolve(chapter(1, true))
+    await flush()
+    const search = h.state.searchOriginal('正文')
+    await flush()
+    const old = h.calls.at(-1)
+    assert.equal(old.chapter, 2)
+    h.inputs.fileId = 32
+    await flush()
+    assert.equal(old.signal.aborted, true)
+    old.resolve(chapter(2))
+    await assert.rejects(search, { name: 'AbortError' })
+    assert.equal(h.calls.length, 3)
+  } finally { h.app.unmount() }
 })

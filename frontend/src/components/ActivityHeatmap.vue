@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { Calendar } from '@element-plus/icons-vue'
 import { buildActivityCalendar } from '../utils/activityCalendar'
 
 const props = defineProps({
@@ -28,22 +29,33 @@ function selectYear(year) {
   if (year === props.year) return
   emit('year-change', year)
 }
+
+// 在七月第一周前分段，窄屏可直接折行。每个日期只渲染一次，跨月的周也不会遗漏。
+const halves = computed(() => {
+  const { weekCount, labels, cells } = calendar.value
+  const split = labels[6].week
+  return [[0, split], [split, weekCount]].map(([start, end]) => ({
+    weeks: end - start,
+    labels: labels.filter(item => item.week >= start && item.week < end)
+      .map(item => ({ ...item, column: item.week - start + 1 })),
+    cells: cells.slice(start * 7, end * 7),
+  }))
+})
 </script>
 
 <template>
   <section class="activity-card" aria-labelledby="activity-title">
     <div class="activity-header">
-      <div>
-        <h3 id="activity-title" class="activity-title">
-          <template v-if="loading">正在加载学习记录</template>
-          <template v-else-if="error">学习记录</template>
-          <template v-else>{{ activity?.total || 0 }} 条学习记录</template>
-          <span>· {{ year }} 年</span>
-        </h3>
-        <p class="activity-subtitle">记录笔记、速查卡、资料和智能体学习活动</p>
+      <div class="activity-name">
+        <h2 id="activity-title"><Calendar aria-hidden="true" />学习记录</h2>
+        <span v-if="loading" role="status">正在加载…</span>
+        <span v-else-if="!error" class="activity-summary">
+          <strong>{{ activity?.total || 0 }}</strong> 条记录 · <strong>{{ activity?.activeDays || 0 }}</strong> 个活跃日
+        </span>
       </div>
-      <div v-if="!loading && !error" class="activity-summary">
-        <strong>{{ activity?.activeDays || 0 }}</strong> 天有记录
+      <div class="activity-years" role="group" aria-label="学习记录年份选择">
+        <button v-for="item in years" :key="item" type="button" :aria-pressed="item === year"
+          :class="{ active: item === year }" @click="selectYear(item)">{{ item }}</button>
       </div>
     </div>
 
@@ -51,312 +63,128 @@ function selectYear(year) {
       学习记录暂时加载失败
       <button type="button" @click="emit('retry')">重新加载</button>
     </div>
-    <div class="activity-layout" :class="{ 'is-loading': loading }" :aria-busy="loading">
-      <div class="activity-board" :style="{ '--activity-weeks': calendar.weekCount }" aria-label="年度学习记录热力图">
-        <div class="activity-months" aria-hidden="true">
-          <span v-for="label in calendar.labels" :key="label.month" :style="{ gridColumn: label.week + 1 }">{{ label.month }}</span>
-        </div>
-        <div class="activity-chart">
-          <div class="activity-weekdays" aria-hidden="true">
+    <template v-else>
+      <div class="activity-layout" :class="{ 'is-loading': loading }" :aria-busy="loading" role="img"
+        :aria-label="`${year} 年每天的学习记录，${activity?.activeDays || 0} 个活跃日`">
+        <div v-for="(half, i) in halves" :key="i" class="activity-half" :style="{ '--weeks': half.weeks }" aria-hidden="true">
+          <div class="activity-weekdays">
             <span v-for="(label, index) in weekdayLabels" :key="index">{{ label }}</span>
           </div>
-          <div class="activity-grid" role="img" :aria-label="`${year} 年每天的学习记录，${activity?.activeDays || 0} 个活跃日`">
-            <span
-              v-for="cell in calendar.cells"
-              :key="cell.key"
-              class="activity-cell"
-              :class="[`level-${cell.level}`, { outside: cell.outside }]"
-              :title="cellTitle(cell)"
-            />
-          </div>
-        </div>
-        <div class="activity-footer">
-          <span class="activity-rule" title="同一笔记或速查卡每天计 1 次，资料上传和智能体提问按条计数">同一笔记 / 速查卡每天计 1 次</span>
-          <div class="activity-legend" aria-hidden="true">
-            <span>少</span>
-            <i class="activity-cell level-0" />
-            <i class="activity-cell level-1" />
-            <i class="activity-cell level-2" />
-            <i class="activity-cell level-3" />
-            <i class="activity-cell level-4" />
-            <span>多</span>
+          <div class="activity-board">
+            <div class="activity-months">
+              <span v-for="label in half.labels" :key="label.month" :style="{ gridColumn: label.column }">{{ label.month }}</span>
+            </div>
+            <div class="activity-grid">
+              <span v-for="cell in half.cells" :key="cell.key" class="activity-cell"
+                :class="[`level-${cell.level}`, { outside: cell.outside }]" :title="cellTitle(cell)" />
+            </div>
           </div>
         </div>
       </div>
-
-      <div class="activity-years" role="group" aria-label="学习记录年份选择">
-        <button
-          v-for="item in years"
-          :key="item"
-          type="button"
-          :aria-pressed="item === year"
-          :class="{ active: item === year }"
-          @click="selectYear(item)"
-        >{{ item }}</button>
+      <div class="activity-footer">
+        <span title="资料上传和智能体提问按条计数">同一笔记或速查卡每天计一次</span>
+        <div class="activity-legend" aria-hidden="true">
+          少<i v-for="level in [0, 1, 2, 3, 4]" :key="level" class="activity-cell" :class="`level-${level}`" />多
+        </div>
       </div>
-    </div>
+    </template>
   </section>
 </template>
 
 <style scoped>
 .activity-card {
-  margin-bottom: 16px;
-  padding: 20px 22px 18px;
+  container-type: inline-size;
+  padding: 16px 22px;
   border: 1px solid var(--app-border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--app-card);
   box-shadow: var(--shadow-sm);
-}
-
-.activity-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 18px;
-}
-
-.activity-title {
-  margin: 0;
-  color: var(--app-text-1);
-  font-size: 18px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-}
-
-.activity-title span,
-.activity-subtitle,
-.activity-summary {
+  font-size: 12px;
   color: var(--app-text-3);
-  font-size: 12.5px;
-  font-weight: 400;
+  --cell-gap: 3px;
 }
-
-.activity-subtitle {
-  margin: 5px 0 0;
+.activity-header, .activity-name, h2, .activity-years, .activity-footer, .activity-legend {
+  display: flex;
+  align-items: center;
 }
-
-.activity-title span {
-  margin-left: 4px;
+.activity-header, .activity-footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
 }
-
-.activity-summary {
-  flex-shrink: 0;
-  padding-top: 3px;
+.activity-header { margin-bottom: 14px; }
+.activity-name { gap: 14px; flex-wrap: wrap; }
+h2 { margin: 0; gap: 9px; font-size: 16px; color: var(--app-text-1); font-weight: 650; }
+h2 svg { width: 19px; height: 19px; color: var(--app-brand); }
+.activity-summary strong { color: var(--app-brand-deep); font-size: 14px; }
+.activity-years { padding: 3px; background: var(--app-bg); border-radius: var(--radius); gap: 2px; }
+button {
+  padding: 0 12px;
+  height: 28px;
+  font: inherit;
+  border: 0;
+  border-radius: 6px;
+  color: var(--app-text-2);
+  background: none;
+  cursor: pointer;
 }
-
-.activity-summary strong {
+button:hover, .activity-error button { color: var(--app-brand-deep); background: var(--app-brand-soft); }
+.activity-years button.active {
+  background: var(--app-card);
+  box-shadow: var(--shadow-sm);
   color: var(--app-brand-deep);
-  font-size: 15px;
   font-weight: 700;
 }
-
-.activity-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 68px;
-  grid-template-rows: 20px auto auto;
-  column-gap: 22px;
-  min-height: 126px;
-  transition: opacity 0.2s ease;
-}
-
-.activity-layout.is-loading {
-  opacity: 0.55;
-}
-
-.activity-board {
-  display: grid;
-  grid-template-rows: subgrid;
-  grid-column: 1;
-  grid-row: 1 / -1;
-  min-width: 0;
-  overflow-x: auto;
-  padding-bottom: 3px;
-}
-
-.activity-months {
-  display: grid;
-  grid-template-columns: repeat(var(--activity-weeks), minmax(0, 1fr));
-  column-gap: 3px;
-  min-width: 688px;
-  height: 20px;
-  margin-left: 32px;
-  color: var(--app-text-3);
-  font-size: 11px;
-}
-
-.activity-months span {
-  grid-row: 1;
-  white-space: nowrap;
-}
-
-.activity-chart {
-  display: flex;
-  min-width: 720px;
-  gap: 8px;
-}
-
+.activity-layout { display: flex; gap: var(--cell-gap); padding-left: 22px; }
+.activity-layout.is-loading { opacity: .5; }
+.activity-half { display: flex; position: relative; flex: var(--weeks) 1 0; min-width: 0; }
 .activity-weekdays {
+  position: absolute;
+  inset: 20px auto 0 -22px;
   display: grid;
-  grid-template-rows: repeat(7, 1fr);
+  grid-template-rows: repeat(7, minmax(0, 1fr));
+  gap: var(--cell-gap);
   align-items: center;
-  gap: 3px;
-  width: 24px;
-  flex-shrink: 0;
-  color: var(--app-text-3);
-  font-size: 10px;
-  line-height: 13px;
-  text-align: right;
+  font-size: 11px;
+  line-height: 1;
 }
-
-.activity-grid {
+.activity-half + .activity-half .activity-weekdays { display: none; }
+.activity-board { width: 100%; }
+.activity-months, .activity-grid {
   display: grid;
-  flex: 1;
-  grid-template-columns: repeat(var(--activity-weeks), minmax(0, 1fr));
-  grid-template-rows: repeat(7, auto);
-  grid-auto-flow: column;
-  gap: 3px;
+  grid-template-columns: repeat(var(--weeks), minmax(0, 1fr));
+  gap: var(--cell-gap);
 }
-
+.activity-months { height: 20px; font-size: 11px; white-space: nowrap; }
+.activity-grid { grid-auto-flow: column; grid-template-rows: repeat(7, minmax(0, 1fr)); }
 .activity-cell {
   display: block;
-  width: 100%;
   aspect-ratio: 1;
-  border: 1px solid color-mix(in srgb, var(--app-border) 78%, transparent);
+  width: 100%;
   border-radius: 3px;
-  box-sizing: border-box;
-}
-
-.activity-cell.level-0 {
   background: var(--app-code-bg);
 }
-
-.activity-cell.level-1 {
-  border-color: color-mix(in srgb, var(--app-brand) 18%, var(--app-border));
-  background: color-mix(in srgb, var(--app-brand) 22%, var(--app-card));
+.activity-cell.level-1 { background: color-mix(in srgb, var(--app-brand) 24%, var(--app-card)); }
+.activity-cell.level-2 { background: color-mix(in srgb, var(--app-brand) 47%, var(--app-card)); }
+.activity-cell.level-3 { background: color-mix(in srgb, var(--app-brand) 75%, var(--app-card)); }
+.activity-cell.level-4 { background: var(--app-brand-deep); }
+.activity-cell.outside { visibility: hidden; }
+.activity-grid .activity-cell:hover { outline: 1px solid var(--app-text-1); outline-offset: 1px; }
+.activity-footer { margin: 12px 0 0 22px; }
+.activity-legend { gap: 4px; margin-left: auto; }
+.activity-legend .activity-cell { width: 12px; }
+@container (max-width: 680px) {
+  .activity-layout { flex-direction: column; gap: 14px; --cell-gap: 2px; }
+  .activity-half { flex: auto; }
+  .activity-half + .activity-half .activity-weekdays { display: grid; }
+  .activity-years { width: 100%; }
+  .activity-years button { flex: 1; min-width: 0; padding-inline: 0; height: 32px; }
+  .activity-footer { margin-left: 0; font-size: 11px; }
+  .activity-name { gap: 8px; }
+  .activity-cell { border-radius: 2px; }
 }
-
-.activity-cell.level-2 {
-  border-color: color-mix(in srgb, var(--app-brand) 35%, var(--app-border));
-  background: color-mix(in srgb, var(--app-brand) 42%, var(--app-card));
-}
-
-.activity-cell.level-3 {
-  border-color: color-mix(in srgb, var(--app-brand) 50%, var(--app-border));
-  background: color-mix(in srgb, var(--app-brand) 65%, var(--app-card));
-}
-
-.activity-cell.level-4 {
-  border-color: var(--app-brand-deep);
-  background: var(--app-brand-deep);
-}
-
-.activity-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 12px;
-  padding-left: 32px;
-  min-width: 720px;
-  box-sizing: border-box;
-  color: var(--app-text-3);
-  font-size: 11px;
-}
-
-.activity-rule {
-  white-space: nowrap;
-}
-
-.activity-legend {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  color: var(--app-text-3);
-  font-size: 11px;
-}
-
-.activity-legend .activity-cell {
-  width: 12px;
-  height: 12px;
-}
-
-.activity-error {
-  margin-bottom: 12px;
-  color: var(--app-text-3);
-  font-size: 12px;
-}
-
-.activity-error button {
-  margin-left: 8px;
-  border: 0;
-  background: transparent;
-  color: var(--app-brand-deep);
-  cursor: pointer;
-  font: inherit;
-}
-
-.activity-years {
-  grid-column: 2;
-  grid-row: 1 / -1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-sm);
-  width: 68px;
-  flex-shrink: 0;
-}
-
-.activity-years button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: var(--control-h);
-  flex-shrink: 0;
-  border: 0;
-  border-radius: 7px;
-  padding: 0 9px;
-  background: transparent;
-  color: var(--app-text-2);
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  line-height: 1.25;
-  text-align: center;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.activity-years button:hover,
-.activity-years button:focus-visible {
-  background: var(--app-brand-soft);
-  color: var(--app-brand-deep);
-  outline: none;
-}
-
-.activity-years button.active {
-  background: var(--app-brand);
-  color: #fff;
-  font-weight: 650;
-}
-
-@media (max-width: 760px) {
-  .activity-card {
-    padding: 16px;
-  }
-
-  .activity-layout {
-    display: block;
-  }
-
-  .activity-board {
-    display: block;
-  }
-
-  .activity-years {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(42px, 1fr));
-    width: auto;
-    margin-top: 12px;
-  }
+@media (max-width: 680px) {
+  .activity-card { padding: 14px 16px; }
+  h2 { font-size: 15px; gap: 6px; }
 }
 </style>

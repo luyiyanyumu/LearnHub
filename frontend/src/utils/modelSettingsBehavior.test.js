@@ -7,6 +7,8 @@ import * as vue from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import * as profileView from './modelProfileView.js'
 import * as theme from '../composables/useTheme.js'
+import * as agentLauncher from '../composables/useAgentLauncher.js'
+import * as noteSelectionToolbar from '../composables/useNoteSelectionToolbar.js'
 import { extractPromptFromMd } from './promptFromMd.js'
 import { maintenanceUpdateHint } from './knowledgeIndexView.js'
 
@@ -24,7 +26,7 @@ const ocrRoutes = [
   { task: 'ocr_cloud', field: 'modelForOcr_cloud', purpose: 'ocr', provider: 'deepseek_ocr' },
 ]
 
-function mountSettings(initialProfiles = [], maintenance = { enabled: true, pending: true, message: '后台维护已排队，等待执行' }, builtinOcrProfiles = [], sourceWorkspace = async () => ({ configured: false, available: false })) {
+function mountSettings(initialProfiles = [], maintenance = { enabled: true, pending: true, message: '后台维护已排队，等待执行' }, builtinOcrProfiles = [], sourceWorkspace = async () => ({ configured: false, available: false }), props = {}) {
   const previousWindow = globalThis.window
   globalThis.window = new EventTarget()
   const calls = [], messages = []
@@ -69,6 +71,8 @@ function mountSettings(initialProfiles = [], maintenance = { enabled: true, pend
     '../api': { modelApi, settingsApi, categoryApi: {}, tagApi: {}, aiApi: {}, wikiApi: {} },
     '../utils/modelProfileView': profileView, '../utils/promptFromMd': { extractPromptFromMd },
     '../composables/useTheme': theme,
+    '../composables/useAgentLauncher.js': agentLauncher,
+    '../composables/useNoteSelectionToolbar.js': noteSelectionToolbar,
     '../api/knowledgeMaintenance.js': { knowledgeMaintenanceApi: { async status() { return maintenance } } },
     '../api/sourceWorkspace.js': { sourceWorkspaceApi: { status: sourceWorkspace } },
     '../utils/knowledgeIndexView': { maintenanceUpdateHint },
@@ -79,7 +83,7 @@ function mountSettings(initialProfiles = [], maintenance = { enabled: true, pend
   })
   const component = componentFactory(modules)
   component.render = () => null
-  const app = renderer.createApp(component)
+  const app = renderer.createApp(component, props)
   app.mount({ children: [] })
   return { state: app._instance.setupState, calls, messages, modelApi,
     cleanup() { app.unmount(); globalThis.window = previousWindow } }
@@ -87,6 +91,27 @@ function mountSettings(initialProfiles = [], maintenance = { enabled: true, pend
 
 const chat = { id: 'chat', name: '对话', purpose: 'chat', provider: 'custom', model: 'chat-model', baseUrl: 'https://chat.invalid/v1', active: true }
 const embed = { id: 'embed', name: '向量', purpose: 'embedding', provider: 'custom', model: 'vector-model', baseUrl: 'https://vector.invalid/v1', hasKey: true }
+
+test('the agent opens chat model settings directly, while a regular first visit starts on appearance', async () => {
+  const ordinary = mountSettings()
+  try {
+    ordinary.state.visible = true
+    await vue.nextTick()
+    assert.equal(ordinary.state.pane, 'appearance')
+    ordinary.state.pane = 'model-usage'
+    ordinary.state.visible = false
+    await vue.nextTick()
+    ordinary.state.visible = true
+    await vue.nextTick()
+    assert.equal(ordinary.state.pane, 'model-usage')
+  } finally { ordinary.cleanup() }
+  const direct = mountSettings([chat], undefined, [], undefined, { initialPane: 'model', modelValue: true })
+  try {
+    await vue.nextTick()
+    assert.equal(direct.state.pane, 'model')
+    assert.equal(direct.state.modelGroup, 'chat')
+  } finally { direct.cleanup() }
+})
 
 test('only the triple extraction row describes batch costs for either selected model', async () => {
   const local = { ...chat, id: 'local', name: '本地合成模型', local: true }

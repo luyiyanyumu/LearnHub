@@ -30,6 +30,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -40,7 +41,7 @@ class EpubLibraryIntegrationTest {
     @TempDir Path temp;
 
     @Test
-    void uploadPublishesReadableEpubAndKeepsTheOriginalDownload() throws Exception {
+    void uploadedEpubKeepsItsOriginalAndPublishesMarkdownAfterManualCleaning() throws Exception {
         var mapper = mock(FileInfoMapper.class);
         var saved = new AtomicReference<FileInfo>();
         when(mapper.insert(any(FileInfo.class))).thenAnswer(call -> {
@@ -70,10 +71,19 @@ class EpubLibraryIntegrationTest {
             System.setProperty("user.dir", temp.toString());
             mvc.perform(multipart("/api/files/upload").file(upload)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.ext").value("epub"))
-                    .andExpect(jsonPath("$.data.textStatus").value("ok"));
+                    .andExpect(jsonPath("$.data.textStatus").value("not_processed"));
+            assertNull(saved.get().getTextContent());
+            assertEquals("not_processed", storage.markdownOf(77L).get("status"));
+            verify(events, never()).publishEvent(any(FileStorageService.EpubIllustrationsImported.class));
+            mvc.perform(get("/api/files/77/original-preview")).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.html").value(containsString("供检索的合成正文")));
+            assertEquals("not_processed", saved.get().getTextStatus());
+
+            var cleaned = storage.extractInBackground(77L, false, false, ignored -> { }, false, FileStorageService.CleaningMethod.OCR);
+            assertEquals("ok", cleaned.get("textStatus"));
             assertTrue(saved.get().getTextContent().contains("供检索的合成正文"));
-            verify(events).publishEvent(new FileStorageService.EpubIllustrationsImported(77L));
             var artifact = storage.markdownOf(77L);
+            assertEquals("published", artifact.get("selectedVersion"));
             String markdown = (String) artifact.get("markdown");
             assertTrue(markdown.contains("合成章节"));
             var asset = Pattern.compile("assets/([a-f0-9]{64})\\.png").matcher(markdown);
@@ -85,10 +95,6 @@ class EpubLibraryIntegrationTest {
             assertEquals(2, ImageIO.read(new ByteArrayInputStream(png)).getWidth());
             assertFalse(texts.supportsPageExtraction("epub"));
             assertFalse(DocumentIngestionService.supportsDeepSeekOcr("epub"));
-            var reparsed = storage.extractInBackground(77L, false, false, ignored -> { }, false, FileStorageService.CleaningMethod.OCR);
-            assertEquals("ok", reparsed.get("textStatus"));
-            assertEquals("published", storage.markdownOf(77L).get("selectedVersion"));
-
             mvc.perform(get("/api/files/77/original-preview")).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.format").value("epub"))
                     .andExpect(jsonPath("$.data.chapters[0].page").value(1))

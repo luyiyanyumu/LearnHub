@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import * as icons from '@element-plus/icons-vue'
+import * as agentLauncher from '../composables/useAgentLauncher.js'
+import * as chatAttachments from '../composables/useChatAttachments.js'
 import * as profileView from '../utils/modelProfileView.js'
 import * as noteMerge from '../utils/agentNoteMerge.js'
 import * as noteEdit from '../utils/agentNoteEdit.js'
@@ -53,6 +56,7 @@ function harness(options = {}) {
   const tabs = vue.ref(options.tabs || [])
   window.addEventListener(noteEdit.AGENT_NOTE_UPDATED_EVENT, event => updates.push(event.detail))
   const component = factory({
+    '@element-plus/icons-vue': icons,
     vue, 'vue-router': { useRouter: () => ({ push() {} }) },
     'element-plus': { ElMessage: {
       success: text => notices.push({ type: 'success', text }),
@@ -62,6 +66,7 @@ function harness(options = {}) {
     }, ElMessageBox: { async confirm() {} } },
     '../api': {
       aiApi: {
+        prepareAttachment: options.prepareAttachment,
         async status() { return { configured: true } },
         async session(id) { reads.push(id); return options.session ? options.session(id) : history.get(id) || { messages: [], pendingActions: [] } },
         chatStream(request, onEvent, signal) { const done = deferred(); calls.push({ request, onEvent, signal, ...done }); return done.promise },
@@ -88,6 +93,9 @@ function harness(options = {}) {
     '../utils/agentSourcePatch.js': sourcePatch,
     '../utils/groundingDisplay': { groundingDisplay }, '../utils/modelProfileView': profileView,
     '../composables/useTheme': { isDark: vue.ref(false) },
+    '../composables/useAgentLauncher.js': agentLauncher,
+    '../composables/useChatAttachments.js': chatAttachments,
+    '../composables/useAgentWorkspace.js': { agentWorkspaceDraft: vue.ref(false) },
     '../composables/useNoteTabs.js': { noteTabs: tabs },
   })
   component.render = () => null
@@ -95,12 +103,80 @@ function harness(options = {}) {
     createElement: tag => ({ tag, children: [] }), createText: text => ({ text }), createComment: text => ({ text }),
     insert: (child, parent) => parent.children.push(child), remove() {}, setText() {}, setElementText() {}, patchProp() {}, parentNode: () => null, nextSibling: () => null,
   })
-  const app = renderer.createApp(component)
+  const app = renderer.createApp(component, { onOpenModelSettings: options.onOpenModelSettings })
   app.mount({ children: [] })
   return { state: app._instance.setupState, calls, legacyCalls, approvals, rejections, checks, updates, warnings, notices, history, reads, values, preparations, insertions, tabs,
     dispose() { app.unmount(); globalThis.window = previousWindow; globalThis.localStorage = previousStorage },
   }
 }
+
+test('hiding the launcher preserves drafts and allows explicit requests to reopen the drawer', async () => {
+  const h = harness()
+  try {
+    await flush()
+    h.state.input = '合成草稿'
+    agentLauncher.setAgentLauncherVisible(false)
+    assert.equal(agentLauncher.agentLauncherVisible.value, false)
+    assert.equal(h.values.get('learnhub-agent-launcher-hidden'), '1')
+    assert.equal(h.state.visible, false)
+    window.dispatchEvent(new Event('lh-agent-open'))
+    assert.equal(h.state.visible, true)
+    assert.equal(h.state.input, '合成草稿')
+    await h.state.closePanel()
+    assert.equal(h.state.visible, false)
+    assert.equal(agentLauncher.agentLauncherVisible.value, false)
+    agentLauncher.setAgentLauncherVisible(true)
+    assert.equal(h.values.has('learnhub-agent-launcher-hidden'), false)
+  } finally {
+    agentLauncher.setAgentLauncherVisible(true)
+    h.dispose()
+  }
+})
+
+test('opening model settings waits for drawer focus restoration and preserves the chat draft', async () => {
+  const events = []
+  const h = harness({ onOpenModelSettings: () => events.push('settings') })
+  try {
+    await flush()
+    h.state.launcherRef = { focus() { events.push('focus') } }
+    h.state.input = '合成测试草稿'
+    h.state.openPanel()
+    h.state.requestModelSettings()
+    assert.equal(h.state.open, false)
+    assert.deepEqual(events, [])
+    await h.state.restoreLauncherFocus()
+    assert.deepEqual(events, ['focus', 'settings'])
+    assert.equal(h.state.input, '合成测试草稿')
+    h.state.requestModelSettings()
+    assert.deepEqual(events, ['focus', 'settings', 'settings'])
+  } finally { h.dispose() }
+})
+
+test('attachment-only retries reuse prepared files and do not call chat until all files are readable', async () => {
+  const uploads = []
+  const h = harness({ prepareAttachment: async file => {
+    uploads.push(file.name)
+    if (uploads.length === 2) throw new Error('暂时无法读取')
+    return { name: file.name, kind: 'file', method: 'document', text: '合成数据', truncated: false }
+  } })
+  try {
+    await flush()
+    h.state.draftFiles = ['a.txt', 'b.txt'].map((name, id) => ({ name, id, file: { name } }))
+    await h.state.send()
+    assert.equal(h.calls.length, 0)
+    assert.match(h.state.attachmentError, /b\.txt.*暂时无法读取/)
+    assert.equal(h.state.draftFiles.length, 2)
+    const sent = h.state.send()
+    await flush()
+    assert.deepEqual(uploads, ['a.txt', 'b.txt', 'b.txt'])
+    assert.equal(h.calls[0].request.message, '')
+    assert.deepEqual(h.calls[0].request.attachments.map(a => a.name), ['a.txt', 'b.txt'])
+    h.calls[0].reject(new Error('暂时无法发送'))
+    await sent
+    assert.equal(h.state.draftFiles.length, 2)
+    assert.equal(h.state.messages[0].attachments[0].text, undefined)
+  } finally { h.dispose() }
+})
 
 test('same-id streamed progress reactively updates before the final reply without duplicating rows', async () => {
   const h = harness()

@@ -1,0 +1,244 @@
+/* 沿用改版前的浅灰画布、青绿主色和控件尺寸。深浅色共用布局。 */
+html[data-skin="classic"] {
+  --font-title: 28px;
+  --lh-title: 1.3;
+  --control-h: 35px;
+}
+html[data-skin="classic"]:not(.dark) {
+  --app-bg: #f7f8fa;
+  --app-border: #e8eaed;
+  --app-border-weak: #eef0f2;
+  --app-text-1: #1f2d2a;
+  --app-text-2: #5a6b67;
+  --app-text-3: #66746f;
+  --app-brand: #0e9f8e;
+  --app-brand-deep: #0b7f72;
+  --app-brand-soft: #e2f5f1;
+  --app-brand-glow: rgb(14 159 142 / 12%);
+  --app-code-bg: #f2f4f5;
+  --el-color-primary-rgb: 14, 159, 142;
+  --el-color-primary-light-3: #43b8a6;
+  --el-color-primary-light-5: #71ccbd;
+  --el-color-primary-light-7: #a0ddd2;
+  --el-color-primary-light-8: #bce8e0;
+  --el-color-primary-light-9: #dbf3ef;
+  --shadow-sm: 0 1px 2px rgb(16 63 57 / 4%), 0 2px 6px rgb(16 63 57 / 3%);
+}
+html[data-skin="classic"].dark {
+  --app-bg: #0e1514;
+  --app-side: #131b1a;
+  --app-card: #182221;
+  --app-border: #273331;
+  --app-border-weak: #1f2a28;
+  --app-text-3: #7c8f8a;
+  --app-brand-soft: #12332e;
+  --app-code-bg: #101817;
+}
+
+html[data-skin="classic"] .el-card { border-radius: var(--radius); }
+html[data-skin="classic"] .el-table {
+  --el-table-header-bg-color: transparent;
+  --el-table-row-hover-bg-color: var(--app-brand-soft);
+  --el-table-border-color: var(--app-border);
+}
+html[data-skin="classic"] .el-table .el-table__header th .cell { font-weight: 500; }
+html[data-skin="classic"] .page-h2 { font-weight: 650; }
+html[data-skin="classic"].dark .page-h2 { font-weight: 500; }
+@media (min-width: 1025px) {
+  html[data-skin="classic"] .page { padding-inline: 28px; }
+}
+@media (min-width: 861px) {
+  html[data-skin="classic"] .page > .head { margin-bottom: 16px; }
+  html[data-skin="classic"] .page > .head > :first-child:has(> .page-h2) {
+    display: flex;
+    gap: 4px 15px;
+    align-items: baseline;
+    flex-wrap: wrap;
+  }
+  html[data-skin="classic"] :is(.notes-heading-actions, .library-header-actions) > .el-button { min-width: var(--control-w); }
+}
+
+/* 总览的统计卡、年度记录和最近笔记复用相同的数据与点击操作。 */
+html[data-skin="classic"] .dashboard { gap: 16px; reading-flow: grid-rows; }
+html[data-skin="classic"] .overview-head { flex-direction: column; align-items: start; gap: 5px; margin-bottom: 4px; }
+html[data-skin="classic"] .overview-head .page-h2 { font-size: 22px; }
+html[data-skin="classic"] .dashboard .stat-grid { padding: 0; border: none; background: transparent; box-shadow: none; gap: inherit; }
+html[data-skin="classic"] .dashboard .stat-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 14px;
+  overflow: hidden;
+  padding: 20px;
+  border: 1px solid var(--app-border);
+  background: var(--app-card);
+  box-shadow: var(--shadow-sm);
+  transition: transform var(--dur) var(--ease), box-shadow var(--dur);
+}
+html[data-skin="classic"] .dashboard .stat-card::before { display: none; }
+html[data-skin="classic"] .stat-card::after {
+  content: '';
+  position: absolute;
+  inset: -34px -34px auto auto;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--app-brand) 7%, transparent);
+  pointer-events: none;
+}
+html[data-skin="classic"] .stat-card:focus-visible { outline-offset: -2px; }
+html[data-skin="classic"] .dashboard .stat-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
+html[data-skin="classic"] .stat-icon {
+  display: grid;
+  place-items: center;
+  grid-row: 1 / 3;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--app-brand-soft);
+  color: var(--app-brand-deep);
+}
+html[data-skin="classic"] .stat-num {
+  grid-area: 1 / 2;
+  color: var(--app-text-1);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -.03em;
+}
+html[data-skin="classic"] .stat-label { font-size: 12.5px; }
+html[data-skin="classic"] .dashboard .lower { order: 1; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+html[data-skin="classic"] .dashboard .lower-card { border-radius: var(--radius); padding: 0; }
+html[data-skin="classic"] .dashboard .card-head { margin: 0; padding-inline: 20px; min-height: 54px; border-bottom: 1px solid var(--app-border); }
+html[data-skin="classic"] .dashboard .card-head h2 { font-size: 14px; }
+html[data-skin="classic"] .dashboard :is(.card-head svg, .recent-note svg, .count-hint, .activity-name svg) { display: none; }
+html[data-skin="classic"] .dashboard :is(.category-list, .recent-list) { margin: 16px 20px 20px; }
+html[data-skin="classic"] .dashboard :is(.recent-columns, .recent-note) {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(68px, 17%) 145px;
+  gap: 10px;
+  min-height: 32px;
+  padding-inline: 8px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--app-border);
+  border-radius: 0;
+}
+html[data-skin="classic"] .recent-note::before { display: none; }
+html[data-skin="classic"] .recent-columns { color: var(--app-text-3); }
+html[data-skin="classic"] .recent-note .category:not(:empty) {
+  justify-self: start;
+  max-width: 100%;
+  background: var(--app-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 5px;
+  padding-inline: 6px;
+  color: var(--app-text-2);
+}
+html[data-skin="classic"] .recent-note time { text-align: left; }
+html[data-skin="classic"] .cat-row { min-height: 30px; grid-template-columns: minmax(0, 78px) 1fr auto; gap: 10px; }
+html[data-skin="classic"] .cat-bar { height: 6px; background: linear-gradient(90deg, var(--app-brand), var(--app-brand-deep)); }
+
+/* 宽屏将年份放在热力图右边。窄屏沿用新版半年折行的布局。 */
+html[data-skin="classic"] .dashboard .activity-card { display: grid; grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 800px) {
+  html[data-skin="classic"] .activity-card:has(.activity-layout) .activity-header { display: contents; }
+  html[data-skin="classic"] .activity-card:has(.activity-layout) .activity-name { grid-column: 1 / 3; margin-bottom: 16px; }
+  html[data-skin="classic"] .activity-card:has(.activity-layout) .activity-years {
+    grid-area: 2 / 2 / 4 / 3;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+    margin-left: 22px;
+    padding: 0;
+    background: none;
+  }
+  html[data-skin="classic"] .activity-years button { width: 68px; height: 35px; }
+  html[data-skin="classic"] .activity-years button.active { background: var(--app-brand); color: var(--app-card); }
+}
+@media (max-width: 1120px) {
+  html[data-skin="classic"] .dashboard .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  html[data-skin="classic"] .dashboard .lower { grid-template-columns: minmax(0, 1fr); }
+  html[data-skin="classic"] .dashboard :is(.recent-columns, .recent-note) { grid-template-columns: minmax(0, 1fr) 124px; }
+}
+@media (max-width: 600px) {
+  html[data-skin="classic"] .dashboard { gap: 12px; }
+  html[data-skin="classic"] .dashboard .stat-card { padding: 14px 10px; column-gap: 8px; }
+  html[data-skin="classic"] .stat-num { font-size: 23px; }
+  html[data-skin="classic"] .stat-icon { width: 34px; height: 36px; }
+  html[data-skin="classic"] .dashboard :is(.category-list, .recent-list) { margin: 10px; }
+}
+
+/* 目录仍用同一个表格。收窄后保留详情展开按钮和操作区。 */
+html[data-skin="classic"] .folder-explorer .explorer-path {
+  padding-inline: 12px;
+  gap: 8px;
+  border-radius: var(--radius);
+  background: var(--app-bg);
+}
+html[data-skin="classic"] .explorer-history::after,
+html[data-skin="classic"] .file-table .el-tag::before { display: none; }
+html[data-skin="classic"] .explorer-table .entry-icon.folder-entry-icon {
+  color: var(--app-brand-deep);
+  background: var(--app-brand-soft);
+}
+html[data-skin="classic"] .note-content { border-radius: var(--radius-xl); }
+html[data-skin="classic"] .note-table { --el-table-header-bg-color: var(--app-bg); }
+html[data-skin="classic"] .note-table .document-entry-icon {
+  background: var(--app-bg);
+  border: 1px solid var(--app-border);
+  color: var(--app-text-2);
+}
+html[data-skin="classic"] .note-table .note-category {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 12px;
+  background: var(--app-code-bg);
+  vertical-align: middle;
+}
+html[data-skin="classic"] .note-tags .tag-item { background: var(--app-card); border: 1px solid var(--el-color-primary-light-5); }
+html[data-skin="classic"] .file-table .el-tag {
+  padding: 1px 8px;
+  color: var(--el-tag-text-color);
+  border: 1px solid var(--el-tag-border-color);
+  border-radius: 6px;
+}
+html[data-skin="classic"] .file-table .el-select__wrapper:not(:hover, .is-focused, .is-hovering) {
+  background: var(--app-card);
+  box-shadow: inset 0 0 0 1px var(--el-border-color);
+}
+@container (min-width: 761px) {
+  html[data-skin="classic"] .note-content > .el-card__body { padding-inline: 12px; }
+  html[data-skin="classic"] .library-content > .el-card__body { padding: 16px; }
+  html[data-skin="classic"] .folder-explorer .explorer-toolbar { padding: 12px 8px; }
+  html[data-skin="classic"] .library-content .explorer-toolbar { padding-block: 8px; border: 1px solid var(--app-border); border-radius: var(--radius); }
+  html[data-skin="classic"] .folder-explorer .explorer-actions > .el-button { min-width: var(--control-w); }
+  html[data-skin="classic"] .folder-explorer .explorer-search { max-width: var(--control-search-w); }
+  html[data-skin="classic"] .note-content .explorer-filters { padding-inline: 8px; }
+  html[data-skin="classic"] .library-content .explorer-filters { justify-content: flex-end; padding: 16px 0; }
+  html[data-skin="classic"] .file-table .el-table__body tr { height: 72px; }
+  html[data-skin="classic"] .file-table .entry-icon:not(.folder-entry-icon) { display: none; }
+  html[data-skin="classic"] .file-table .entry-icon.folder-entry-icon { width: 20px; flex-basis: 20px; background: none; }
+  html[data-skin="classic"] .file-table .entry-name { font-weight: 400; }
+  html[data-skin="classic"] .file-table .file-type { text-transform: lowercase; }
+  html[data-skin="classic"] .file-table .row-actions .delete-file:not(.is-disabled) { color: var(--el-color-danger); }
+}
+
+/* 阅读和编辑模式保留新版窄屏控件，恢复经典的边框、胶囊切换和面板。 */
+html[data-skin="classic"] :is(.reader-toolbar, .pdf-toolbar) { border-color: var(--app-border-weak); border-radius: var(--radius); }
+html[data-skin="classic"] :is(.reader-btn, .pdf-btn) {
+  padding: 3px 9px;
+  border-color: var(--app-border);
+  background: var(--app-bg);
+  font-size: 12.5px;
+}
+html[data-skin="classic"] :is(.reader-btn, .pdf-btn):is(.on, :hover:not(:disabled)) {
+  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
+}
+html[data-skin="classic"] :is(.reader-btn, .pdf-btn).on { background: var(--app-brand-soft); }
+html[data-skin="classic"] .edit-page .read-exit { border-radius: 99px; }
+html[data-skin="classic"] .ref-toolbar { background: transparent; padding: 0; border: 0; }
+html[data-skin="classic"] .page :is(.model-card, .repo-card, .chat-area, .sess-side) { border-radius: var(--radius); }
+@media (min-width: 1500px) {
+  html[data-skin="classic"] .edit-page .save-btn { min-width: var(--control-w); }
+}

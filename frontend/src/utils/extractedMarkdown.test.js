@@ -23,6 +23,21 @@ test('structured Markdown preserves headings, lists, tables, code and validated 
   assert.deepEqual(output.errors, [])
 })
 
+test('mixed recognition previews keep extra arithmetic cells and following prose', () => {
+  const latex = [
+    '\\begin{array}{r@{\\quad}cc}',
+    '-2\\longrightarrow & 1 & 0 \\\\[-2pt]',
+    '\\hline \\chi & 1 & 0 & 1',
+    '\\end{array}',
+  ].join('\n')
+  const output = render('$$\n' + latex + '\n$$\n\n合成说明：保留已有数位。')
+  assert.deepEqual(output.errors, [])
+  assert.equal(output.root.querySelector('.structured-math-block .katex-hline').nodeType, 1)
+  assert.deepEqual(Array.from(output.root.querySelectorAll('mtr:last-child mtd'), cell => cell.textContent),
+    ['χ', '1', '0', '1'])
+  assert.equal(output.root.querySelector('p').textContent, '合成说明：保留已有数位。')
+})
+
 test('escaped brackets in stored simple Python type annotations remain literal', () => {
   const source = String.raw`参数 values: list\[int\]，索引 dict\[str, int\]，返回 typing.Optional\[int | None\]。`
   const output = render(source)

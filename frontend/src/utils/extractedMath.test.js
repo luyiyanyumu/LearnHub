@@ -51,8 +51,79 @@ test('restored fractions, indexed roots, sub/superscripts and matrices produce M
     const root = parse(rendered.html)
     assert.equal(root.querySelector('annotation').textContent, latex)
     assert.equal(root.querySelector('math').getAttribute('display'), 'block')
+    assert.equal(root.querySelectorAll('.katex-html').length, 0)
   }
   assert.ok(parse(renderExtractedMath(String.raw`\frac{a}{\sqrt{x_1^2}}`).html).querySelector('mfrac msqrt msubsup'))
+})
+
+test('OCR arrays fall back to default column gaps in the formula and Markdown previews', () => {
+  const source = String.raw`\begin{array}{r@{\quad}l}
+1\ 0\ 1\ 1 & \text{被加数} \\
+0\ 1\ 0\ 1 & \text{加数} \\
++ )\ 1\ 1\ 1\ 1\ 0 & \text{进位} \\
+\hline
+1\ 0\ 0\ 0\ 0 & \text{和}
+\end{array}`
+  const rendered = renderExtractedMath(source)
+  assert.equal(rendered.ok, true)
+  assert.equal(rendered.latex, source)
+  const markdown = renderExtractedText(`$$\n${source}\n$$`)
+  assert.deepEqual(markdown.errors, [])
+  const expected = [['1011', '被加数'], ['0101', '加数'], ['+)11110', '进位'], ['10000', '和']]
+  for (const html of [rendered.html, markdown.html]) {
+    const root = parse(html)
+    const table = root.querySelector('mtable')
+    assert.equal(root.querySelectorAll('.katex-html .katex-hline').length, 1)
+    assert.deepEqual(Array.from(table.querySelectorAll('mtr'), row =>
+      Array.from(row.querySelectorAll('mtd'), cell => cell.textContent.replace(/\s+/g, ''))), expected)
+  }
+})
+
+test('arithmetic arrays draw every horizontal rule in formula and Markdown previews', () => {
+  const latex = '\\begin{array}{lr}\n'
+    + '\\times & 2 \\\\ \\hline\n'
+    + '& 0.6250 \\\\\n'
+    + '\\times & 2 \\\\ \\hline\n'
+    + '& 1.2500 \\\\\n'
+    + '\\times & 2 \\\\ \\hdashline\n'
+    + '& 2.5000\n'
+    + '\\end{array}'
+  const formula = renderExtractedMath(latex)
+  const markdown = renderExtractedText('$$\n' + latex + '\n$$')
+  assert.equal(formula.ok, true)
+  assert.equal(formula.latex, latex)
+  assert.deepEqual(markdown.errors, [])
+  for (const html of [formula.html, markdown.html]) {
+    const root = parse(html)
+    assert.equal(root.querySelector('annotation').textContent, latex)
+    assert.equal(root.querySelector('mtable').getAttribute('rowlines'), 'solid none solid none dashed')
+    const visual = root.querySelector('.katex-html[aria-hidden="true"]')
+    assert.equal(visual.querySelectorAll('.katex-hline').length, 2)
+    assert.equal(visual.querySelectorAll('.katex-hdashline').length, 1)
+  }
+})
+
+test('array preview only substitutes spacing-only column directives', () => {
+  const compatible = String.raw`\begin{array}{r@{}c@{\,\qquad}l}1&2&3\end{array}`
+  assert.equal(renderExtractedMath(compatible).ok, true)
+  for (const directive of ['.', '=', String.raw`\,=\,`, String.raw`\href{https://example.test}{x}`]) {
+    const latex = String.raw`\begin{array}{r@{${directive}}l}1&2\end{array}`
+    const failed = renderExtractedMath(latex)
+    assert.equal(failed.ok, false)
+    assert.equal(failed.latex, latex)
+    assert.equal(failed.html, '')
+  }
+})
+
+test('overlines render across exactly their individual or grouped operands', () => {
+  const latex = 'P\\overline{Q}+\\overline{P}Q+\\overline{PQ}'
+  const result = renderExtractedMath(latex)
+  const root = parse(result.html)
+  assert.equal(result.ok, true)
+  assert.equal(result.latex, latex)
+  assert.deepEqual(Array.from(root.querySelectorAll('mover > :first-child'), node => node.textContent),
+    ['Q', 'P', 'PQ'])
+  assert.equal(root.querySelectorAll('.katex-html[aria-hidden="true"] .overline-line').length, 3)
 })
 
 test('inline and display delimiters render while keeping surrounding prose and Markdown emphasis', () => {

@@ -132,16 +132,17 @@ class DocumentExtractionControllerTest {
         var controller=new DocumentExtractionController(files,mock(DocumentOcrClient.class),
                 mock(DocumentVisionClient.class),mock(DocumentProcessingJobs.class),mock(DocumentStructureClient.class),
                 mock(DocumentDeepSeekOcrClient.class), blockJobs);
-        when(files.markdownOf(8L,"candidate","source","artifact")).thenReturn(Map.of("selectedVersion","candidate"));
         when(files.markdownBytes(8L,"candidate","source","artifact")).thenReturn(new byte[]{1});
         when(files.streamMarkdownBundle(8L,"published","source","artifact")).thenReturn(output -> output.write(2));
-        controller.markdown(8L,"candidate","source","artifact");
+        controller.markdown(8L,"candidate","source","artifact",false);
+        controller.markdown(8L,"candidate","source","artifact",true);
         assertArrayEquals(new byte[]{1},controller.markdownDownload(8L,"candidate","source","artifact").getBody());
         var zip = new ByteArrayOutputStream();
         controller.bundle(8L,"published","source","artifact").getBody().writeTo(zip);
         assertArrayEquals(new byte[]{2},zip.toByteArray());
         controller.publishScan(8L,new DocumentExtractionController.ScanPublication("source","artifact"));
-        verify(files).markdownOf(8L,"candidate","source","artifact");
+        verify(files).markdownOf(8L,"candidate","source","artifact",false);
+        verify(files).markdownOf(8L,"candidate","source","artifact",true);
         verify(files).markdownBytes(8L,"candidate","source","artifact");
         verify(files).streamMarkdownBundle(8L,"published","source","artifact");
         verify(files).publishScan(8L,"source","artifact");

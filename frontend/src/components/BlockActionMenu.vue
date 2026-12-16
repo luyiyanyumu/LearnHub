@@ -17,7 +17,7 @@ const submenu = ref('')
 const grip = ref(null)
 const menu = ref(null)
 const clipboardBusy = ref(false)
-const box = reactive({ top: 0, left: 0, width: 0, height: 0 })
+const box = reactive({ top: 0, left: 0, width: 0, height: 0, inCallout: false })
 const position = reactive({ left: 0, top: 0, flip: false, maxHeight: 600 })
 let leaveTimer = 0
 let clipboardTarget = null
@@ -48,7 +48,11 @@ function locate(item) {
   if (!item?.dom || !props.host) return
   const rect = item.dom.getBoundingClientRect()
   const host = props.host.getBoundingClientRect()
-  Object.assign(box, { top: rect.top - host.top, left: rect.left - host.left, width: rect.width, height: rect.height })
+  // A paragraph inside a callout already has an icon and rule in its own
+  // margin. Anchor the grip outside them, without tinting the paragraph.
+  const callout = item.dom.closest('.md-callout')
+  const left = callout ? callout.getBoundingClientRect().left : rect.left
+  Object.assign(box, { top: rect.top - host.top, left: left - host.left, width: rect.width, height: rect.height, inCallout: !!callout })
 }
 function refreshLocation() {
   locationFrame = 0
@@ -261,7 +265,7 @@ defineExpose({ hover, leave, close })
 
 <template>
   <template v-if="active">
-    <div class="block-action-highlight" :style="{ top: `${box.top}px`, left: `${box.left}px`, width: `${box.width}px`, height: `${box.height}px` }" />
+    <div v-if="!box.inCallout" class="block-action-highlight" :style="{ top: `${box.top}px`, left: `${box.left}px`, width: `${box.width}px`, height: `${box.height}px` }" />
     <button ref="grip" class="block-action-grip" type="button" aria-label="段落操作" title="段落操作" aria-haspopup="menu" :aria-expanded="open"
       :style="{ top: `${box.top}px`, left: `${Math.max(0, box.left - 36)}px` }" @mousedown.prevent @click.stop="toggle" @keydown.esc="close" @keydown.down.prevent="toggle">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle v-for="(point, i) in [[9,5],[15,5],[9,12],[15,12],[9,19],[15,19]]" :key="i" :cx="point[0]" :cy="point[1]" r="1.6" /></svg>

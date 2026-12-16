@@ -30,7 +30,7 @@ const NOTE_EDIT_SCHEMA = JSON.parse(await readFile(new URL('../backend/src/main/
 
 const BASE = (process.env.LEARNHUB_BASE_URL || 'http://localhost:18080').replace(/\/+$/, '')
 const TIMEOUT_MS = Number(process.env.LEARNHUB_TIMEOUT_MS || 15000)
-/** 上传：后端 50MB 上限 + 抽取正文要时间，给的余量更宽 */
+/** 大文件上传使用单独的超时预算。 */
 const UPLOAD_TIMEOUT_MS = Number(process.env.LEARNHUB_UPLOAD_TIMEOUT_MS || 180000)
 /** 下载远端论文 PDF：只用来入库，所以跟上传同一档超时 */
 const DOWNLOAD_TIMEOUT_MS = Number(process.env.LEARNHUB_DOWNLOAD_TIMEOUT_MS || 180000)
@@ -107,7 +107,7 @@ function briefFile(f) {
   }
 }
 
-/** 上传字节流到资料库：走后端 multipart 接口，落盘后后端会立刻抽正文 */
+/** 通过后端 multipart 接口保存原文件和资料记录。 */
 async function uploadBytes(bytes, filename, categoryId) {
   const fd = new FormData()
   // Buffer 是合法 BlobPart；带上文件名后端才认得出扩展名（决定怎么抽正文）
@@ -182,15 +182,16 @@ function filenameFrom(url, contentType, given) {
     `这份文件的类型后端抽不出正文（文件名 "${name}"，Content-Type "${contentType || '未知'}"），` +
       `入库后会是一条检索不到的空壳，所以拒收。` +
       `如果它确实是论文全文，请传一个带扩展名的 filename（如 "paper.pdf"）；` +
-      `如果只是网页/压缩包，先换成全文文件，或用 upload_file 从本机路径自行入库（那时会明确标 unsupported）。`,
+      `如果只是网页或压缩包，请换成全文文件，也可以下载到本机后用 upload_file 保存原件。`,
   )
 }
 
-/** 抽不出正文时给模型一句明确提示（别让"入库成功"被误读成"能检索了"） */
+/** 说明当前正文状态。 */
 function extractionNotice(uploaded) {
   const status = uploaded?.textStatus
   if (status === 'ok') return null
   const why = {
+    not_processed: '待清洗，请在资料库手动启动「数据清洗」',
     empty: '文件里没有可提取的文字（扫描版 PDF / 纯图片）',
     unsupported: '这个格式不支持抽正文（图片、压缩包等）',
     skipped: '文件太大，后端跳过了抽取',
@@ -312,7 +313,7 @@ const tools = {
     return r
   },
 
-  // ---------- 读：资料库（上传的 PDF/Office/文本，正文由后端抽好） ----------
+  // ---------- 读：资料库里的文件与已清洗正文 ----------
 
   async list_files({ kw, categoryId } = {}) {
     const list = await api('GET', '/api/files', { query: { kw, categoryId } })
@@ -324,7 +325,7 @@ const tools = {
    *
    * 为什么必须分页：抽出来的正文常见十几万字，一次全给等于把上下文烧光。
    * 默认给 2000 字 + 总长度 + hasMore，模型按需翻页（offset）。
-   * `textStatus` 一并返回：empty/unsupported/failed 时要能解释"为什么没正文"。
+   * 同时返回 `textStatus`，用于区分待清洗和抽取结果。
    */
   async get_file_text({ id, offset = 0, maxChars = 2000 }) {
     const d = await api('GET', `/api/files/${id}/text`)
@@ -351,8 +352,7 @@ const tools = {
   /**
    * 把一个**本机文件**加入资料库。
    *
-   * 后端会立刻抽正文（PDF 走 PDFBox），所以返回的 textStatus/textChars 就是"能不能被检索"的答案；
-   * 抽不出（扫描件/图片/压缩包）也会如实返回状态，而不是静默入库一个空壳。
+   * 保存后返回 `textStatus` 和 `textChars`，正文可在资料库手动清洗。
    */
   async upload_file({ path, categoryId }) {
     if (!path) throw new Error('缺少 path（本机文件的绝对路径或相对当前工作目录的路径）')
@@ -724,7 +724,7 @@ const TOOL_DEFS = [
     name: 'get_file_text',
     description:
       '取某份资料抽出来的正文片段（默认前 2000 字，可用 offset 翻页）。' +
-      'PDF 等文档上传后由后端自动抽正文，这份文本同时用于知识库检索。',
+      '资料完成数据清洗后，已收录的正文也可用于知识库检索。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -740,7 +740,7 @@ const TOOL_DEFS = [
   {
     name: 'upload_file',
     description:
-      '把一个本机文件加入资料库（后端会立刻抽正文，随后可被知识库检索）。' +
+      '把一个本机文件加入资料库。上传后显示待清洗，可在资料库手动启动数据清洗。' +
       '适合：终端里已经下载好的论文 PDF。',
     inputSchema: {
       type: 'object',
@@ -756,7 +756,7 @@ const TOOL_DEFS = [
   {
     name: 'upload_file_from_url',
     description:
-      '从 URL 下载一份**全文文件**（如 arXiv/出版商/机构的 PDF 直链）并直接加入资料库。"找到论文→入库"用这个。' +
+      '从 URL 下载一份**全文文件**（如 arXiv/出版商/机构的 PDF 直链）并保存到资料库。上传后可在资料库手动启动数据清洗。' +
       '只接受 http/https、≤50MB；返回网页（text/html）会被拒收（那说明给的是落地页不是全文）。' +
       '地址必须来自用户给出或检索到的公开全文，不得用于绕过付费墙。',
     inputSchema: {
@@ -801,8 +801,8 @@ async function handle(msg) {
         capabilities: { tools: {} },
         serverInfo: { name: 'learn-hub', version: '1.0.0' },
         instructions:
-          '这个服务连接的是本地 learn-hub 知识库（Markdown 笔记 + 速查卡 + 分类/标签）与资料库（上传的文档，' +
-          'PDF 会被自动抽成正文并参与检索）。不确定有什么内容时先调 stats / search_all / list_files。' +
+          '这个服务连接本地 learn-hub 知识库（Markdown 笔记、速查卡、分类和标签）与资料库。' +
+          '资料上传后等待手动清洗，已收录的正文可参与检索。不确定有什么内容时先调 stats / search_all / list_files。' +
           '找到论文想留档时用 upload_file_from_url 直接入库（只传公开全文直链，别传落地页）。',
       })
       return

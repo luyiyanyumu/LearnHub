@@ -69,6 +69,17 @@ test('ordinary single-line tables still use Markdown pipe syntax', () => withDoc
   assert.ok(after.eq(parse(original, document)))
 }))
 
+test('default Tiptap column sizing yields Markdown, while custom dimensions still round-trip as HTML', () => withDocument(document => {
+  const html = table('<tr><td><p>A|B</p></td><td><p>第二列</p></td></tr><tr><td><p></p></td><td><p></p></td></tr>')
+    .replace('<table>', '<table style="min-width: 50px;"><colgroup><col style="min-width: 25px;"><col style="min-width: 25px;"></colgroup>')
+  const markdown = previewHtmlToMd(html)
+  assert.match(markdown, /^\| 标题 \| 说明 \|/)
+  assert.ok(parse(shellMd.render(markdown), document).eq(parse(html, document)))
+  for (const resized of [html.replace('min-width: 25px', 'width: 140px'), html.replace('<tr>', '<tr style="height: 50px">')]) {
+    assert.match(previewHtmlToMd(resized), /^<table[ >]/)
+  }
+}))
+
 test('raw HTML table formulas become atomic editor nodes and survive repeated save and reopen cycles', () => withDocument(document => {
   const source = String.raw`<table><colgroup><col style="width: 240px"><col style="width: 320px"><col style="width: 400px"></colgroup><tbody>
 <tr><th colspan="3"><p><strong>合成注意力形状</strong><br>按行检查</p></th></tr>

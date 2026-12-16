@@ -17,6 +17,9 @@ WORKDIR /app
 # 用 npm ci：锁文件在库里（frontend/package-lock.json），依赖版本可复现
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
+# Cache the pinned voice packs independently of changes to the UI.
+COPY frontend/scripts/readerVoices.mjs ./scripts/
+RUN node scripts/readerVoices.mjs
 COPY frontend/ ./
 RUN npm run build
 

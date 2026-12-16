@@ -16,6 +16,7 @@ import TurndownService from 'turndown'
 import { gfm } from 'turndown-plugin-gfm'
 import { hasExplicitSize } from './tableResize.js'
 import { isBlockId, parseBlockIndent } from './blockMeta.js'
+import { calloutOpener } from './callout.js'
 
 function hasBlockMetadata(node) {
   return /^(P|H[1-6])$/.test(node.nodeName) && (
@@ -84,6 +85,18 @@ function restoreMermaidNodes(box) {
 
 let service = null
 
+function isCallout(node) {
+  return node.nodeType === 1 && node.classList?.contains('md-callout')
+}
+
+function calloutMarkdown(content, node) {
+  const cls = Array.from(node.classList || []).find(c => c.startsWith('md-callout-'))
+  // Only explicit titles belong in Markdown. aria-label also includes
+  // localized fallback names for old untitled blocks.
+  const opener = calloutOpener(cls?.slice('md-callout-'.length), node.getAttribute('data-callout-title'))
+  return '\n\n' + opener + '\n' + content.trim() + '\n:::\n\n'
+}
+
 function getService() {
   if (service) return service
   const t = new TurndownService({
@@ -99,9 +112,11 @@ function getService() {
     // turndown 实际写入的是 `options.br + '\n'`，所以这里给两个空格 → "  \n"（硬换行），
     // 再由下方统一去掉行尾空格变成 "\n"；因为 breaks:true，单个 \n 依然渲染成 <br>，往返一致。
     br: '  ',
-    blankReplacement: (_content, node) => hasBlockMetadata(node)
-      ? `\n\n${metadataBlockHtml(node)}\n\n`
-      : node.isBlock ? '\n\n' : '',
+    blankReplacement: (_content, node) => {
+      if (isCallout(node)) return calloutMarkdown('', node)
+      if (hasBlockMetadata(node)) return `\n\n${metadataBlockHtml(node)}\n\n`
+      return node.isBlock ? '\n\n' : ''
+    },
   })
 
   t.use(gfm)
@@ -130,6 +145,14 @@ function getService() {
     replacement: (content) => content,
   })
 
+  // Turndown treats an empty <p> as two line breaks, bypassing the rule
+  // above. A new, unfilled table must still round-trip as exactly N×M cells.
+  t.addRule('pipeTableCell', {
+    filter: ['th', 'td'],
+    replacement: (content, node) => (node.previousElementSibling ? ' ' : '| ')
+      + content.trim().replaceAll('|', '\\|') + ' |',
+  })
+
   // gfm 插件把 <s> 转成单波浪线 ~x~，但 markdown-it 只认 ~~x~~，这里覆盖成正确的双波浪线
   t.addRule('strikethroughGfm', {
     filter: ['del', 's', 'strike'],
@@ -143,7 +166,9 @@ function getService() {
       const code = node.firstChild
       const cls = code.getAttribute('class') || ''
       const lang = (cls.match(/language-([\w+#.-]+)/) || [null, code.getAttribute('language') || ''])[1] || ''
-      const text = code.textContent.replace(/\n+$/, '')
+      // Markdown-it adds one final newline before the closing fence. Any
+      // additional empty lines belong to the code and must survive a reload.
+      const text = code.textContent.replace(/\n$/, '')
       // 围栏必须比「内容里最长的一串反引号」还长：代码示例本身含 ``` 时，
       // 固定写三个反引号会让围栏提前闭合，反推出的 Markdown 结构就坏了
       const longest = (text.match(/`{3,}/g) || []).reduce((n, s) => Math.max(n, s.length), 0)
@@ -152,15 +177,7 @@ function getService() {
     },
   })
 
-  // 提示块：<div class="md-callout md-callout-success"> → :::success
-  t.addRule('calloutBlock', {
-    filter: (node) => node.nodeType === 1 && node.classList?.contains('md-callout'),
-    replacement: (content, node) => {
-      const cls = [...(node.classList || [])].find((c) => c.startsWith('md-callout-'))
-      const name = cls ? cls.slice('md-callout-'.length) : 'tip'
-      return `\n\n:::${name}\n${content.trim()}\n:::\n\n`
-    },
-  })
+  t.addRule('calloutBlock', { filter: isCallout, replacement: calloutMarkdown })
 
   // 折叠块：保留 <details>/<summary> 结构，内部内容照常转 Markdown
   t.addRule('detailsBlock', {
@@ -200,6 +217,22 @@ function getService() {
 function normalize(html) {
   const box = document.createElement('div')
   box.innerHTML = String(html || '')
+
+  // TableKit emits a min-width and colgroup even for untouched columns.
+  // A leading colgroup prevents GFM from recognising the first header row.
+  // Discard only that generated sizing, never a user-resized column or row.
+  box.querySelectorAll('table[style]').forEach(table => {
+    const group = table.firstElementChild
+    if (group?.nodeName !== 'COLGROUP' || !group.children.length || group.attributes.length) return
+    const cols = Array.from(group.children)
+    const width = /^min-width:\s*(\d+)px;?$/i.exec(table.getAttribute('style').trim())
+    if (!width || Number(width[1]) !== cols.length * 25) return
+    if (cols.every(col => col.nodeName === 'COL' && col.attributes.length === 1
+        && /^min-width:\s*25px;?$/i.test(col.getAttribute('style') || ''))) {
+      group.remove()
+      table.removeAttribute('style')
+    }
+  })
 
   // MdPreview SVG/actions and offline export frames are views, not note content.
   restoreMermaidNodes(box)

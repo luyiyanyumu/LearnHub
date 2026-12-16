@@ -13,6 +13,7 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -51,6 +52,7 @@ public class DocumentExtractionStore {
     private record CachedPendingSummary(BasicFileAttributes attributes, Map<String,Object> summary) { }
     private static final long CACHE_REPORT_BYTES = 48L * 1024 * 1024;
     private static final int CACHE_REPORT_COUNT = 8;
+    private static final long MAX_ASSET_BYTES = 8L * 1024 * 1024;
     private record FileStamp(long size, FileTime modified, FileTime changed, Object fileKey, String digest) { }
     private static final class CachedArtifact {
         final Path source;
@@ -118,10 +120,15 @@ public class DocumentExtractionStore {
     }
 
     private static FileStamp stamp(Path path) throws IOException {
+        return stamp(path, Long.MAX_VALUE);
+    }
+
+    private static FileStamp stamp(Path path, long maxBytes, LinkOption... options) throws IOException {
         if (path.getFileSystem().supportedFileAttributeViews().contains("unix")) {
             try {
-                var attributes = Files.readAttributes(path, "unix:size,lastModifiedTime,ctime,fileKey,isRegularFile");
-                if (!Boolean.TRUE.equals(attributes.get("isRegularFile"))) throw new IOException("抽取文件不可用");
+                var attributes = Files.readAttributes(path, "unix:size,lastModifiedTime,ctime,fileKey,isRegularFile", options);
+                if (!Boolean.TRUE.equals(attributes.get("isRegularFile")) || (long) attributes.get("size") > maxBytes)
+                    throw new IOException("抽取文件不可用");
                 if (attributes.get("ctime") instanceof FileTime changed && attributes.get("fileKey") != null)
                     return new FileStamp((long) attributes.get("size"), (FileTime) attributes.get("lastModifiedTime"),
                             changed, attributes.get("fileKey"), null);
@@ -129,8 +136,8 @@ public class DocumentExtractionStore {
                 // File providers may expose basic attributes without the Unix change time.
             }
         }
-        var attributes = Files.readAttributes(path, BasicFileAttributes.class);
-        if (!attributes.isRegularFile()) throw new IOException("抽取文件不可用");
+        var attributes = Files.readAttributes(path, BasicFileAttributes.class, options);
+        if (!attributes.isRegularFile() || attributes.size() > maxBytes) throw new IOException("抽取文件不可用");
         // Without a change time, a same-size overwrite could restore mtime and evade a stat-only check.
         return new FileStamp(attributes.size(), attributes.lastModifiedTime(), null, attributes.fileKey(), sha256(path));
     }
@@ -649,17 +656,21 @@ public class DocumentExtractionStore {
 
     private Asset checkedAsset(Long id,Path source,String hash) throws IOException {
         Path directory=target(source,id).getParent().resolve("assets"), asset=directory.resolve(hash+".png");
-        if (Files.isSymbolicLink(directory) || Files.isSymbolicLink(asset) || !Files.isRegularFile(asset)
-                || Files.size(asset)>8L*1024*1024)
-            throw new IOException("原图资产缺失或损坏");
-        var assetStamp = stamp(asset);
+        if (Files.isSymbolicLink(directory)) throw new IOException("原图资产缺失或损坏");
+        var assetStamp = assetStamp(asset);
         var verified = verifiedAssets.get(asset);
         if (verified != null && verified.stamp().equals(assetStamp)) return verified.asset();
-        if (!hash(asset, assetStamp).equals(hash) || !assetStamp.equals(stamp(asset)))
+        if (!hash(asset, assetStamp).equals(hash) || !assetStamp.equals(assetStamp(asset)))
             throw new IOException("原图资产缺失或损坏");
         var result = new Asset("assets/"+hash+".png",hash,assetStamp.size(),"image/png");
         verifiedAssets.put(asset, new VerifiedAsset(assetStamp, result));
         return result;
+    }
+
+    private static FileStamp assetStamp(Path asset) throws IOException {
+        // One no-follow stat checks type, size and revision for each illustration in a large book.
+        try { return stamp(asset, MAX_ASSET_BYTES, LinkOption.NOFOLLOW_LINKS); }
+        catch (IOException invalid) { throw new IOException("原图资产缺失或损坏", invalid); }
     }
 
     public byte[] asset(Long id, Path source, DocumentIngestionService.Extraction extraction, String hash) throws IOException {

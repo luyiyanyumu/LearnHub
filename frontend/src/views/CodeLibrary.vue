@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowLeft, Folder, FolderOpened, Plus, Search, Upload } from '@element-plus/icons-vue'
 import request, { codeApi } from '../api'
 import { codeEvidenceWindow, codeSearchStatus, codeSearchStepLabel, createCodeRequestGate, createCodeSearchLoader } from '../utils/codeAgenticSearch.js'
 
@@ -24,6 +25,8 @@ const keyword = ref('')
 const langFilter = ref('')
 const rows = ref([])
 const repos = ref([])
+const reposLoading = ref(true)
+const reposError = ref('')
 const stats = ref({ snippets: 0, repos: 0, symbols: 0, langs: [] })
 const loading = ref(false)
 const searchError = ref('')
@@ -34,6 +37,8 @@ const detail = ref(null)
 const detailLoading = ref(false)
 const detailError = ref('')
 const detailEvidence = ref(null)
+const detailPanel = ref(null)
+let detailOpener = null
 const evidenceAnchor = ref(null)
 const detailGate = createCodeRequestGate()
 const formGate = createCodeRequestGate()
@@ -50,14 +55,14 @@ const LANGS = ['java', 'python', 'js', 'ts', 'vue', 'go', 'sql', 'shell', 'yaml'
 const LIST_LIMIT = 500
 
 const modeHint = computed(() => ({
-  agentic: '用自然语言描述要找的实现；模型会多轮检索并阅读原文，可能需要一些时间。空输入可直接浏览片段。',
-  symbol: '按符号名精确/前缀匹配，命中给出所在行 —— 问"在哪定义"用这个',
-  keyword: '按标题 / 说明 / 标识符 / 正文模糊匹配 —— 问"我写过什么"用这个',
-  all: '先按符号找，再按关键词补',
+  agentic: '用自然语言描述实现，模型会多轮检索并阅读原文。留空可浏览全部片段。',
+  symbol: '输入完整符号名或前缀，定位到定义所在行。',
+  keyword: '在标题、说明、标识符和代码正文中查找关键词。',
+  all: '优先查找符号，再补充关键词匹配结果。',
 }[mode.value] || ''))
 const inputHint = computed(() => mode.value === 'agentic'
-  ? (view.value === 'projects' || searching.value ? '描述要找的实现，如：哪些代码会在失败后重试？（回车检索）' : `在「${pageTitle.value}」中描述要找的实现（回车检索）`)
-  : (view.value === 'projects' || searching.value ? '全库检索：符号名或关键词（回车）' : `在「${pageTitle.value}」内检索：符号名或关键词（回车）`))
+  ? (view.value === 'projects' || searching.value ? '哪些代码会在失败后重试？' : `在「${pageTitle.value}」中描述要找的实现`)
+  : (view.value === 'projects' || searching.value ? '在全库中查找符号名或关键词' : `在「${pageTitle.value}」中查找符号名或关键词`))
 const agenticStatus = computed(() => codeSearchStatus(agentic.value?.status))
 const detailCode = computed(() => codeEvidenceWindow(detail.value?.code, detailEvidence.value))
 
@@ -73,12 +78,15 @@ const searchLoader = createCodeSearchLoader({
   },
 })
 
-function closeDetail() {
+function closeDetail(restoreFocus = false) {
+  const opener = detailOpener
+  detailOpener = null
   detailGate.invalidate()
   detail.value = null
   detailLoading.value = false
   detailError.value = ''
   detailEvidence.value = null
+  if (restoreFocus && opener) nextTick(() => opener.focus())
 }
 
 watch([keyword, mode, langFilter, currentRepo, view], () => {
@@ -103,6 +111,8 @@ const pageTitle = computed(() => {
 async function loadAll() {
   const pending = metadataGate.begin()
   if (!pending) return
+  reposLoading.value = true
+  reposError.value = ''
   try {
     const config = { signal: pending.signal, silentError: true }
     const [s, r] = await Promise.all([request.get('/code/stats', config), request.get('/code/repos', config)])
@@ -110,7 +120,12 @@ async function loadAll() {
     stats.value = s || { snippets: 0, repos: 0, symbols: 0, langs: [] }
     repos.value = r || []
   } catch (e) {
-    if (pending.isCurrent()) ElMessage.error(e?.message || '项目列表加载失败')
+    if (pending.isCurrent()) {
+      reposError.value = e?.message || '项目列表加载失败'
+      if (view.value !== 'projects') ElMessage.error(reposError.value)
+    }
+  } finally {
+    if (pending.isCurrent()) reposLoading.value = false
   }
 }
 
@@ -155,13 +170,23 @@ function resetFilters() {
   runSearch()
 }
 
-async function openDetail(row, evidence = row.evidence?.[0]) {
+async function openDetail(row, event, evidence = row.evidence?.[0]) {
   const pending = detailGate.begin()
   if (!pending) return
+  const target = event.currentTarget
+  detailOpener = target.matches('button') ? target : target.querySelector('.card-title')
   detailLoading.value = true
   detailError.value = ''
   detailEvidence.value = evidence || (row.hitLine ? { startLine: row.hitLine, endLine: row.hitLine } : null)
   detail.value = row
+  nextTick(() => {
+    // 窄屏时详情排在结果列表后，直接定位到打开的片段。
+    const panel = detailPanel.value
+    if (!pending.isCurrent() || !panel) return
+    panel.scrollTop = 0
+    if (event.detail === 0) panel.focus({ preventScroll: true })
+    if (panel.getBoundingClientRect().top >= window.innerHeight - 80) panel.scrollIntoView({ block: 'start' })
+  })
   try {
     const full = await request.get(`/code/snippets/${row.id}`, { signal: pending.signal, silentError: true })
     if (!pending.isCurrent()) return
@@ -173,12 +198,6 @@ async function openDetail(row, evidence = row.evidence?.[0]) {
   } finally {
     if (pending.isCurrent()) detailLoading.value = false
   }
-}
-
-function onCardKey(event, open) {
-  if (event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return
-  event.preventDefault()
-  open()
 }
 
 function openForm(row) {
@@ -461,118 +480,112 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page code-page">
-    <div class="head">
+    <header class="head">
       <div>
         <h2 class="page-h2">{{ pageTitle }}</h2>
         <p class="head-sub">
-          <template v-if="view === 'projects'">
-            代码片段按项目分组存放（点项目进去看）。与知识库分开：代码混进知识检索会把笔记挤下去。
-            共 <b>{{ stats.snippets }}</b> 段 / <b>{{ stats.symbols }}</b> 个符号 / <b>{{ stats.repos }}</b> 个项目
+          <template v-if="view === 'projects' && reposLoading">正在读取项目…</template>
+          <template v-else-if="view === 'projects' && reposError">项目信息暂时无法更新</template>
+          <template v-else-if="view === 'projects'">
+            <b>{{ stats.repos }}</b> 个项目 · <b>{{ stats.snippets }}</b> 段代码 · <b>{{ stats.symbols }}</b> 个符号
           </template>
           <template v-else>
             <template v-if="searching">
               全库检索结果（不限项目）
             </template>
             <template v-else-if="currentRepo">
+              <span>{{ rows.length }} 段代码</span>
               <a v-if="currentRepo.url" :href="currentRepo.url" target="_blank" rel="noreferrer" class="repo-link">仓库</a>
               <a v-if="currentRepo.demoUrl" :href="currentRepo.demoUrl" target="_blank" rel="noreferrer" class="repo-link">演示</a>
               <span v-if="currentRepo.license" class="hint"> · {{ currentRepo.license }}</span>
-              <span class="hint"> · {{ rows.length }} 段</span>
             </template>
           </template>
         </p>
       </div>
       <div class="head-actions">
-        <el-button :loading="importing" @click="pickFolder">上传文件夹</el-button>
-        <el-button type="primary" @click="openForm(null)">＋ 新增片段</el-button>
+        <el-button :icon="Upload" :loading="importing" @click="pickFolder">上传文件夹</el-button>
+        <el-button type="primary" :icon="Plus" @click="openForm(null)">新增片段</el-button>
         <input ref="folderInput" type="file" webkitdirectory multiple class="folder-input" @change="onFolderPicked" />
       </div>
-    </div>
+    </header>
 
-    <p v-if="importing" class="hint importing">{{ importProgress }}</p>
+    <p v-if="importing" class="hint importing" role="status">{{ importProgress }}</p>
+
+    <nav v-if="view !== 'projects'" class="crumb" aria-label="项目导航">
+      <el-button text :icon="ArrowLeft" @click="backToProjects">返回项目</el-button>
+      <span class="crumb-path" aria-current="page">{{ pageTitle }}</span>
+      <span class="spacer" />
+      <span v-if="rows.length >= LIST_LIMIT" class="hint">仅显示前 {{ LIST_LIMIT }} 段，可用检索缩小范围</span>
+    </nav>
+
+    <section class="search-panel" role="search" :aria-label="currentRepo ? '项目内检索' : '全库检索'">
+      <div class="search-bar">
+        <el-input v-model="keyword" :prefix-icon="Search" :placeholder="inputHint" clearable aria-label="代码检索问题或关键词"
+                  class="search-input" @keydown.enter="runSearch" />
+        <el-select v-model="langFilter" placeholder="全部语言" clearable aria-label="按语言过滤">
+          <el-option v-for="l in LANGS" :key="l" :label="l" :value="l" />
+        </el-select>
+        <el-button type="primary" :loading="loading" @click="runSearch">检索</el-button>
+        <el-button v-if="view !== 'projects'" @click="resetFilters">重置</el-button>
+      </div>
+      <div class="search-options">
+        <el-radio-group v-model="mode" aria-label="代码检索方式">
+          <el-radio-button value="agentic">智能检索</el-radio-button>
+          <el-radio-button value="all">全部</el-radio-button>
+          <el-radio-button value="symbol">符号</el-radio-button>
+          <el-radio-button value="keyword">关键词</el-radio-button>
+        </el-radio-group>
+        <p class="hint mode-hint">{{ modeHint }}</p>
+      </div>
+    </section>
 
     <!-- ============ 项目层：项目直接铺在页面上 ============ -->
     <template v-if="view === 'projects'">
       <div class="section-head">
-        <span class="section-title">项目</span>
-        <span class="hint">文件夹导入会自动建项目；项目里可以挂仓库与演示站链接</span>
-        <el-button text @click="openRepoForm(null)">＋ 新建项目</el-button>
+        <h3 class="section-title">项目列表</h3>
+        <el-button :icon="Plus" text type="primary" @click="openRepoForm(null)">新建项目</el-button>
       </div>
-      <div class="repo-grid">
-        <div v-for="r in repos" :key="r.id" class="repo-card" role="button" tabindex="0"
-             :aria-label="`打开项目 ${r.name}`" @click="enterRepo(r)" @keydown="onCardKey($event, () => enterRepo(r))">
+      <el-alert v-if="reposError" type="error" :title="reposError" :closable="false" show-icon>
+        <el-button size="small" @click="loadAll">重试</el-button>
+      </el-alert>
+      <div v-loading="reposLoading" class="repo-grid" :aria-busy="reposLoading">
+        <article v-for="r in repos" :key="r.id" class="repo-card" @click="enterRepo(r)">
           <div class="repo-card-top">
-            <span class="repo-card-name">{{ r.name }}</span>
+            <el-icon class="folder-icon" aria-hidden="true"><Folder /></el-icon>
+            <button type="button" class="repo-card-name" :aria-label="`打开项目 ${r.name}`" @click.stop="enterRepo(r)">{{ r.name }}</button>
             <span class="tag">{{ r.snippets }} 段</span>
-            <span v-if="r.license" class="tag">{{ r.license }}</span>
           </div>
-          <p class="repo-card-note">{{ r.note || '（无说明）' }}</p>
+          <p class="repo-card-note">{{ r.note || '暂无说明' }}</p>
           <div class="repo-card-foot">
+            <span v-if="r.license" class="tag">{{ r.license }}</span>
             <a v-if="r.url" :href="r.url" target="_blank" rel="noreferrer" class="repo-link" @click.stop>仓库</a>
             <a v-if="r.demoUrl" :href="r.demoUrl" target="_blank" rel="noreferrer" class="repo-link" @click.stop>演示</a>
             <span class="spacer" />
             <el-button size="small" text @click.stop="openRepoForm(r)">编辑</el-button>
             <el-button size="small" text @click.stop="removeRepo(r)">删除</el-button>
           </div>
-        </div>
+        </article>
         <!-- 未归类：不属于任何项目的片段 -->
-        <div v-if="orphanCount" class="repo-card" role="button" tabindex="0" aria-label="打开未归类片段"
-             @click="enterRepo({ id: null, name: '未归类' })" @keydown="onCardKey($event, () => enterRepo({ id: null, name: '未归类' }))">
-          <div class="repo-card-top">
+        <button v-if="orphanCount" class="repo-card unassigned" type="button" aria-label="打开未归类片段"
+                @click="enterRepo({ id: null, name: '未归类' })">
+          <span class="repo-card-top">
+            <el-icon class="folder-icon" aria-hidden="true"><FolderOpened /></el-icon>
             <span class="repo-card-name">未归类</span>
             <span class="tag">{{ orphanCount }} 段</span>
-          </div>
-          <p class="repo-card-note">没有挂到项目上的片段</p>
+          </span>
+          <span class="repo-card-note">尚未加入项目的代码片段</span>
+        </button>
+        <div v-if="!reposLoading && !reposError && !repos.length && !orphanCount" class="empty-card">
+          <el-icon class="folder-icon" aria-hidden="true"><FolderOpened /></el-icon>
+          <strong>还没有项目</strong>
+          <p>上传代码文件夹会自动创建项目，也可以先手动添加代码片段。</p>
+          <el-button :icon="Upload" :loading="importing" @click="pickFolder">上传文件夹</el-button>
         </div>
-        <p v-if="!repos.length && !orphanCount" class="hint empty-card">
-          还没有项目 —— 点右上「上传文件夹」导入一个代码目录，或在下面「＋ 新增片段」手动加
-        </p>
       </div>
-
-      <!-- 项目层的全库检索 -->
-      <div class="search-bar">
-        <el-input v-model="keyword" :placeholder="inputHint" clearable aria-label="代码检索问题或关键词"
-                  class="search-input" @keydown.enter="runSearch" />
-        <el-radio-group v-model="mode" aria-label="代码检索方式">
-          <el-radio-button value="agentic">智能检索</el-radio-button>
-          <el-radio-button value="all">全部</el-radio-button>
-          <el-radio-button value="symbol">符号</el-radio-button>
-          <el-radio-button value="keyword">关键词</el-radio-button>
-        </el-radio-group>
-        <el-select v-model="langFilter" placeholder="语言" clearable aria-label="按语言过滤">
-          <el-option v-for="l in LANGS" :key="l" :label="l" :value="l" />
-        </el-select>
-        <el-button type="primary" :loading="loading" @click="runSearch">检索</el-button>
-      </div>
-      <p class="hint mode-hint">{{ modeHint }}</p>
     </template>
 
     <!-- ============ 片段层：某个项目内 / 搜索结果 ============ -->
     <template v-else>
-      <div class="crumb">
-        <el-button text @click="backToProjects">← 返回项目</el-button>
-        <span class="crumb-path">{{ pageTitle }}</span>
-        <span class="spacer" />
-        <span v-if="rows.length >= LIST_LIMIT" class="hint">仅显示前 {{ LIST_LIMIT }} 段，可用检索缩小范围</span>
-      </div>
-
-      <div class="search-bar">
-        <el-input v-model="keyword" :placeholder="inputHint" aria-label="代码检索问题或关键词"
-                  clearable class="search-input" @keydown.enter="runSearch" />
-        <el-radio-group v-model="mode" aria-label="代码检索方式">
-          <el-radio-button value="agentic">智能检索</el-radio-button>
-          <el-radio-button value="all">全部</el-radio-button>
-          <el-radio-button value="symbol">符号</el-radio-button>
-          <el-radio-button value="keyword">关键词</el-radio-button>
-        </el-radio-group>
-        <el-select v-model="langFilter" placeholder="语言" clearable aria-label="按语言过滤">
-          <el-option v-for="l in LANGS" :key="l" :label="l" :value="l" />
-        </el-select>
-        <el-button type="primary" :loading="loading" @click="runSearch">检索</el-button>
-        <el-button @click="resetFilters">重置</el-button>
-      </div>
-      <p class="hint mode-hint">{{ modeHint }}</p>
-
       <p v-if="loading && mode === 'agentic' && keyword.trim()" class="hint" role="status">正在检索候选并阅读代码…</p>
       <el-alert v-if="searchError" :title="searchError" type="error" :closable="false" show-icon />
       <section v-if="agentic" class="agentic-summary" aria-label="智能检索归纳" aria-live="polite">
@@ -602,10 +615,9 @@ onBeforeUnmount(() => {
 
       <div class="code-body">
         <div v-loading="loading" class="result-list">
-          <div v-for="r in rows" :key="r.id" class="result-card" role="button" tabindex="0"
-               :aria-label="`打开代码原文：${r.title}`" @click="openDetail(r)" @keydown="onCardKey($event, () => openDetail(r))">
+          <article v-for="r in rows" :key="r.id" class="result-card" :class="{ selected: detail?.id === r.id }" @click="openDetail(r, $event)">
             <div class="card-top">
-              <span class="card-title">{{ r.title }}</span>
+              <button type="button" class="card-title" :aria-label="`打开代码原文：${r.title}`" :aria-current="detail?.id === r.id ? 'true' : undefined" @click.stop="openDetail(r, $event)">{{ r.title }}</button>
               <span v-if="r.lang" class="tag lang">{{ r.lang }}</span>
               <span v-if="r.hitSymbol" class="tag hit" :title="'命中符号，定义在第 ' + r.hitLine + ' 行'">
                 {{ KIND_LABEL[r.hitKind] || r.hitKind }} {{ r.hitSymbol }} · L{{ r.hitLine }}
@@ -619,7 +631,7 @@ onBeforeUnmount(() => {
               <span class="hint">已读取的代码依据</span>
               <div v-for="(evidence, i) in r.evidence" :key="i" class="evidence-item">
                 <el-button class="code-source-link" size="small" text type="primary" :aria-label="`打开 ${r.title} 第 ${evidence.startLine} 至 ${evidence.endLine} 行`"
-                           @click.stop="openDetail(r, evidence)">L{{ evidence.startLine }}–{{ evidence.endLine }} · 打开原文</el-button>
+                           @click.stop="openDetail(r, $event, evidence)">L{{ evidence.startLine }}–{{ evidence.endLine }} · 打开原文</el-button>
                 <pre class="evidence-quote"><code>{{ evidence.quote }}</code></pre>
               </div>
             </div>
@@ -630,16 +642,17 @@ onBeforeUnmount(() => {
               <el-button size="small" text @click.stop="openForm(r)">编辑</el-button>
               <el-button size="small" text @click="removeSnippet(r, $event)">删除</el-button>
             </div>
-          </div>
+          </article>
           <p v-if="!rows.length && !loading && !searchError" class="hint empty">
-            {{ mode === 'agentic' && agentic ? '没有找到可核对的候选，请补充实现细节或改用关键词检索。' : '没有内容 —— 换个关键词；或点右上「上传文件夹」导入代码' }}
+            {{ mode === 'agentic' && agentic ? '没有找到可核对的候选，请补充实现细节或改用关键词检索。' : '没有匹配的代码片段，请调整检索条件或上传文件夹。' }}
           </p>
         </div>
 
-        <aside v-if="detail" v-loading="detailLoading" class="detail">
+        <aside v-if="detail" ref="detailPanel" v-loading="detailLoading" class="detail" tabindex="-1"
+               :aria-label="`代码片段详情：${detail.title}`" @keydown.esc.stop="closeDetail(true)">
           <div class="detail-head">
             <b>{{ detail.title }}</b>
-            <el-button size="small" text @click="closeDetail">收起</el-button>
+            <el-button size="small" text @click="closeDetail(true)">收起</el-button>
           </div>
           <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" show-icon />
           <p v-if="detail.explainText" class="detail-explain">{{ detail.explainText }}</p>
@@ -670,25 +683,25 @@ onBeforeUnmount(() => {
     <el-dialog :model-value="!!form" :title="form?.id ? '编辑代码片段' : '新增代码片段'" width="820px"
                top="6vh" destroy-on-close @close="form = null">
       <div v-if="form" class="form-grid">
-        <label class="fl">标题</label>
-        <el-input v-model="form.title" placeholder="这段代码干什么（如：按标题切块并在围栏内跳过）" />
-        <label class="fl">语言</label>
-        <el-select v-model="form.lang" style="width: 160px">
+        <label for="snippet-title" class="fl">标题</label>
+        <el-input id="snippet-title" v-model="form.title" placeholder="这段代码干什么（如：按标题切块并在围栏内跳过）" />
+        <label for="snippet-lang" class="fl">语言</label>
+        <el-select id="snippet-lang" v-model="form.lang" style="width: 160px">
           <el-option v-for="l in LANGS" :key="l" :label="l" :value="l" />
         </el-select>
-        <label class="fl">项目</label>
-        <el-select v-model="form.repoId" placeholder="（可不选）" clearable style="width: 260px">
+        <label for="snippet-repo-id" class="fl">项目</label>
+        <el-select id="snippet-repo-id" v-model="form.repoId" placeholder="（可不选）" clearable style="width: 260px">
           <el-option v-for="r in repos" :key="r.id" :label="r.name" :value="r.id" />
         </el-select>
-        <label class="fl">原文件</label>
-        <el-input v-model="form.filePath" placeholder="路径（用于定位，如 backend/.../TextChunker.java）" />
-        <label class="fl">出处链接</label>
-        <el-input v-model="form.sourceUrl" placeholder="仓库文件页 / 文档地址（可空）" />
-        <label class="fl">说明</label>
-        <el-input v-model="form.explainText" type="textarea" :rows="3"
-                  placeholder="为什么这么写 / 怎么用 / 踩过什么坑 —— 这段说明才是检索最有价值的部分" />
-        <label class="fl">代码</label>
-        <el-input v-model="form.code" type="textarea" :rows="14" class="code-input"
+        <label for="snippet-file-path" class="fl">原文件</label>
+        <el-input id="snippet-file-path" v-model="form.filePath" placeholder="如 backend/src/TextChunker.java" />
+        <label for="snippet-source-url" class="fl">出处链接</label>
+        <el-input id="snippet-source-url" v-model="form.sourceUrl" placeholder="仓库文件页 / 文档地址（可空）" />
+        <label for="snippet-explain-text" class="fl">说明</label>
+        <el-input id="snippet-explain-text" v-model="form.explainText" type="textarea" :rows="3"
+                  placeholder="记录设计思路、用法和注意事项，方便以后检索" />
+        <label for="snippet-code" class="fl">代码</label>
+        <el-input id="snippet-code" v-model="form.code" type="textarea" :rows="14" class="code-input"
                   placeholder="粘贴代码（保存时会自动抽取类/函数/方法名并建符号索引）" />
       </div>
       <template #footer>
@@ -701,16 +714,16 @@ onBeforeUnmount(() => {
     <el-dialog :model-value="!!repoForm" :title="repoForm?.id ? '编辑项目' : '新增项目'" width="620px"
                @close="repoForm = null">
       <div v-if="repoForm" class="form-grid">
-        <label class="fl">名称</label>
-        <el-input v-model="repoForm.name" placeholder="如 paper-x-implementation" />
-        <label class="fl">仓库地址</label>
-        <el-input v-model="repoForm.url" placeholder="https://github.com/..." />
-        <label class="fl">演示站</label>
-        <el-input v-model="repoForm.demoUrl" placeholder="https://... （JS 渲染的演示站抓不到内容，存链接即可）" />
-        <label class="fl">许可证</label>
-        <el-input v-model="repoForm.license" placeholder="引用别人的代码必须留痕，如 MIT / Apache-2.0" />
-        <label class="fl">说明</label>
-        <el-input v-model="repoForm.note" placeholder="一句话说明" />
+        <label for="repo-name" class="fl">名称</label>
+        <el-input id="repo-name" v-model="repoForm.name" placeholder="如 paper-x-implementation" />
+        <label for="repo-url" class="fl">仓库地址</label>
+        <el-input id="repo-url" v-model="repoForm.url" placeholder="https://github.com/..." />
+        <label for="repo-demo-url" class="fl">演示站</label>
+        <el-input id="repo-demo-url" v-model="repoForm.demoUrl" placeholder="https://…" />
+        <label for="repo-license" class="fl">许可证</label>
+        <el-input id="repo-license" v-model="repoForm.license" placeholder="如 MIT 或 Apache-2.0" />
+        <label for="repo-note" class="fl">说明</label>
+        <el-input id="repo-note" v-model="repoForm.note" placeholder="一句话说明" />
       </div>
       <template #footer>
         <el-button @click="repoForm = null">取消</el-button>
@@ -725,18 +738,15 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--space-md);
 }
-.head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.head > div:first-child { flex: 1 1 300px; min-width: 0; }
+.code-page .head { margin-bottom: 0; }
 .head .page-h2 { overflow-wrap: anywhere; }
-.head-sub { overflow-wrap: anywhere; }
+.head-sub { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.head-sub b { color: var(--app-text-1); font-weight: 600; }
+.head-sub .repo-link { margin-left: var(--space-sm); }
+.repo-link, .detail-links a { color: var(--app-brand-deep); text-underline-offset: 3px; }
+.hint { color: var(--app-text-3); font-size: var(--font-caption); line-height: 1.65; overflow-wrap: anywhere; }
 .head-actions {
   display: flex;
   flex-wrap: wrap;
@@ -758,29 +768,42 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-sm);
-  margin-bottom: 8px;
+  justify-content: space-between;
+  margin-bottom: -4px;
 }
 .section-title {
-  font-size: 13px;
-  font-weight: 600;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
   color: var(--app-text-1);
 }
 .repo-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
-  gap: 10px;
+  min-height: 140px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: var(--space-md);
 }
-.repo-card {
+.repo-card, .result-card, .detail, .search-panel, .empty-card {
   min-width: 0;
-  border: 1px solid var(--app-border-weak);
-  border-radius: var(--radius);
-  padding: 12px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-md);
   background: var(--app-card);
-  cursor: pointer;
-  transition: border-color var(--dur-fast) ease;
+  box-shadow: var(--shadow-sm);
 }
-.repo-card:hover {
-  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
+.repo-card, .result-card {
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+.repo-card:hover, .result-card:hover, .repo-card:focus-within, .result-card:focus-within {
+  border-color: color-mix(in srgb, var(--app-brand) 50%, var(--app-border));
+  box-shadow: var(--shadow-md);
+}
+.result-card.selected {
+  border-color: var(--app-brand);
+  box-shadow: inset 3px 0 var(--app-brand);
 }
 .repo-card-top {
   display: flex;
@@ -788,57 +811,90 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-wrap: wrap;
 }
-.repo-card-name {
-  font-size: 13.5px;
-  font-weight: 600;
+.folder-icon.el-icon {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  font-size: 20px;
+  color: var(--app-brand-deep);
+  background: var(--app-brand-soft);
+}
+.repo-card-name, .card-title {
+  display: block;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  text-align: left;
   color: var(--app-text-1);
 }
+.repo-card-name { flex: 1; align-content: center; }
+.repo-card-name:hover, .card-title:hover { color: var(--app-brand-deep); }
+.repo-card-name:focus-visible, .card-title:focus-visible { outline-color: var(--app-brand); }
+.repo-card.unassigned { text-align: left; font: inherit; border-style: dashed; }
+.unassigned .folder-icon { color: var(--app-text-2); background: var(--app-bg); }
 .repo-card-note {
-  margin: 6px 0 0;
-  font-size: 12px;
-  color: var(--app-text-3);
-  line-height: 1.6;
-  min-height: 19px;
+  margin: 12px 0 var(--space-md);
+  font-size: 13px;
+  color: var(--app-text-2);
+  line-height: 1.7;
 }
 .repo-card-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  margin-top: 8px;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--app-border-weak);
+  font-size: var(--font-caption);
 }
+.repo-card-foot .el-button, .card-foot .el-button {
+  margin: 0;
+  min-height: 28px;
+  padding-inline: 6px;
+  color: var(--app-text-2);
+}
+.repo-card-foot .el-button:last-child:hover, .card-foot .el-button:last-child:hover { color: var(--el-color-danger); }
 .empty-card {
   grid-column: 1 / -1;
-  padding: 14px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-sm);
+  padding-block: var(--space-2xl);
+  text-align: center;
 }
-.search-bar {
+.empty-card strong { font-size: 16px; }
+.empty-card p { margin: 0 0 var(--space-sm); line-height: 1.7; color: var(--app-text-2); }
+.search-panel { container: code-search / inline-size; }
+.search-bar, .search-options {
   display: flex;
   align-items: center;
   gap: var(--space-sm);
   flex-wrap: wrap;
 }
 .search-input {
-  --el-component-size: var(--control-h);
-  flex: 0 1 var(--control-search-w);
-  width: var(--control-search-w);
+  flex: 1 1 200px;
   min-width: 0;
 }
 .search-bar > * { max-width: 100%; }
-.head-actions > .el-button,
-.search-bar > .el-button,
 .search-bar > .el-select { width: var(--control-w); min-width: 0; max-width: 100%; }
-.head-actions > .el-button,
-.search-bar > .el-button,
-.section-head > .el-button,
-.crumb > .el-button { height: var(--control-h); }
-.search-bar :deep(.el-select__wrapper) { min-height: var(--control-h); }
-.search-bar :deep(.el-radio-group) { display: flex; flex-wrap: wrap; row-gap: var(--space-xs); }
-.search-bar :deep(.el-radio-button__inner) {
+.search-options { margin-top: 12px; gap: 8px var(--space-md); }
+.search-options :deep(.el-radio-button__inner) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: var(--control-h);
-  padding-block: 0;
+  min-height: var(--control-h-inline);
+  padding: 0 12px;
+  font-size: 13px;
 }
 .head-actions :deep(.el-button + .el-button), .search-bar :deep(.el-button + .el-button) { margin-left: 0; }
 .agentic-summary {
@@ -920,7 +976,8 @@ onBeforeUnmount(() => {
   outline: 1px solid color-mix(in srgb, var(--app-brand) 35%, transparent);
 }
 .mode-hint {
-  margin: -4px 0 0;
+  margin: 0;
+  flex: 1 1 320px;
 }
 .crumb {
   display: flex;
@@ -952,44 +1009,24 @@ onBeforeUnmount(() => {
   gap: 8px;
   min-height: 120px;
 }
-.result-card {
-  border: 1px solid var(--app-border-weak);
-  border-radius: var(--radius);
-  padding: 10px 12px;
-  background: var(--app-card);
-  cursor: pointer;
-  transition: border-color var(--dur-fast) ease;
-  min-width: 0;
-}
-.result-card:hover {
-  border-color: color-mix(in srgb, var(--app-brand) 40%, transparent);
-}
 .card-top {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.card-title {
-  overflow-wrap: anywhere;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--app-text-1);
-}
 .tag {
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 5px;
+  font-size: var(--font-caption);
+  padding: 2px 7px;
+  border-radius: 6px;
   background: var(--app-bg);
   border: 1px solid var(--app-border-weak);
   color: var(--app-text-2);
 }
-.tag.small {
-  font-size: 10.5px;
-}
+.tag.small { font-family: ui-monospace, Consolas, monospace; }
 .tag.lang {
   color: var(--app-brand-deep);
   border-color: color-mix(in srgb, var(--app-brand) 40%, transparent);
@@ -1001,9 +1038,10 @@ onBeforeUnmount(() => {
 }
 .card-explain {
   margin: 6px 0 0;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--app-text-2);
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 .card-foot {
   display: flex;
@@ -1019,10 +1057,10 @@ onBeforeUnmount(() => {
   padding: 16px 0;
 }
 .detail {
-  border: 1px solid var(--app-border-weak);
-  border-radius: var(--radius);
-  background: var(--app-card);
-  padding: 12px;
+  position: sticky;
+  top: var(--space-md);
+  align-self: start;
+  max-height: calc(100dvh - 2 * var(--space-md));
   min-height: 0;
   overflow-y: auto;
   min-width: 0;
@@ -1037,9 +1075,10 @@ onBeforeUnmount(() => {
 .detail-head b, .detail-links > *, .repo-card-name, .repo-card-note, .card-foot > .hint { min-width: 0; overflow-wrap: anywhere; }
 .detail-explain {
   margin: 6px 0;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.7;
   color: var(--app-text-2);
+  overflow-wrap: anywhere;
 }
 .detail-links {
   display: flex;
@@ -1066,8 +1105,8 @@ onBeforeUnmount(() => {
   background: var(--app-code-bg);
   border: 1px solid var(--app-border-weak);
   border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: var(--font-code);
+  line-height: var(--lh-code);
   overflow-x: auto;
   white-space: pre;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -1080,33 +1119,33 @@ onBeforeUnmount(() => {
   gap: 10px 12px;
 }
 .form-grid .fl {
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--app-text-2);
   text-align: right;
 }
 .form-grid > * { min-width: 0; max-width: 100%; }
 .code-input :deep(textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px;
+  font-size: var(--font-code);
   line-height: 1.6;
 }
 @media (max-width: 980px) {
   .code-body:has(.detail) { grid-template-columns: minmax(0, 1fr); }
-  .detail { max-height: 70vh; }
+  .detail { position: static; max-height: 70dvh; }
 }
 @media (max-width: 600px) {
-  .head { align-items: stretch; }
-  .head-actions { flex-wrap: wrap; }
-  .section-head, .crumb { flex-wrap: wrap; }
-  .repo-grid { grid-template-columns: minmax(0, 1fr); }
-  .search-input { flex-basis: 100%; }
-  .search-bar :deep(.el-radio-group) { display: flex; width: 100%; }
-  .search-bar :deep(.el-radio-button) { flex: 1 0 auto; min-width: 0; }
-  .search-bar :deep(.el-radio-button__inner) { width: 100%; padding-inline: var(--space-xs); font-size: 12px; }
-  .card-title, .detail-head b, .repo-card-name { overflow-wrap: anywhere; }
-  .card-foot > .hint { overflow-wrap: anywhere; min-width: 0; }
-  .agentic-summary { padding: 12px; }
+  .head-actions .el-button { padding-inline: 10px; }
+  .repo-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .agentic-summary, .search-panel, .repo-card, .result-card, .detail { padding: 12px; }
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .form-grid .fl { text-align: left; }
+}
+@container code-search (max-width: 530px) {
+  .search-input { flex-basis: 100%; }
+  .search-bar > .el-select { flex: 1 1 96px; }
+  .search-bar > .el-button { padding-inline: 10px; }
+  .search-options :deep(.el-radio-group) { width: 100%; }
+  .search-options :deep(.el-radio-button) { flex: 1 0 auto; }
+  .search-options :deep(.el-radio-button__inner) { width: 100%; padding-inline: var(--space-xs); font-size: 12px; }
 }
 </style>

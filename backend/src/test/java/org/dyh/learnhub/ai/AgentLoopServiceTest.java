@@ -16,6 +16,8 @@ import org.dyh.learnhub.vo.NoteVO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -57,7 +59,6 @@ class AgentLoopServiceTest {
         when(client.isConfigured()).thenReturn(true);
         when(sessions.ensure(isNull(), isNull(), eq(QUESTION))).thenReturn(SESSION);
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("合成系统提示");
-        when(contexts.build(QUESTION, 8, "fused", false, false)).thenReturn(RetrievalContextService.Context.empty());
         when(evolution.definitions(anyList(), anySet())).thenReturn(List.of());
     }
 
@@ -88,11 +89,14 @@ class AgentLoopServiceTest {
         verify(sessions).append(eq(SESSION), eq(AgentSessionService.ROLE_REPLY_ACTIONS), contains("查看合成示例"), isNull(), isNull());
     }
 
-    @Test void answerAccompanyingOnlyReplyOptionsIsSavedInFull() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void answerAccompanyingOnlyReplyOptionsIsSavedInFull(boolean wrapped) throws Exception {
         source(21, "合成说明原文");
         String body = "## 合成使用说明\n\n先读取原文，再核对其中的合成示例。\n\n```text\n合成示例内容\n```";
+        String content = wrapped ? "```json\n" + json.writeValueAsString(Map.of("reply", body, "replyActions", List.of())) + "\n```" : body;
         script(tools(call("read", "get_note", Map.of("note_id", 21))),
-                toolsWithText(body, call("options", "set_reply_actions", Map.of("actions", List.of(
+                toolsWithText(content, call("options", "set_reply_actions", Map.of("actions", List.of(
                         Map.of("kind", "follow_up", "label", "查看示例", "prompt", "请展示完整的合成示例"),
                         Map.of("kind", "copy", "label", "复制说明"))))));
 
@@ -135,14 +139,30 @@ class AgentLoopServiceTest {
         assertEquals(2, toolResults(requestSnapshots.getLast()).get("options").path("count").asInt());
     }
 
-    @Test void finalEnvelopeCarriesTaskSpecificOptionsWithoutAnotherModelRequest() throws Exception {
-        script(answer(json.writeValueAsString(Map.of("reply", "合成最终正文。", "replyActions", List.of(
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void finalEnvelopeCarriesTaskSpecificOptionsWithoutAnotherModelRequest(boolean fenced) throws Exception {
+        String body = "## 合成安装步骤\n\n打开终端。\n\n```powershell\nGet-Item 'C:\\Demo'\n```\n\n示例输出\n\n```text\nDemo\n```";
+        String envelope = json.writeValueAsString(Map.of("reply", body, "replyActions", List.of(
                 Map.of("kind", "follow_up", "label", "比较方案", "prompt", "比较合成的两个方案"),
-                Map.of("kind", "copy", "label", "复制方案"))))));
+                Map.of("kind", "copy", "label", "复制方案"))));
+        script(answer(fenced ? "```json\r\n" + envelope + "\r\n```" : envelope));
         AiChatVO result = chat();
-        assertEquals("合成最终正文。", result.getReply());
+        assertEquals(body, result.getReply());
         assertEquals(2, result.getReplyActions().size());
         assertEquals(1, requestSnapshots.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "```json\n{\"reply\":\"示例字段\",\"status\":\"ok\"}\n```",
+            "```json\n{\"reply\":\"示例\",\"replyActions\":[]}\n```\n后续说明",
+            "{\"reply\":\"示例\",\"replyActions\":[]}\n{}",
+            "示例\n```json\n{\"reply\":\"示例\",\"replyActions\":[]}\n```",
+            "```json\n{\"reply\":\"示例\",\"replyActions\":[]}"})
+    void preservesJsonExamplesAndProseOutsideAnEnvelope(String body) throws Exception {
+        script(answer(body));
+        assertEquals(body, chat().getReply());
     }
 
     @Test void unfinishedPlanMakesPrematureAnswerContinueWithExistingResults() throws Exception {

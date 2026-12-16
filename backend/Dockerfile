@@ -34,7 +34,7 @@ RUN mvn -B -q -DskipTests package
 FROM ${DOCKER_REGISTRY}/eclipse-temurin:21-jre
 # curl 只给 healthcheck 用（docker compose ps / depends_on 的健康判断）
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl \
+ && apt-get install -y --no-install-recommends curl fonts-noto-cjk \
  && rm -rf /var/lib/apt/lists/*
 
 # 布局刻意与仓库一致：/app/backend（工作目录）+ /app/skills

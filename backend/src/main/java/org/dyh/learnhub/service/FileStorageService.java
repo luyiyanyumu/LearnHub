@@ -67,8 +67,8 @@ import static org.dyh.learnhub.service.DocumentCleaningStatus.formulaNeedsReview
 /**
  * 资料的存储与正文抽取。
  *
- * <p>职责：磁盘落盘 + 元数据入库 + **上传后立刻抽正文**（抽出来的正文是检索层的输入，
- * 抽不出时如实记录状态与原因，而不是留下一个空壳）。内容变更通过
+ * <p>职责：磁盘落盘、元数据入库和正文抽取。上传原件后可手动清洗，
+ * 已抽取的正文供检索使用。内容变更通过
  * {@link KnowledgeChangedEvent} 通知增量索引与 wiki 更新。
  *
  * <p>⚠️ 本文件曾被一次脚本误写成 1 个字符（PowerShell 把行数组当成了字符串），
@@ -245,7 +245,7 @@ public class FileStorageService {
         return s.replaceAll("\\s+(\\.\\w{1,20})$", "$1");
     }
 
-    /** 上传文件：保存到磁盘 + 写入元数据 + **立刻抽正文**（抽不到也记录原因） */
+    /** 保存上传原件和元数据，等待手动清洗。 */
     @Transactional
     public FileInfo upload(MultipartFile file, Long categoryId) {
         return upload(file, categoryId, null);
@@ -256,7 +256,7 @@ public class FileStorageService {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("请选择要上传的文件");
         }
-        return uploadContent(file.getOriginalFilename(), file::getInputStream, categoryId, folderId);
+        return uploadContent(file.getOriginalFilename(), file::getInputStream, categoryId, folderId, false);
     }
 
     /**
@@ -264,7 +264,7 @@ public class FileStorageService {
      *
      * <p>为什么不复用 MultipartFile：那份接口要求调用方造一个假的上传对象
      * （Spring 的 MockMultipartFile 在 test 作用域里，生产代码拿不到）。
-     * 字节数组入库与网页流式上传共用落盘、抽文和通知链路。
+     * 智能体的程序化入库会抽取正文，与流式上传共用落盘和变更通知。
      */
     @Transactional
     public FileInfo uploadBytes(String originName, byte[] bytes, Long categoryId) {
@@ -276,7 +276,7 @@ public class FileStorageService {
         if (bytes == null || bytes.length == 0) {
             throw new IllegalArgumentException("文件内容为空");
         }
-        return uploadContent(originName, () -> new ByteArrayInputStream(bytes), categoryId, folderId);
+        return uploadContent(originName, () -> new ByteArrayInputStream(bytes), categoryId, folderId, true);
     }
 
     @FunctionalInterface
@@ -284,7 +284,8 @@ public class FileStorageService {
         InputStream open() throws IOException;
     }
 
-    private FileInfo uploadContent(String originName, UploadSource source, Long categoryId, Long folderId) {
+    private FileInfo uploadContent(String originName, UploadSource source, Long categoryId, Long folderId,
+                                   boolean extractImmediately) {
         Long targetFolder = folderService.requireTarget("file", folderId);
         // cleanPath 只管路径分隔符；normalizeOriginName 再去控制字符并截到列上限。
         // 这里是**所有导入路径的唯一汇聚点**（网页上传 / 智能体存论文 / MCP / 生成 Word），
@@ -316,11 +317,13 @@ public class FileStorageService {
         info.setExt(ext);
         info.setCategoryId(categoryId);
         info.setFolderId(targetFolder);
-        info.setTextStatus("pending");
+        info.setTextStatus(extractImmediately ? "pending" : "not_processed");
+        info.setTextChars(0);
         fileInfoMapper.insert(info);
         learningActivity.record("file", info.getId());
-        // 抽取放在入库之后：即使抽取失败/超时，资料本身也已经存在（可重试），不会出现"文件丢了但记录在"
-        extractInto(info, target);
+        if (extractImmediately) {
+            extractInto(info, target);
+        }
         publishChanged(categoryId);
         log.info("文件入库成功: {} ({} bytes) -> {}，正文 {}", name, size, storeName, info.getTextStatus());
         return info;
@@ -1958,8 +1961,9 @@ public class FileStorageService {
         if (request.blocks() == null || request.blocks().isEmpty() || request.blocks().stream().anyMatch(ref -> !validBlockRecognitionRef(ref))
                 || new LinkedHashSet<>(request.blocks()).size() != request.blocks().size())
             throw new IllegalArgumentException("请选择有唯一页码和标识的待核对内容块");
-        var lock = extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
-        if (!lock.tryLock()) throw new IllegalStateException("该资料正在处理，请稍后再次核对");
+        // A preflight reads a revision-pinned snapshot and never writes. The actual confirmation revalidates under the lock.
+        var lock = request.dryRun() ? null : extractionLocks.computeIfAbsent(id, unused -> new java.util.concurrent.locks.ReentrantLock());
+        if (lock != null && !lock.tryLock()) throw new IllegalStateException("该资料正在处理，请稍后再次核对");
         try {
             FileInfo info = require(id);
             var input = blockRecognitionReport(info, request.version(), request.sourceRevision(), request.artifactRevision());
@@ -2013,9 +2017,10 @@ public class FileStorageService {
                     revision = markdownRevision(result);
                 }
             }
+            if (request.dryRun()) blockRecognitionReport(require(id), request.version(), request.sourceRevision(), request.artifactRevision());
             return new SelectedConfirmationResult(request.version(), revision, updates.size(), request.dryRun() ? 0 : updates.size(),
                     recognized, List.copyOf(skipped));
-        } finally { lock.unlock(); }
+        } finally { if (lock != null) lock.unlock(); }
     }
 
     private static DocumentIngestionService.Block withReviewSourceRectangle(DocumentIngestionService.Block block, double[] rect) {
@@ -4637,6 +4642,10 @@ public class FileStorageService {
     private record MarkdownSelection(String version, DocumentIngestionService.Extraction selected,
                                      DocumentIngestionService.Extraction published, DocumentIngestionService.Extraction candidate) { }
 
+    public static final class MarkdownCandidateUnavailable extends IllegalStateException {
+        MarkdownCandidateUnavailable() { super("新扫描版本已变化或已入库，请重新加载 Markdown"); }
+    }
+
     private MarkdownSelection selectMarkdown(FileInfo info, String requestedVersion) {
         String version = requestedVersion == null || requestedVersion.isBlank() ? "latest" : requestedVersion;
         if (!Set.of("latest", "published", "candidate").contains(version))
@@ -4645,7 +4654,7 @@ public class FileStorageService {
         var candidate = extractionStore.readPendingScan(info.getId(), storageDir().resolve(info.getStoreName()))
                 .filter(value -> "markdown".equals(value.format())).orElse(null);
         if ("candidate".equals(version) && candidate == null)
-            throw new IllegalStateException("新扫描版本已变化或已入库，请重新加载 Markdown");
+            throw new MarkdownCandidateUnavailable();
         boolean showCandidate = !"published".equals(version) && candidate != null;
         return new MarkdownSelection(showCandidate ? "candidate" : "published", showCandidate ? candidate : published, published, candidate);
     }
@@ -4696,6 +4705,10 @@ public class FileStorageService {
     }
 
     public Map<String,Object> markdownOf(Long id, String version, String sourceRevision, String artifactRevision) {
+        return markdownOf(id, version, sourceRevision, artifactRevision, false);
+    }
+
+    public Map<String,Object> markdownOf(Long id, String version, String sourceRevision, String artifactRevision, boolean reader) {
         FileInfo info=require(id);
         var selection=selectMarkdown(info, version);
         var value=selection.selected();
@@ -4704,8 +4717,13 @@ public class FileStorageService {
         Map<String,Object> result=new LinkedHashMap<>(DocumentExtractionStore.summary(value));
         result.put("status","ok"); result.put("extractionStatus",value.status()); result.put("markdown",value.markdown());
         // Readable latest text and the persisted retrieval projection deliberately have separate identities.
-        result.put("indexedMarkdown",selection.published() == null ? "" : selection.published().text());
-        result.put("reviewMarkdown",value.text());
+        String indexedMarkdown = selection.published() == null ? "" : selection.published().text();
+        if (reader) {
+            result.put("indexedMarkdownChars", indexedMarkdown == null ? 0 : indexedMarkdown.length());
+        } else {
+            result.put("indexedMarkdown", indexedMarkdown);
+            result.put("reviewMarkdown", value.text());
+        }
         result.put("pages",value.pages());
         result.put("selectedVersion",selection.version());
         var revision = markdownRevision(value);

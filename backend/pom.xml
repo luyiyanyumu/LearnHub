@@ -23,6 +23,11 @@
     </properties>
 
     <dependencies>
+        <dependency>
+            <groupId>org.scilab.forge</groupId>
+            <artifactId>jlatexmath</artifactId>
+            <version>1.0.7</version>
+        </dependency>
         <!-- 定向编辑只读取 Markdown 结构与位置，不重新渲染整篇正文。 -->
         <dependency>
             <groupId>org.commonmark</groupId>

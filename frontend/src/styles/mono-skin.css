@@ -1,0 +1,142 @@
+/* 只调整界面颜色。原文、图片、公式和语法高亮保留内容本身的颜色。 */
+html[data-skin="mono"] {
+  --app-bg: #f8f8f8;
+  --app-side: #fff;
+  --app-card: #fff;
+  --app-code-bg: #f5f5f5;
+  --app-border: #e1e1e1;
+  --app-border-weak: #eee;
+  --app-text-1: #181818;
+  --app-text-2: #424242;
+  --app-text-3: #686868;
+  --app-brand: #181818;
+  --app-brand-deep: #343434;
+  --app-brand-soft: #efefef;
+  --app-brand-glow: rgb(0 0 0 / 9%);
+  --el-color-primary-rgb: 24, 24, 24;
+  --el-color-primary: var(--app-brand);
+  --el-color-primary-dark-2: var(--app-brand-deep);
+  --el-color-primary-light-3: color-mix(in srgb, var(--app-brand) 80%, var(--app-card));
+  --el-color-primary-light-5: color-mix(in srgb, var(--app-brand) 51%, var(--app-card));
+  --el-color-primary-light-7: color-mix(in srgb, var(--app-brand) 28%, var(--app-card));
+  --el-color-primary-light-8: var(--app-border);
+  --el-color-primary-light-9: var(--app-brand-soft);
+  --el-mask-color: rgb(0 0 0 / 34%);
+  --el-fill-color: var(--app-brand-soft);
+  --el-fill-color-dark: var(--app-border);
+  --el-fill-color-extra-light: var(--app-bg);
+  --el-disabled-bg-color: var(--app-code-bg);
+  --el-disabled-text-color: #898989;
+  --el-border-color-hover: var(--app-text-3);
+  --radius: 10px;
+  --radius-sm: 8px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --el-border-radius-base: var(--radius);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 3%), 0 4px 8px -4px rgb(0 0 0 / 5%);
+  --shadow-md: 0 1px 3px rgb(0 0 0 / 9%), 0 4px 10px -4px rgb(0 0 0 / 9%);
+  --shadow-lg: 0 12px 42px rgb(0 0 0 / 12%);
+  --el-box-shadow: var(--shadow-lg);
+  --el-box-shadow-light: var(--shadow-md);
+  --el-box-shadow-lighter: var(--shadow-sm);
+}
+html.dark[data-skin="mono"] {
+  --app-bg: #111;
+  --app-side: #191919;
+  --app-card: #1b1b1b;
+  --app-code-bg: #242424;
+  --app-border: #353535;
+  --app-border-weak: #2a2a2a;
+  --app-text-1: #f5f5f5;
+  --app-text-2: #cecece;
+  --app-text-3: #a6a6a6;
+  --app-brand: #f5f5f5;
+  --app-brand-deep: #dedede;
+  --app-brand-soft: #303030;
+  --app-brand-glow: rgb(255 255 255 / 12%);
+  --el-color-primary-rgb: 245, 245, 245;
+  --el-mask-color: rgb(0 0 0 / 60%);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 16%);
+  --shadow-md: 0 1px 3px rgb(0 0 0 / 30%), 0 0 0 1px var(--app-border);
+  --shadow-lg: 0 12px 44px rgb(0 0 0 / 44%);
+}
+
+/* 黑白反转时，填充型控件的文字、勾选与滑块也要反转。 */
+html[data-skin="mono"] .el-button--primary:not(.is-plain):not(.is-link):not(.is-text) {
+  --el-button-text-color: var(--app-card);
+  --el-button-disabled-text-color: var(--app-card);
+}
+html[data-skin="mono"] .el-radio-button { --el-radio-button-checked-text-color: var(--app-card); }
+html[data-skin="mono"] .el-checkbox { --el-checkbox-checked-icon-color: var(--app-card); }
+html[data-skin="mono"] .el-radio__input.is-checked:not(.is-disabled) .el-radio__inner::after,
+html[data-skin="mono"] .el-switch.is-checked .el-switch__action { background: var(--app-card); }
+html[data-skin="mono"] .el-pagination.is-background .el-pager li.is-active,
+html[data-skin="mono"] .el-switch.is-checked .el-switch__inner-wrapper { color: var(--app-card); }
+html[data-skin="mono"] .el-table {
+  --el-table-header-bg-color: var(--app-bg);
+  --el-table-row-hover-bg-color: var(--app-code-bg);
+}
+html[data-skin="mono"] .el-table th.el-table__cell { font-size: 12px; font-weight: 500; }
+html[data-skin="mono"] .explorer-table .entry-icon.el-icon { color: var(--app-text-2); background: var(--app-code-bg); }
+html[data-skin="mono"] .explorer-table .entry-icon.folder-entry-icon { color: var(--app-text-1); background: var(--app-brand-soft); }
+html[data-skin="mono"] .file-table .el-tag:not(.el-tag--danger)::before,
+html[data-skin="mono"] .model-status .dot.off { background: var(--app-text-3); }
+html[data-skin="mono"] .file-table .el-tag--warning::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--app-text-3);
+}
+html[data-skin="mono"] .note-tab .tab-dirty { background: var(--app-brand); }
+html[data-skin="mono"] .agent-shortcut {
+  border: 1px solid var(--app-border);
+  color: var(--app-text-1);
+  background: var(--app-card);
+}
+html[data-skin="mono"] .agent-shortcut:hover { background: var(--app-brand-soft); }
+html[data-skin="mono"] .top-navigation .agent-shortcut { width: 34px; height: 34px; padding: 0; }
+html[data-skin="mono"] .top-navigation .agent-shortcut span { display: none; }
+
+/* 控制台的四项统计用数字和留白区分，窄屏收为两列。 */
+html[data-skin="mono"] .page.dashboard { max-width: 1300px; }
+html[data-skin="mono"] .dashboard .stat-grid {
+  padding: 0;
+  gap: 16px;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+html[data-skin="mono"] .dashboard .stat-card {
+  flex-direction: column;
+  align-items: start;
+  gap: 6px;
+  background: var(--app-card);
+  padding: 16px 20px;
+  border: 1px solid var(--app-border);
+  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-lg);
+}
+html[data-skin="mono"] .dashboard .stat-card:hover { border-color: var(--app-text-3); }
+html[data-skin="mono"] .dashboard .stat-card::before { display: none; }
+html[data-skin="mono"] .dashboard .stat-label { font-size: 13px; color: var(--app-text-3); }
+html[data-skin="mono"] .dashboard .stat-num { font-size: 30px; font-weight: 700; letter-spacing: -.03em; line-height: 1.15; }
+html[data-skin="mono"] .dashboard .cat-bar { height: 6px; }
+html[data-skin="mono"] .dashboard .cat-bar-wrap { background: var(--app-brand-soft); }
+html[data-skin="mono"] .dashboard .cat-count { font-variant-numeric: tabular-nums; }
+html[data-skin="mono"] .dashboard .activity-years { border: 1px solid var(--app-border); }
+html[data-skin="mono"] .dashboard .activity-years button.active { box-shadow: var(--shadow-md); }
+html[data-skin="mono"] .dashboard .activity-cell.level-4 { background: var(--app-brand); }
+html[data-skin="mono"] .dashboard .activity-cell.level-3 { background: color-mix(in srgb, var(--app-brand) 70%, var(--app-card)); }
+@media (min-width: 1025px) {
+  html[data-skin="mono"] .workspace-page > :is(.notes-page, .file-library, .quickrefs-page, .model-page, .code-page, .agent-page) {
+    max-width: 1560px;
+    margin-inline: auto;
+  }
+  html[data-skin="mono"] .page > .head .page-h2, html[data-skin="mono"] .dashboard .page-h2 {
+    font-size: 26px;
+    letter-spacing: -.025em;
+  }
+}
+@media (max-width: 680px) {
+  html[data-skin="mono"] .dashboard .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  html[data-skin="mono"] .dashboard .stat-card { padding: 12px 16px; flex-direction: row; justify-content: space-between; align-items: center; }
+  html[data-skin="mono"] .dashboard .stat-num { font-size: 22px; }
+}

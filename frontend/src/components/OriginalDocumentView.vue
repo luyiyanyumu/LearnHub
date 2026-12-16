@@ -4,6 +4,9 @@ import { Expand, Fold } from '@element-plus/icons-vue'
 import { fileApi } from '../api'
 import { createOriginalPreviewLoader, findOriginalReviewTarget, renderOriginalPreview } from '../utils/originalPreviewHtml'
 import { readOriginalPosition, saveOriginalPosition } from '../utils/originalReadingProgress'
+import { generateOriginalOutline, originalOutlineTarget } from '../utils/originalOutline.js'
+import { addMarkdownMatches, markdownMatchAt, markdownMatchRange, markdownSearchPattern, markdownTextRuns } from '../utils/markdownReaderSearch.js'
+import { highlightReaderRange } from '../utils/readerSearchHighlight.js'
 
 const props = defineProps({
   fileId: { type: [Number, String], required: true },
@@ -22,6 +25,9 @@ const nextPage = computed(() => neighbor(loadedChapters.value.at(-1)?.page, 1))
 const readerRoot = ref(null)
 const scrollRoot = ref(null)
 const article = ref(null)
+const searchReady = computed(() => props.active && !state.value.loading && !state.value.error && (!!article.value || !state.value.hasContent))
+const searchEmptyMessage = computed(() => state.value.error ? '原文加载失败，请重新加载。'
+  : !state.value.loading && !paged.value && !state.value.hasContent ? '原文中没有可搜索的文字' : '')
 const outlineToggle = ref(null)
 const chapterList = ref(null)
 const activeChapter = ref(null)
@@ -31,6 +37,9 @@ const compactOutline = ref(false)
 const desktopOutlineOpen = ref(true)
 const compactOutlineOpen = ref(false)
 const hasOutline = computed(() => state.value.format === 'epub' && state.value.chapters?.length > 1)
+const bookmarks = computed(() => hasOutline.value
+  ? state.value.chapters.map(({ page, title }) => ({ page, title, level: 1 })) : [])
+const outlineReady = computed(() => !state.value.loading && !state.value.error && !!article.value)
 const outlineOpen = computed(() => compactOutline.value ? compactOutlineOpen.value : desktopOutlineOpen.value)
 const visibleChapters = computed(() => {
   const chapters = state.value.chapters || []
@@ -40,6 +49,14 @@ const visibleChapters = computed(() => {
 let readerResizeObserver = null
 let chapterTargets = []
 let chapterRequest = null
+let outlineController = null
+let searchChapterRequest = null
+const searchTexts = new Map()
+let searchController = null
+let searchMatches = null
+let searchHighlight = null
+let pinnedTarget = null
+let searchVisit = 0
 let pendingAction = ''
 let bookmarkFile = null
 let lastPosition = null
@@ -84,6 +101,7 @@ function flushBookmark() {
 function cancelChapterRequest() {
   chapterRequest?.abort()
   chapterRequest = null
+  searchChapterRequest = null
   pendingPage.value = null
   pendingAction = ''
   pendingBlockId = ''
@@ -116,6 +134,9 @@ function markReviewTarget(target = null) {
 }
 
 function reload() {
+  outlineController?.abort()
+  clearOriginalSearch()
+  searchTexts.clear()
   flushBookmark()
   cancelChapterRequest()
   bookmarkFile = props.fileId
@@ -177,6 +198,13 @@ function scrollToOriginalTarget(target) {
 
 function positionReader() {
   const root = scrollRoot.value
+  // Keep the chosen search range or outline heading at the reading edge as lazy images load.
+  if (pinnedTarget && props.active && root?.clientHeight && article.value?.contains(pinnedTarget.startContainer || pinnedTarget)) {
+    scrollToOriginalTarget(pinnedTarget)
+    capturePosition()
+    lastScrollTop = root.scrollTop
+    return
+  }
   if (!restore || state.value.loading || state.value.error || !root?.clientHeight || !props.active) return
   if (restore.reviewSource && ['word','markdown'].includes(state.value.format)) {
     if (!article.value) {
@@ -233,15 +261,19 @@ function positionReader() {
   if (Math.abs(root.scrollTop - desired) < 2 || !article.value.querySelector('img')) restore = null
 }
 
-async function loadChapter(page, action = 'jump', goal = null) {
+async function loadChapter(page, action = 'jump', goal = null, signal) {
   page = Number(page)
-  if (!state.value.chapters?.some(chapter => chapter.page === page)) return
+  if (signal?.aborted || !state.value.chapters?.some(chapter => chapter.page === page)) return
   const imageBlockId = goal?.imageBlockId || ''
-  if (pendingPage.value === page && pendingAction === action && pendingBlockId === imageBlockId) return
+  if (!signal && !searchChapterRequest && pendingPage.value === page && pendingAction === action && pendingBlockId === imageBlockId) return
   if (action !== 'jump' && pendingPage.value != null) return
+  if (!signal && searchChapterRequest) searchVisit++
   cancelChapterRequest()
   boundaryArmed = false
-  if (action === 'jump') imageLocationMessage.value = ''
+  if (action === 'jump') {
+    pinnedTarget = null
+    imageLocationMessage.value = ''
+  }
   const resident = loadedChapters.value.find(chapter => chapter.page === page)
   if (resident && (!imageBlockId || resident.imageAnchors)) {
     restore = goal || { page, offset: 0 }
@@ -250,8 +282,11 @@ async function loadChapter(page, action = 'jump', goal = null) {
   }
   if (!paged.value) return
   const request = new AbortController()
+  const abort = () => request.abort()
+  signal?.addEventListener('abort', abort, { once: true })
   const fileId = props.fileId
   chapterRequest = request
+  if (signal) searchChapterRequest = request
   pendingPage.value = page
   pendingAction = action
   pendingBlockId = imageBlockId
@@ -282,12 +317,145 @@ async function loadChapter(page, action = 'jump', goal = null) {
   } catch (error) {
     if (!request.signal.aborted) chapterFailure.value = { page, action, goal, message: error?.message || '无法读取本节原文。' }
   } finally {
+    signal?.removeEventListener('abort', abort)
     if (chapterRequest === request) {
       chapterRequest = null
+      searchChapterRequest = null
       pendingPage.value = null
       pendingAction = ''
     }
   }
+}
+
+function clearOriginalSearch() {
+  searchVisit++
+  searchController?.abort()
+  searchController = null
+  searchMatches = null
+  pinnedTarget = null
+  searchHighlight?.clear()
+  searchHighlight = null
+  if (searchChapterRequest) cancelChapterRequest()
+}
+
+function searchBody(page) {
+  return page ? article.value?.querySelector(`[data-reader-chapter="${page}"] [data-original-chapter-body]`) : article.value
+}
+
+async function chapterSearchTexts(page, signal) {
+  if (searchTexts.has(page)) return searchTexts.get(page)
+  let body = searchBody(page)
+  if (page && !body) {
+    const resident = loadedChapters.value.find(chapter => chapter.page === page)
+    // A document without a browsing context never starts image downloads while indexing.
+    const inert = document.implementation.createHTMLDocument('')
+    let html = resident?.html
+    if (html == null) {
+      const fileId = props.fileId
+      const payload = await fileApi.originalPreview(fileId, { chapter: page, outline: false, signal })
+      signal.throwIfAborted()
+      const preview = renderOriginalPreview(payload, inert, fileId)
+      if (preview.page !== page) throw new Error('返回的原文章节有误，请重新查找。')
+      html = preview.html
+    }
+    const template = inert.createElement('template')
+    template.innerHTML = html
+    body = template.content
+  }
+  const texts = body ? markdownTextRuns(body).map(run => run.text) : []
+  searchTexts.set(page, texts)
+  return texts
+}
+
+async function searchOriginal(query, signal) {
+  clearOriginalSearch()
+  const term = query.trim()
+  if (!term || !searchReady.value || signal?.aborted) return 0
+  const controller = new AbortController()
+  searchController = controller
+  const abort = () => controller.abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    const matches = { total: 0, groups: [], length: term.length }
+    const pages = paged.value ? state.value.chapters.map(chapter => chapter.page) : [0]
+    const pattern = markdownSearchPattern(term)
+    let started = performance.now()
+    for (const page of pages) {
+      const texts = await chapterSearchTexts(page, controller.signal)
+      controller.signal.throwIfAborted()
+      addMarkdownMatches(matches, page, texts, pattern)
+      if (performance.now() - started > 12) {
+        await new Promise(resolve => setTimeout(resolve, 0))
+        controller.signal.throwIfAborted()
+        started = performance.now()
+      }
+    }
+    searchMatches = matches
+    return matches.total
+  } finally {
+    signal?.removeEventListener('abort', abort)
+    if (searchController === controller) searchController = null
+  }
+}
+
+async function showOriginalMatch(index, signal) {
+  const matches = searchMatches
+  const match = matches && markdownMatchAt(matches, index)
+  if (!match || signal?.aborted || !searchReady.value) return
+  const visit = ++searchVisit
+  if (searchChapterRequest) cancelChapterRequest()
+  pinnedTarget = null
+  searchHighlight?.clear()
+  searchHighlight = null
+  if (match.section && !searchBody(match.section)) {
+    await loadChapter(match.section, 'jump', null, signal)
+    await nextTick()
+  }
+  if (visit !== searchVisit || signal?.aborted || matches !== searchMatches || !searchReady.value) return
+  const body = searchBody(match.section)
+  const run = body && markdownTextRuns(body)[match.group]
+  const range = run && markdownMatchRange(run, match.start, matches.length)
+  if (!range) throw new Error(chapterFailure.value?.message || '无法定位原文中的匹配，请重新查找。')
+  restore = null
+  boundaryArmed = false
+  markReviewTarget()
+  imageLocationMessage.value = ''
+  searchHighlight = highlightReaderRange(range, scrollRoot.value)
+  pinnedTarget = searchHighlight.range
+  positionReader()
+}
+
+async function generateOutline({ signal, onProgress } = {}) {
+  signal?.throwIfAborted()
+  if (!outlineReady.value) return []
+  if (hasOutline.value) return bookmarks.value
+  outlineController?.abort()
+  const controller = new AbortController()
+  outlineController = controller
+  const abort = () => controller.abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    return await generateOriginalOutline(article.value, { signal: controller.signal, onProgress, page: state.value.page })
+  } finally {
+    signal?.removeEventListener('abort', abort)
+    if (outlineController === controller) outlineController = null
+  }
+}
+
+function jumpToOutlineEntry(entry) {
+  if (!props.active || !outlineReady.value || !scrollRoot.value?.clientHeight || !entry) return false
+  if (hasOutline.value) {
+    if (!bookmarks.value.some(item => item.page === entry.page)) return false
+    selectChapter(entry.page)
+    return true
+  }
+  const target = originalOutlineTarget(article.value, entry)
+  if (!target) return false
+  onReadingInput()
+  boundaryArmed = false
+  pinnedTarget = target
+  positionReader()
+  return true
 }
 
 function selectChapter(page) {
@@ -311,7 +479,9 @@ function loadAtBoundary(direction) {
 }
 
 function onReadingInput(direction = 0) {
-  if (chapterRequest && pendingBlockId) cancelChapterRequest()
+  searchVisit++
+  if (chapterRequest && (pendingBlockId || searchChapterRequest)) cancelChapterRequest()
+  pinnedTarget = null
   markReviewTarget()
   imageLocationMessage.value = ''
   restore = null
@@ -358,6 +528,11 @@ function onDocumentClick(event) {
   if (!link || !article.value?.contains(link)) return
   const href = link.getAttribute('href')
   if (!href?.startsWith('#')) return
+  pinnedTarget = null
+  if (searchChapterRequest) {
+    searchVisit++
+    cancelChapterRequest()
+  }
   event.preventDefault()
   // Avoid document-wide ID collisions and CSS-selector injection from a document anchor.
   let id
@@ -397,6 +572,8 @@ watch([loadedChapters, () => state.value.chapters, article, () => state.value.lo
 }, { flush: 'post' })
 watch(() => props.sourceLocation, location => {
   if (!location?.page) return
+  searchVisit++
+  pinnedTarget = null
   if (!state.value.loading && state.value.format === 'epub' && !state.value.chapters?.some(chapter => chapter.page === Number(location.page))) return
   if (props.active) capturePosition()
   flushBookmark()
@@ -443,12 +620,17 @@ function captureAndFlush() {
 }
 onBeforeUnmount(() => {
   captureAndFlush()
+  outlineController?.abort()
+  clearOriginalSearch()
   window.removeEventListener('pagehide', captureAndFlush)
   cancelChapterRequest()
   loader.dispose()
   readerResizeObserver?.disconnect()
 })
-defineExpose({ reload })
+defineExpose({
+  reload, searchReady, searchEmptyMessage, searchOriginal, showOriginalMatch, clearOriginalSearch,
+  hasOutline, bookmarks, outlineReady, generateOutline, jumpToOutlineEntry,
+})
 </script>
 
 <template>
@@ -495,7 +677,7 @@ defineExpose({ reload })
               <summary>阅读说明（{{ chapter.warnings.length }}）</summary>
               <p v-for="warning in chapter.warnings" :key="warning">{{ warning }}</p>
             </details>
-            <div v-if="chapter.hasContent" v-html="chapter.html" />
+            <div v-if="chapter.hasContent" data-original-chapter-body v-html="chapter.html" />
             <p v-else class="original-state">本节没有可显示的正文。</p>
           </section>
         </article>
@@ -646,7 +828,6 @@ defineExpose({ reload })
 .original-paper :deep(math) { font-size: 1.1em; }
 .original-paper :deep(.original-math-error) { color: var(--el-color-warning); white-space: pre-wrap; }
 .original-paper :deep(.original-image-blocked) { display: inline-block; padding: 6px 10px; border: 1px dashed var(--app-border); border-radius: 4px; color: var(--app-text-3); font-size: 12px; }
-.original-paper :deep(.md-callout) { margin: 1em 0; padding: 10px 14px; border-radius: 8px; background: var(--app-brand-soft); }
 .original-paper :deep(.word-footnote), .original-paper :deep(.word-comment), .original-paper :deep(.word-endnote), .original-paper :deep(.word-notes), .original-paper :deep(.word-comments) { padding: 8px 12px; margin: 12px 0; border-left: 2px solid var(--app-border); color: var(--app-text-2); font-size: 12px; }
 .original-paper :deep(.word-formula), .original-paper :deep(.word-equation) { font-family: Cambria, 'Times New Roman', serif; white-space: pre-wrap; }
 .original-markdown :deep(table) { display: block; overflow-x: auto; }

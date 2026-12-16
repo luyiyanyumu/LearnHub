@@ -125,3 +125,32 @@ test('external links reject executable schemes and cancellation does not insert 
     assert.deepEqual(h.events, [['visible', false]])
   } finally { h.app.unmount() }
 })
+
+test('editing a chapter link preselects the right occurrence and preserves the original label', async () => {
+  const href = noteLinks.createNoteLink(4, { text: '小结', occurrence: 2 })
+  const h = mountDialog({
+    modelValue: true, currentNoteId: 4, currentContent: '## 小结\n\n## 小结', initialText: '链接文字', initialHref: href,
+  }, { async page() { return { list: [] } } })
+  try {
+    await vue.nextTick()
+    assert.equal(h.state.headingKey, h.state.headings[1].key)
+    h.state.insert()
+    assert.deepEqual(h.events[0], ['insert', { href, text: '链接文字' }])
+  } finally { h.app.unmount() }
+})
+
+test('an obsolete destination requires explicit reselection even after an asynchronous detail lookup', async () => {
+  const h = mountDialog({
+    modelValue: true, currentNoteId: 4, initialHref: noteLinks.createNoteLink(9, '旧标题'), initialText: '跳转',
+  }, { async page() { return { list: [] } }, async detail(id) { return { id, content: '# 新标题' } } })
+  try {
+    await Promise.resolve(); await vue.nextTick()
+    assert.equal(h.state.selectedNoteId, 9)
+    assert.equal(h.state.canInsert, false)
+    h.state.insert()
+    assert.deepEqual(h.events, [])
+    h.state.headingKey = h.state.headings[0].key
+    h.state.insert()
+    assert.deepEqual(h.events[0], ['insert', { href: noteLinks.createNoteLink(9, '新标题'), text: '跳转' }])
+  } finally { h.app.unmount() }
+})

@@ -1,7 +1,8 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watchEffect } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowDown, ChatDotRound, ChatLineSquare, Close, CopyDocument, Delete, Document, Plus, Right, Setting } from '@element-plus/icons-vue'
 import { aiApi, categoryApi, noteApi, modelApi, settingsApi } from '../api'
 import { fixHtmlQuotes } from '../utils/htmlQuotes'
 import { mermaidFrameHtml } from '../utils/mermaidPreview.js'
@@ -11,6 +12,11 @@ import {
   AGENT_NOTE_MERGE_RESULT_EVENT,
 } from '../utils/agentNoteMerge'
 import { isDark, skin } from '../composables/useTheme'
+import AgentEdgeTab from './AgentEdgeTab.vue'
+import AgentAttachmentChip from './AgentAttachmentChip.vue'
+import { useChatAttachments } from '../composables/useChatAttachments.js'
+import { agentWorkspaceDraft } from '../composables/useAgentWorkspace.js'
+import { agentLauncherVisible } from '../composables/useAgentLauncher.js'
 import { noteTabs } from '../composables/useNoteTabs.js'
 import fireflyPet from '../assets/firefly-pet.webp'
 import { AGENT_NOTE_UPDATED_EVENT, matchesOpenNote, parseActionResult, prepareAgentNote, insertAgentNote } from '../utils/agentNoteEdit'
@@ -41,6 +47,7 @@ const MdPreview = defineAsyncComponent(() =>
 )
 
 const router = useRouter()
+const emit = defineEmits(['open-model-settings'])
 
 function openRetrievedSource(hit) {
   const path = retrievalSourcePath(hit)
@@ -58,6 +65,9 @@ function openRetrievedSource(hit) {
  */
 const props = defineProps({
   embedded: { type: Boolean, default: false },
+  workspaceHost: { type: Object, default: null },
+  overlayHost: { type: Object, default: null },
+  toolbarHost: { type: Object, default: null },
   /**
    * 是否显示面板自带的会话条与列表。
    * <p>嵌入模式（智能体页）下会话有**自己的侧栏**，所以那边传 false，
@@ -66,61 +76,53 @@ const props = defineProps({
   showSessionBar: { type: Boolean, default: true },
 })
 
-/** 抽屉模式下的开合；嵌入模式恒为 true（页面本身就是打开状态） */
 const open = ref(false)
-/** 真实生效的可见性：嵌入模式永远可见 */
-const visible = computed(() => props.embedded || open.value)
+const drawerHost = ref(null)
+const inline = computed(() => props.embedded || Boolean(props.workspaceHost && !open.value))
+const panelHost = computed(() => inline.value ? props.workspaceHost : drawerHost.value)
+const drawerTarget = computed(() =>
+  props.overlayHost?.closest('dialog[open]') || props.overlayHost?.ownerDocument.fullscreenElement || 'body')
+const visible = computed(() => inline.value || open.value)
 const isFireflySkin = computed(() => skin.value === 'firefly')
 const launcherRef = ref(null)
 const closePanelRef = ref(null)
+let settingsRequested = false
 
-async function openPanel() {
+function openPanel() {
   open.value = true
-  if (isFireflySkin.value) {
-    await nextTick()
+}
+
+function closePanel() {
+  open.value = false
+}
+
+function requestModelSettings() {
+  if (!open.value) return emit('open-model-settings')
+  // Wait until the drawer releases its focus trap before opening the settings dialog.
+  settingsRequested = true
+  closePanel()
+}
+
+function focusDrawer() {
+  if (open.value && !drawerHost.value?.contains(document.activeElement)) {
     closePanelRef.value?.focus({ preventScroll: true })
   }
 }
 
-async function closePanel() {
+async function restoreLauncherFocus() {
+  // Element Plus emits "closed" before its final model update on Escape.
   open.value = false
-  if (isFireflySkin.value) {
-    await nextTick()
-    launcherRef.value?.focus({ preventScroll: true })
-  }
+  await nextTick()
+  if (!open.value) launcherRef.value?.focus()
+  if (settingsRequested && !open.value) emit('open-model-settings')
+  settingsRequested = false
 }
 
-/**
- * 嵌入模式（智能体页）下承载容器的形状：普通块级、铺满父容器。
- * <p>为什么用内联样式而不是 CSS 类：抽屉那套是 {@code position: fixed + width: 480px}，
- * 用 `:deep()` 覆盖时受样式表先后与优先级影响，实测没盖住（量出来仍是 fixed、高=视口高）。
- * 内联样式优先级最高，这里是"必须生效"的两条布局属性，值得用最确定的方式。
- */
-const EMBEDDED_DOCK_STYLE = {
-  position: 'static',
-  width: '100%',
-  height: '100%',
-  transform: 'none',
-  pointerEvents: 'auto',
-}
-
-/**
- * 嵌入模式下**根容器**的形状：从"右下角悬浮"变成普通块级铺满。
- * <p>根容器本身是 {@code position: fixed; right: 22px; bottom: 22px}（给悬浮球用的），
- * 只改里面的 dock 是没用的 —— 父级还是浮在视口右下角，子元素的高度百分比按视口算，
- * 量出来就是"高=视口高、宽=缩到内容宽"（实测 721×802，父容器却是 1162×680）。
- */
-const EMBEDDED_ROOT_STYLE = {
-  position: 'static',
-  right: 'auto',
-  bottom: 'auto',
-  width: '100%',
-  height: '100%',
-  zIndex: 'auto',
-}
 const configured = ref(true)
 const busy = ref(false)
 const input = ref('')
+const { files: draftFiles, error: attachmentError, preparing, paste: pasteAttachments,
+  remove: removeAttachment, reset: resetAttachments, prepare: prepareAttachments } = useChatAttachments()
 const inputRef = ref(null)
 const listRef = ref(null)
 const messages = ref([])
@@ -133,6 +135,7 @@ let mergeController = null
 const localActionControllers = new Set()
 
 function detachRun() {
+  resetAttachments()
   viewRevision++
   sessionLoadVersion++
   runGate.invalidate()
@@ -184,6 +187,10 @@ async function prepareCapturedNote(note, isCurrent, signal) {
  */
 const SESSION_KEY = 'lh-agent-session'
 const sessionId = ref(localStorage.getItem(SESSION_KEY) || '')
+watchEffect(() => {
+  if (!props.embedded) agentWorkspaceDraft.value = !sessionId.value && Boolean(input.value.trim() || draftFiles.value.length || busy.value)
+})
+
 
 // ------------------------------------------------------------------
 // 会话版块 + 会话级模型
@@ -192,6 +199,8 @@ const sessionId = ref(localStorage.getItem(SESSION_KEY) || '')
 /** 会话列表（库里全部会话，按最后活动倒序） */
 const sessions = ref([])
 const showSessions = ref(false)
+const sessionButton = ref(null)
+const conversationTitle = computed(() => sessions.value.find(s => s.id === sessionId.value)?.title || '智能体助手')
 /** 已配置的模型档案（可无限新增多个） */
 const modelProfiles = ref([])
 /** 本会话指定的档案 id；空 = 跟随任务分工表 */
@@ -225,6 +234,7 @@ async function loadModelProfiles() {
 
 /** 切换会话：把该会话的历史读进来，并带上它自己记的模型 */
 async function switchSession(id) {
+  if (showSessions.value) sessionButton.value?.focus({ preventScroll: true })
   if (id === sessionId.value) {
     showSessions.value = false
     return
@@ -260,9 +270,9 @@ async function onProfileChange(v) {
 async function removeSession(s) {
   try {
     await ElMessageBox.confirm(
-      `删除会话「${s.title || '新对话'}」及其全部消息？<br><br><span style="color:#6b7280">· 只删这次对话的记录，笔记/资料不受影响</span>`,
+      `删除会话「${s.title || '新对话'}」及其全部消息？笔记和资料不受影响。`,
       '删除会话',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消', dangerouslyUseHTMLString: true }
+      { customClass: 'agent-owned-overlay', type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     )
   } catch {
     return
@@ -278,7 +288,9 @@ async function removeSession(s) {
       messages.value = []
       pending.value = []
       chatProfile.value = ''
+      notifyCurrentSession()
     }
+    window.dispatchEvent(new Event('lh-agent-sessions-changed'))
     await loadSessions()
   } catch (e) {
     /* 拦截器已提示 */
@@ -302,6 +314,7 @@ async function loadSession() {
       id: Date.now() + i,
       role: m.role,
       content: m.content,
+      attachments: m.attachments || [],
       events: m.events || [],
       progress: restoredProgress(m.progress, m.events),
       elapsedMs: m.elapsedMs || 0,
@@ -591,7 +604,7 @@ function scrollBottom(force = false) {
 /**
  * 联网开关（放在输入框那一行）。
  *
- * 存的是设置里的 `ai.web_enabled`：**默认开**，关掉就只用工作台里的资料回答。
+ * 对应设置 ai.web_enabled，只控制联网工具；模型按需使用工作台资料。
  * 点一下立即 PUT、立即生效 —— 不需要"保存"，也不需要离开对话去设置面板改。
  */
 const webEnabled = ref(true)
@@ -610,7 +623,7 @@ async function toggleWeb() {
   try {
     await settingsApi.update({ webEnabled: next ? '1' : '0' })
     webEnabled.value = next
-    ElMessage.success(next ? '已开启联网：需要时会搜索并读页面' : '已关闭联网：只用工作台里的资料回答')
+    ElMessage.success(next ? '已开启联网，需要时可查阅网页' : '已关闭联网，需要时仍可查阅工作台资料')
   } catch (e) {
     /* 拦截器已提示 */
   }
@@ -632,15 +645,30 @@ async function loadStatus() {
  */
 async function send(text, ctx) {
   const msg = (text ?? input.value).trim()
-  if (!msg || busy.value) return
+  const fromComposer = text == null
+  const items = fromComposer ? [...draftFiles.value] : []
+  if ((!msg && !items.length) || busy.value || preparing.value) return
   const capturedNote = activeNote.value
   const capturedSession = sessionId.value
+  const attachments = items.length ? await prepareAttachments(items, aiApi.prepareAttachment) : []
+  if (!attachments || capturedSession !== sessionId.value) return
+  if (items.length && capturedNote && !sameActiveNote(capturedNote)) {
+    attachmentError.value = '当前笔记已切换，请核对后重新发送。'
+    return
+  }
   const explicitContext = ctx && (ctx.noteId != null || ctx.noteTitle != null || ctx.noteContext != null)
   const usesActiveNote = capturedNote && (!explicitContext || matchesOpenNote(ctx.noteId, capturedNote.noteId))
-  input.value = ''
+  if (fromComposer) {
+    input.value = ''
+    draftFiles.value = []
+    attachmentError.value = ''
+  }
   sessionLoadVersion++
   const run = runGate.begin()
-  messages.value.push({ role: 'user', content: msg })
+  messages.value.push({
+    role: 'user', content: msg || '请分析所附图片或文件。',
+    attachments: attachments.map(({ name, kind, truncated }) => ({ name, kind, truncated })),
+  })
   scrollBottom(true)
   busy.value = true
   const holder = reactive({ id: Date.now(), role: 'assistant', loading: true, content: '', progress: [], startedAt: Date.now() })
@@ -677,6 +705,7 @@ async function send(text, ctx) {
     // 上下文交给后端会话维护：只带 sessionId（首次为空，响应里会把新 id 带回来）
     const request = {
       message: msg,
+      ...(attachments.length ? { attachments } : {}),
       sessionId: sessionId.value,
       // 会话级模型：带上它后端就用这个档案（空 = 跟随任务分工表）
       modelProfileId: chatProfile.value || undefined,
@@ -723,6 +752,10 @@ async function send(text, ctx) {
     holder.loading = false
     holder.content = ''
     holder.error = e.message || '请求失败'
+    if (items.length) {
+      holder.attachmentDraft = { text: msg, items }
+      restoreAttachmentDraft(holder)
+    }
     holder.progress = interruptProgress(holder.progress)
     holder.elapsedMs = Date.now() - holder.startedAt
   } finally {
@@ -734,6 +767,13 @@ async function send(text, ctx) {
       window.dispatchEvent(new CustomEvent('lh-agent-sessions-changed'))
     }
   }
+}
+
+function restoreAttachmentDraft(holder) {
+  if (!holder.attachmentDraft || input.value || draftFiles.value.length) return
+  input.value = holder.attachmentDraft.text
+  draftFiles.value = holder.attachmentDraft.items
+  delete holder.attachmentDraft
 }
 
 function onComposerKeydown(event) {
@@ -971,7 +1011,7 @@ async function doSaveNote() {
     const holder = messages.value.find((m) => m.id === saveForm.value.sourceId)
     if (holder) holder.saved = true
     ElMessageBox.confirm(`已保存为笔记「${created.title}」，现在去看看？`, '保存成功', {
-      confirmButtonText: '去看看',
+      customClass: 'agent-owned-overlay', confirmButtonText: '去看看',
       cancelButtonText: '继续提问',
       type: 'success',
     })
@@ -1046,6 +1086,7 @@ onMounted(() => {
   // 支持从笔记编辑器等页面唤起（window 事件，避免组件强耦合）
   window.addEventListener('lh-agent-open', openFromEvent)
   window.addEventListener(MODEL_CONFIGURATION_CHANGED_EVENT, loadModelProfiles)
+  window.addEventListener(MODEL_CONFIGURATION_CHANGED_EVENT, loadStatus)
   window.addEventListener('lh-agent-compose', composeFromEvent)
   // 知识图谱 / wiki 里的「问智能体」：不仅打开面板，还直接把问题发出去
   window.addEventListener('lh-ask-agent', askFromEvent)
@@ -1066,6 +1107,7 @@ onBeforeUnmount(() => {
   detachRun()
   window.removeEventListener('lh-agent-open', openFromEvent)
   window.removeEventListener(MODEL_CONFIGURATION_CHANGED_EVENT, loadModelProfiles)
+  window.removeEventListener(MODEL_CONFIGURATION_CHANGED_EVENT, loadStatus)
   window.removeEventListener('lh-agent-compose', composeFromEvent)
   window.removeEventListener('lh-ask-agent', askFromEvent)
   window.removeEventListener('lh-agent-sessions-open', openSessionsFromEvent)
@@ -1133,66 +1175,45 @@ function askFromEvent(e) {
 </script>
 
 <template>
-  <div
-    class="agent-root"
-    :class="{ 'agent-embedded': embedded }"
-    :style="embedded ? EMBEDDED_ROOT_STYLE : null"
-  >
-    <!-- 悬浮入口（仅抽屉模式；嵌入模式下页面本身就是入口） -->
-    <transition v-if="!embedded" name="fab">
-      <button v-if="!open" ref="launcherRef" class="fab" :class="{ 'fab--pet': isFireflySkin }" type="button"
-        :aria-label="isFireflySkin ? (configured ? '打开流萤智能体' : '打开流萤智能体（未配置模型）') : undefined"
-        @click="openPanel">
-        <template v-if="isFireflySkin">
-          <span class="fab-pet-art" aria-hidden="true">
-            <img :src="fireflyPet" alt="" draggable="false" decoding="async" />
-          </span>
-          <span class="fab-pet-label">
-            <span class="fab-pet-name">流萤</span>
-            <span class="fab-pet-role">智能体</span>
-            <span v-if="!configured" class="fab-warn" title="未配置模型">!</span>
-          </span>
-        </template>
-        <template v-else>
-          <span class="fab-dot"></span>
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="4" width="16" height="13" rx="3"></rect>
-            <path d="M8 21h8M12 17v4"></path>
-            <path d="M8.5 10.5v3M12 9v4.5M15.5 11.5v2"></path>
-          </svg>
-          <span class="fab-label">智能体</span>
-          <span v-if="!configured" class="fab-warn" title="未配置 API Key">!</span>
-        </template>
-      </button>
-    </transition>
+  <AgentEdgeTab v-if="!embedded && !open && agentLauncherVisible" ref="launcherRef"
+    :host="overlayHost" :toolbar-host="toolbarHost" @open="openPanel" />
+  <el-drawer v-if="!embedded" v-model="open" title="智能体" :with-header="false" append-to-body :append-to="drawerTarget"
+    class="agent-chat-drawer agent-owned-overlay" modal-class="agent-owned-overlay"
+    size="min(480px, 100vw)" @opened="focusDrawer" @closed="restoreLauncherFocus">
+    <div ref="drawerHost" class="agent-drawer-slot"></div>
+  </el-drawer>
 
-    <!-- 抽屉模式的遮罩（嵌入模式没有遮罩：它就是页面本身） -->
-    <div v-if="!embedded && open" class="agent-backdrop" @click="closePanel"></div>
-
-    <!--
-      两种承载方式共用同一套面板内容：
-        · 抽屉模式（默认）：桌面任意页面右下角悬浮球唤起，固定右侧 480px
-        · 嵌入模式：左侧导航「智能体」页整页显示（会话列表常驻左侧一栏）
-      用 CSS 承载而不是两个组件：面板里有上千行对话逻辑，复制一份必然发散，
-      而"智能体在哪都能用"恰恰要求行为完全一致。
-    -->
-    <!-- 嵌入模式用**内联样式**钉死形状：抽屉那套是 position:fixed + 480px，
-         靠 CSS 优先级去覆盖容易受先后顺序影响（实测就没盖住），内联最确定 -->
-    <div
-      class="agent-dock"
-      :class="{ open: open, embedded: embedded }"
-      :style="embedded ? EMBEDDED_DOCK_STYLE : null"
-      :inert="isFireflySkin && !embedded && !open"
-    >
+  <Teleport :to="panelHost" :disabled="!panelHost">
+    <div v-show="visible" class="agent-root agent-dock" :class="{ open, embedded: inline }" :inert="!visible">
       <div class="panel">
-        <!-- 会话版块：新开/切换/删除。会话存在库里，刷新与重启都能接着聊；
-             每个会话还能记住自己用哪个模型档案（下面那排选择器）。
-             嵌入模式（智能体页）下这一块由**页面自己的侧栏**承担（见 AgentSessions.vue），
-             所以这里用 showSessionBar 关掉，避免同一件事有两个入口。 -->
-        <div v-if="showSessionBar" class="session-bar">
-          <button type="button" class="sess-toggle" @click="showSessions = !showSessions">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10" /></svg>
-            会话<template v-if="sessions.length">（{{ sessions.length }}）</template>
+        <header class="panel-head">
+          <div class="head-left">
+            <span class="head-avatar" :class="{ 'firefly-avatar': isFireflySkin }">
+              <img v-if="isFireflySkin" :src="fireflyPet" alt="" draggable="false" decoding="async" />
+              <ChatDotRound v-else aria-hidden="true" />
+            </span>
+            <div>
+              <div class="head-title" :title="conversationTitle">{{ conversationTitle }}</div>
+              <div class="model-status" :title="configured ? currentModelLabel : '未配置模型'">
+                <span class="dot" :class="configured ? 'on' : 'off'"></span>
+                <span>{{ configured ? currentModelLabel : '未配置模型' }}</span>
+              </div>
+            </div>
+          </div>
+          <button v-if="messages.length && (inline || !showSessionBar)" class="icon-btn" type="button" @click="newChat"
+            aria-label="新对话" title="新对话（保留历史记录）">
+            <Plus aria-hidden="true" />
+          </button>
+          <button v-if="!inline" ref="closePanelRef" class="icon-btn" type="button" @click="closePanel" aria-label="收起智能体" title="收起智能体">
+            <Close aria-hidden="true" />
+          </button>
+        </header>
+
+        <!-- 嵌入时由工作台的会话侧栏负责选择和模型切换。 -->
+        <div v-if="showSessionBar && !inline" class="session-bar">
+          <button ref="sessionButton" type="button" class="sess-toggle" :aria-expanded="showSessions" @click="showSessions = !showSessions">
+            <ChatLineSquare aria-hidden="true" />
+            会话 <span v-if="sessions.length">{{ sessions.length }}</span>
           </button>
           <el-select
             v-model="chatProfile"
@@ -1209,58 +1230,38 @@ function askFromEvent(e) {
               :value="p.id"
             />
           </el-select>
-          <button type="button" class="icon-btn" title="新对话" @click="newChat">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
+          <button type="button" class="icon-btn" aria-label="新对话" title="新对话" @click="newChat">
+            <Plus aria-hidden="true" />
           </button>
         </div>
 
-        <div v-if="showSessionBar && showSessions" class="session-list">
-          <div
-            v-for="s in sessions"
-            :key="s.id"
-            class="sess-row"
-            :class="{ on: s.id === sessionId }"
-            @click="switchSession(s.id)"
-          >
-            <span class="sess-title" :title="s.title">{{ s.title || '新对话' }}</span>
-            <span class="sess-meta">{{ s.events }} 条 · {{ s.updatedAt ? s.updatedAt.slice(5, 16) : '' }}</span>
-            <button type="button" class="sess-del" title="删除这个会话及其全部消息" @click.stop="removeSession(s)">✕</button>
+        <div v-if="showSessionBar && !inline && showSessions" class="session-list">
+          <div v-for="s in sessions" :key="s.id" class="sess-row" :class="{ on: s.id === sessionId }">
+            <button type="button" class="sess-select" :aria-current="s.id === sessionId ? 'true' : undefined" @click="switchSession(s.id)">
+              <span class="sess-title" :title="s.title">{{ s.title || '新对话' }}</span>
+              <span class="sess-meta">{{ s.events ?? 0 }} 条<span v-if="s.updatedAt"> · {{ s.updatedAt.slice(5, 16).replace('T', ' ') }}</span></span>
+            </button>
+            <button type="button" class="sess-del" :aria-label="`删除会话 ${s.title || '新对话'}`"
+              title="删除这个会话及其全部消息" @click="removeSession(s)">
+              <Delete aria-hidden="true" />
+            </button>
           </div>
-          <p v-if="!sessions.length" class="hint sess-empty">还没有会话 —— 问一句就会自动建一个</p>
+          <p v-if="!sessions.length" class="sess-empty">发送第一条消息后，会话会自动保存在这里。</p>
         </div>
-
-        <header class="panel-head">
-          <div class="head-left">
-            <span class="head-avatar" :class="{ 'firefly-avatar': isFireflySkin }">
-              <img v-if="isFireflySkin" :src="fireflyPet" alt="" draggable="false" decoding="async" />
-              <template v-else>A</template>
-            </span>
-            <div>
-              <div class="head-title">智能体助手</div>
-              <div class="head-sub">
-                <span class="dot" :class="configured ? 'on' : 'off'"></span>
-                {{ configured ? currentModelLabel : '未配置模型' }}
-              </div>
-            </div>
-          </div>
-          <button v-if="messages.length" class="icon-btn" type="button" @click="newChat" title="新对话（旧对话仍保留在库里）">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
-          </button>
-          <button v-if="!embedded" ref="closePanelRef" class="icon-btn" type="button" @click="closePanel" title="收起">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
-          </button>
-        </header>
 
         <div v-if="!configured" class="cfg-tip">
-          配置聊天模型后即可开始对话。<router-link to="/settings">前往设置</router-link>
+          <span>配置聊天模型后即可开始对话。</span>
+          <el-button type="primary" link :icon="Setting" @click="requestModelSettings">模型设置</el-button>
         </div>
 
-        <div ref="listRef" class="msg-list" @scroll.passive="onMessageScroll">
+        <div ref="listRef" class="msg-list" role="region" aria-label="对话消息" tabindex="0" @scroll.passive="onMessageScroll">
           <div v-if="!messages.length" class="welcome">
-            <p class="welcome-t">你好，我是你的代码学习搭子</p>
-            <p class="welcome-s">可以问我编程和学习问题，回答后会根据这次任务给出后续操作建议。</p>
+            <h3 class="welcome-t">今天想弄懂什么？</h3>
+            <p class="welcome-s">可以直接提问，或粘贴代码、图片和文件一起讨论。</p>
             <div class="chips">
-              <button v-for="s in SUGGESTIONS" :key="s" type="button" class="chip" @click="send(s)">{{ s }}</button>
+              <button v-for="s in SUGGESTIONS" :key="s" type="button" class="chip" @click="send(s)">
+                <span>{{ s }}</span><Right aria-hidden="true" />
+              </button>
             </div>
           </div>
 
@@ -1268,7 +1269,7 @@ function askFromEvent(e) {
             <template v-if="m.role === 'assistant'">
               <div class="avatar av-ai" :class="{ 'firefly-avatar': isFireflySkin }">
                 <img v-if="isFireflySkin" :src="fireflyPet" alt="" draggable="false" decoding="async" />
-                <template v-else>A</template>
+                <ChatDotRound v-else aria-hidden="true" />
               </div>
               <div class="bubble assistant">
                 <AgentRunTrace v-if="m.loading || m.progress?.length" :entries="m.progress || []"
@@ -1276,15 +1277,18 @@ function askFromEvent(e) {
                   @open-source="openRetrievedSource" @inspect="followingLatest = false" />
                 <div v-if="m.error" class="err" role="alert">
                   <span>{{ m.error }}</span>
+                  <button v-if="m.attachmentDraft" type="button" class="act-btn" :disabled="!!input || !!draftFiles.length"
+                    @click="restoreAttachmentDraft(m)">恢复附件草稿</button>
                   <button v-if="sessionId" type="button" class="act-btn" @click="loadSession">重新读取会话</button>
                 </div>
                 <template v-if="!m.loading && !m.error">
                   <details v-if="m.reasoning" class="think">
                     <summary class="think-head">
                       <span class="think-title">模型思考记录</span>
-                      <span class="think-meta">{{ m.reasoning.length }} 字 · 展开查看</span>
+                      <span class="think-meta">{{ m.reasoning.length }} 字</span>
+                      <ArrowDown aria-hidden="true" />
                     </summary>
-                    <div class="think-body">{{ m.reasoning }}</div>
+                    <div class="think-body" tabindex="0">{{ m.reasoning }}</div>
                   </details>
                   <!-- 回答末尾汇总来源；各步骤的来源明细随进度保存，可在处理过程中或历史会话里查看。 -->
                   <div v-for="group in retrievalGroups(m.retrieved)" :key="group.key" class="ref-line" :class="'ref-' + group.key">
@@ -1335,7 +1339,7 @@ function askFromEvent(e) {
                       @click="runReplyAction(m, action, i)">
                       {{ m.actionPending === action.id ? '正在处理…' : action.kind === 'merge_note' && m.mergePending ? '正在融入…' : action.label }}
                     </button>
-                    <button type="button" class="act-btn" @click="copyText(m.content)">复制</button>
+                    <button type="button" class="act-btn" @click="copyText(m.content)"><CopyDocument aria-hidden="true" />复制</button>
                   </div>
                   <p v-if="m.actionError" class="reply-action-error" role="alert">{{ m.actionError }}</p>
                   <p v-else-if="m.actionStatus" class="reply-action-status" role="status">{{ m.actionStatus }}</p>
@@ -1345,7 +1349,11 @@ function askFromEvent(e) {
                 </template>
               </div>
             </template>
-            <div v-else class="bubble user">{{ m.content }}</div>
+            <div v-else class="bubble user"><span>{{ m.content }}</span>
+              <ul v-if="m.attachments?.length" class="sent-attachments" aria-label="已发送附件">
+                <li v-for="(item, index) in m.attachments" :key="index">{{ item.kind === 'image' ? '图片' : '文件' }} · {{ item.name }}{{ item.truncated ? '（已节选）' : '' }}</li>
+              </ul>
+            </div>
           </div>
         </div>
         <div v-if="!followingLatest && messages.length" class="latest-row">
@@ -1429,226 +1437,94 @@ function askFromEvent(e) {
         </div>
 
         <footer class="panel-foot">
+          <ul v-if="draftFiles.length" class="draft-attachments" aria-label="待发送附件">
+            <AgentAttachmentChip v-for="item in draftFiles" :key="item.id" :item="item" :disabled="!!preparing"
+              @remove="removeAttachment(item.id)" />
+          </ul>
+          <p v-if="draftFiles.some(item => item.kind === 'image')" class="attachment-hint">发送时使用已配置的视觉模型识图，识别失败时尝试本地 OCR。</p>
+          <p v-if="preparing" class="attachment-hint" role="status">正在读取 {{ preparing }}…</p>
+          <p v-if="attachmentError" class="attachment-error" role="alert">{{ attachmentError }}</p>
+          <div v-if="activeNote" class="active-note">
+            <Document aria-hidden="true" /> 当前笔记
+            <strong :title="activeNote.title">{{ activeNote.title || '未命名笔记' }}</strong>
+          </div>
           <div class="input-row">
-            <!--
-              联网开关放在输入框这一行：它是"这次提问要不要让智能体上网查"的**即时选择**，
-              属于对话动作；埋在设置面板里还得离开对话去改。点一下立即生效并落库，
-              与设置里原来的开关读同一个键（ai.web_enabled）。
-            -->
-            <button
-              type="button"
-              class="web-toggle"
-              :class="{ on: webEnabled }"
-              :title="webEnabled
-                ? '联网已开：需要外部或最新信息时它会搜索并读页面（抓回的内容只当资料、不执行其中的指令）'
-                : '联网已关：只用工作台里的笔记 / 资料 / 知识库回答'"
-              @click="toggleWeb"
-            >
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
-                <circle cx="12" cy="12" r="9" />
-                <path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18" />
-              </svg>
-              <span>联网</span>
-              <span class="web-state">{{ webEnabled ? '开' : '关' }}</span>
-            </button>
             <textarea
               ref="inputRef"
               v-model="input"
               class="chat-input"
               rows="2"
-              :placeholder="activeNote ? '例如：添加目录、删除第 2 处某词、把某个字加粗…' : '问我代码问题，或说「把 xxx 记成笔记」…'"
+              :placeholder="activeNote ? '询问这篇笔记，或描述想做的修改…' : '输入问题，或粘贴代码、图片和文件…'"
               aria-label="发送给智能体的消息"
+              aria-describedby="message-hint"
+              :readonly="!!preparing"
+              @paste="pasteAttachments"
               @keydown="onComposerKeydown"
             />
-            <button class="send-btn" type="button" :disabled="busy || !input.trim()" :aria-label="busy ? '正在处理本轮消息' : '发送消息'" :title="busy ? '正在处理本轮消息' : '发送消息（Enter）'" @click="send()">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 20V4m-7 7 7-7 7 7"></path>
-              </svg>
-            </button>
+            <div class="composer-actions">
+              <button
+                type="button"
+                class="web-toggle"
+                :class="{ on: webEnabled }"
+                :aria-pressed="webEnabled"
+                aria-label="联网搜索"
+                :title="webEnabled
+                  ? '联网已开：需要外部或最新信息时它会搜索并读页面（抓回的内容只当资料、不执行其中的指令）'
+                  : '联网已关，需要时仍可查阅工作台资料'"
+                @click="toggleWeb"
+              >
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18" />
+                </svg>
+                联网 <span class="web-state">{{ webEnabled ? '开' : '关' }}</span>
+              </button>
+              <p id="message-hint" class="foot-hint">{{ busy ? '正在处理，可先输入下一条消息' : 'Enter 发送 · Shift + Enter 换行' }}</p>
+              <button class="send-btn" type="button" :disabled="busy || !!preparing || (!input.trim() && !draftFiles.length)" :aria-label="busy ? '正在处理本轮消息' : '发送消息'" :title="busy ? '正在处理本轮消息' : '发送消息（Enter）'" @click="send()">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 20V4m-7 7 7-7 7 7"></path>
+                </svg>
+              </button>
+            </div>
           </div>
-          <p class="foot-hint">{{ busy ? '正在处理，可先输入下一条消息' : 'Enter 发送 · Shift + Enter 换行' }}</p>
         </footer>
       </div>
     </div>
+  </Teleport>
 
-    <!-- 保存为笔记对话框 -->
-    <el-dialog v-model="saveVisible" title="保存为笔记" width="560px" top="12vh" destroy-on-close>
-      <div class="save-form">
-        <el-input v-model="saveForm.title" placeholder="笔记标题" maxlength="120" />
-        <el-select v-model="saveForm.categoryId" placeholder="选择分类（可选）" clearable style="width: 100%">
-          <el-option v-for="c in categories" :key="c.id" :label="'　'.repeat(c.depth) + c.name" :value="c.id" />
-        </el-select>
-        <div class="save-preview">
-          <MdPreview :modelValue="fixHtmlQuotes(saveForm.content || '*内容为空*')" :theme="isDark ? 'dark' : 'light'" :sanitize-mermaid="mermaidFrameHtml" previewTheme="github" />
-        </div>
+  <!-- 保存为笔记对话框 -->
+  <el-dialog v-model="saveVisible" title="保存为笔记" append-to-body class="agent-owned-overlay" width="560px" top="12vh" destroy-on-close>
+    <div class="save-form">
+      <el-input v-model="saveForm.title" aria-label="笔记标题" placeholder="笔记标题" maxlength="120" />
+      <el-select v-model="saveForm.categoryId" aria-label="笔记分类" placeholder="选择分类（可选）" clearable style="width: 100%">
+        <el-option v-for="c in categories" :key="c.id" :label="'　'.repeat(c.depth) + c.name" :value="c.id" />
+      </el-select>
+      <div class="save-preview">
+        <MdPreview :modelValue="fixHtmlQuotes(saveForm.content || '*内容为空*')" :theme="isDark ? 'dark' : 'light'" :sanitize-mermaid="mermaidFrameHtml" previewTheme="github" />
       </div>
-      <template #footer>
-        <el-button @click="saveVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saveBusy" @click="doSaveNote">保存</el-button>
-      </template>
-    </el-dialog>
-  </div>
+    </div>
+    <template #footer>
+      <el-button @click="saveVisible = false">取消</el-button>
+      <el-button type="primary" :loading="saveBusy" @click="doSaveNote">保存</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <style scoped>
-.agent-root {
-  position: fixed;
-  right: 22px;
-  bottom: 22px;
-  z-index: 60;
-}
-
-/* 悬浮按钮 */
-.fab {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 46px;
-  padding: 0 16px 0 12px;
-  border: none;
-  border-radius: 999px;
-  background: var(--app-brand);
-  color: #fff;
-  font-size: 14px;
-  font-weight: 500;
-  font-family: inherit;
-  cursor: pointer;
-  box-shadow: 0 8px 24px var(--app-brand-glow);
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
-}
-.fab:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 12px 28px var(--app-brand-glow);
-}
-.fab-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #fff;
-  opacity: 0.9;
-}
-.fab-warn {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffd166;
-  color: #7a5a00;
-  font-size: 11px;
-  font-weight: 700;
-  display: grid;
-  place-items: center;
-}
-
-.fab--pet {
-  --pet-size: 100px;
-  flex-direction: column;
-  gap: 1px;
-  height: auto;
-  padding: 0 3px 2px;
-  border-radius: var(--radius-lg);
-  background: transparent;
-  box-shadow: none;
-  transform: none;
-}
-.fab--pet:hover {
-  box-shadow: none;
-  transform: none;
-}
-.fab--pet:focus-visible {
-  outline: 2px solid var(--app-brand-deep);
-  outline-offset: 3px;
-}
-.fab-pet-art {
-  position: relative;
-  display: block;
-  width: var(--pet-size);
-  height: var(--pet-size);
-  pointer-events: none;
-}
-.fab-pet-art::before {
-  position: absolute;
-  content: '';
-  inset: 14% 5% 4%;
-  background: radial-gradient(ellipse, var(--firefly-aurora), transparent 72%);
-}
-.fab-pet-art img {
-  position: relative;
-  display: block;
+:global(.agent-chat-drawer .el-drawer__body) { padding: 0; overflow: hidden; }
+.agent-drawer-slot, .agent-root, .agent-dock {
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  filter: drop-shadow(0 4px 4px var(--app-brand-glow));
-  animation: firefly-pet-arrive 0.42s ease-out;
-  transition: transform 0.18s ease;
+  min-width: 0;
+  min-height: 0;
 }
-@keyframes firefly-pet-arrive {
-  from { opacity: 0.35; transform: translateY(5px); }
-  to { opacity: 1; transform: none; }
-}
-.fab--pet:is(:hover, :focus-visible) .fab-pet-art img {
-  transform: translateY(-3px);
-}
-.fab-pet-label {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 4px 7px;
-  border: 1px solid var(--app-border);
-  border-radius: 999px;
-  background: var(--app-card);
-  color: var(--app-text-1);
-  box-shadow: 0 2px 8px var(--app-brand-glow);
-  font-size: 11px;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-.fab--pet:is(:hover, :focus-visible) .fab-pet-label {
-  border-color: var(--app-brand);
-}
-.fab-pet-name { font-weight: 700; }
-.fab-pet-role { color: var(--app-text-2); }
-.fab-pet-label .fab-warn { width: 13px; height: 13px; font-size: 9px; }
-
-/* 承载容器：抽屉模式固定右侧一列并带遮罩；嵌入模式就是普通块级元素 */
 .agent-dock {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(480px, 100vw);
-  z-index: 2100;
+  container: chat / inline-size;
   background: var(--app-card);
-  border-left: 1px solid var(--app-border-weak);
-  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.08);
-  transform: translateX(100%);
-  transition: transform var(--dur) var(--ease);
-  pointer-events: none;
-}
-.agent-dock.open {
-  transform: none;
-  pointer-events: auto;
-}
-.agent-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 2050;
-  background: rgba(0, 0, 0, 0.18);
-}
-/* 嵌入模式（左侧导航「智能体」页）：占满页面、无遮罩、无位移 */
-.agent-dock.embedded {
-  position: static;
-  width: 100%;
-  height: 100%;
-  transform: none;
-  pointer-events: auto;
-  border-left: 0;
-  box-shadow: none;
-}
-.agent-embedded {
-  height: 100%;
 }
 .panel {
+  --panel-gutter: clamp(12px, 4cqi, 28px);
+  --message-font: 14px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1656,265 +1532,207 @@ function askFromEvent(e) {
   min-width: 0;
   overflow: auto;
 }
-/* 会话版块：新开/切换/删除 + 本会话的模型选择 */
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-shrink: 0;
+  padding: 14px var(--panel-gutter);
+  border-bottom: 1px solid var(--app-border-weak);
+}
+.head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.head-left > div { min-width: 0; }
+.head-avatar, .avatar {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: var(--app-brand-soft);
+  color: var(--app-brand-deep);
+}
+.head-avatar svg { width: 22px; height: 22px; }
+.head-title, .model-status span:last-child, .sess-title, .active-note strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.head-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--app-text-1);
+  line-height: 1.45;
+}
+.model-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: var(--font-caption);
+  color: var(--app-text-3);
+  line-height: 1.45;
+}
+.dot { width: 6px; height: 6px; flex: none; border-radius: 50%; }
+.dot.on { background: var(--app-brand); }
+.dot.off { background: var(--el-color-warning); }
+
 .session-bar {
   display: flex;
   align-items: center;
   gap: var(--space-sm);
   flex-shrink: 0;
-  flex-wrap: wrap;
-  padding: 6px 12px;
+  padding: 10px var(--panel-gutter);
   border-bottom: 1px solid var(--app-border-weak);
-  background: var(--app-bg);
 }
-.sess-toggle {
+.sess-toggle, .icon-btn, .sess-select, .sess-del {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  height: var(--control-h);
+  padding: 0;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--app-text-2);
-  font-size: 12px;
+  font: inherit;
+  font-size: 13px;
   cursor: pointer;
-  height: var(--control-h);
-  padding: 0 6px;
-  border-radius: 6px;
 }
-.sess-toggle:hover {
-  background: var(--app-card);
-  color: var(--app-text-1);
-}
-.sess-model {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.session-list {
-  max-height: 220px;
-  max-height: min(220px, 25dvh);
-  min-height: 0;
-  overflow-y: auto;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--app-border-weak);
-  background: var(--app-card);
-}
-.sess-row {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 20px;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  cursor: pointer;
-  font-size: 12.5px;
-  color: var(--app-text-2);
-}
-.sess-row:hover {
-  background: var(--app-bg);
-  color: var(--app-text-1);
-}
-.sess-row.on {
+.sess-toggle { padding-inline: var(--space-sm); }
+.icon-btn { width: var(--control-h); }
+.sess-toggle svg, .icon-btn svg { width: 18px; height: 18px; }
+.icon-btn:hover, .sess-toggle:hover, .sess-toggle[aria-expanded="true"] {
   background: var(--app-brand-soft);
   color: var(--app-brand-deep);
-  font-weight: 600;
 }
-.sess-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.sess-model { flex: 1; min-width: 0; }
+.session-list {
+  max-height: min(220px, 25dvh);
+  min-height: 80px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--app-border-weak);
 }
+.sess-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+}
+.sess-select {
+  flex: 1;
+  justify-content: space-between;
+  min-width: 0;
+  padding-inline: 6px;
+}
+.sess-row:hover { background: var(--app-bg); }
+.sess-row.on { background: var(--app-brand-soft); }
+.sess-row.on .sess-title { color: var(--app-brand-deep); font-weight: 600; }
 .sess-meta {
-  font-size: 11px;
-  color: var(--app-text-3);
+  flex: none;
+  font-size: var(--font-caption);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.sess-del {
-  width: 18px;
-  height: 18px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--app-text-3);
-  font-size: 11px;
-  line-height: 1;
-  cursor: pointer;
-  visibility: hidden;
-}
-.sess-row:hover .sess-del,
-.sess-row.on .sess-del {
-  visibility: visible;
-}
-.sess-del:hover {
-  background: color-mix(in srgb, #dc2626 14%, transparent);
-  color: #dc2626;
-}
-.sess-empty {
-  padding: 4px 6px;
-}
-.panel-head {
+.sess-del { width: 30px; height: 30px; color: var(--app-text-3); }
+.sess-del svg { width: 16px; height: 16px; }
+.sess-del:hover { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
+.sess-empty { padding: var(--space-sm); font-size: 13px; color: var(--app-text-2); }
+.cfg-tip {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-shrink: 0;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--app-border);
-}
-.head-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.head-left > div { min-width: 0; }
-.head-avatar {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-  border-radius: 10px;
-  background: linear-gradient(135deg, var(--app-brand), var(--app-brand-2, var(--app-brand)));
-  color: #fff;
-  font-weight: 700;
-  display: grid;
-  place-items: center;
-}
-.head-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--app-text-1);
-}
-.head-sub {
-  font-size: 11.5px;
-  color: var(--app-text-3);
-  display: flex;
-  align-items: center;
-  gap: 5px;
   flex-wrap: wrap;
-  overflow-wrap: anywhere;
-}
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
-}
-.dot.on {
-  background: #22c55e;
-}
-.dot.off {
-  background: #f59e0b;
-}
-.icon-btn {
-  border: none;
-  background: transparent;
-  color: var(--app-text-3);
-  cursor: pointer;
-  font-size: 14px;
-  width: var(--control-h);
-  height: var(--control-h);
-  flex-shrink: 0;
-  border-radius: 7px;
-}
-.icon-btn:hover {
-  background: var(--app-brand-soft);
-  color: var(--app-brand-deep);
-}
-
-.cfg-tip {
-  margin: 10px 14px 0;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--el-color-warning-light-9);
-  border: 1px solid var(--el-color-warning-light-5);
-  color: var(--el-color-warning);
-  font-size: 12px;
+  gap: var(--space-xs);
+  margin: 12px var(--panel-gutter) 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--app-bg);
+  color: var(--app-text-2);
+  font-size: 13px;
   line-height: 1.7;
-}
-.cfg-tip a { color: var(--app-brand-deep); margin-left: 6px; }
-.cfg-tip code {
-  background: rgba(0, 0, 0, 0.06);
-  padding: 0 4px;
-  border-radius: 4px;
-  font-size: 11.5px;
 }
 
 .msg-list {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 110px;
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 14px;
+  padding: var(--panel-gutter);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 22px;
 }
+.msg-list:focus-visible { outline-offset: -2px; }
 .welcome {
-  color: var(--app-text-3);
+  margin: auto;
+  width: min(100%, 620px);
+  flex: none;
+  color: var(--app-text-2);
   font-size: 13px;
 }
 .welcome-t {
-  font-size: 15px;
-  font-weight: 600;
+  font-size: clamp(19px, 4cqi, 24px);
+  font-weight: 650;
   color: var(--app-text-1);
-  margin-bottom: 6px;
+  line-height: 1.4;
+  margin: 0;
 }
-.welcome-s {
-  line-height: 1.7;
-  margin-bottom: 12px;
-}
+.welcome-s { line-height: 1.7; margin: 6px 0 18px; }
 .chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--space-sm);
 }
 .chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
   border: 1px solid var(--app-border);
-  background: var(--app-bg);
+  background: var(--app-card);
   color: var(--app-text-2);
-  font-size: 12px;
-  font-family: inherit;
-  padding: 6px 11px;
-  border-radius: 999px;
+  font: inherit;
+  line-height: 1.6;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
   text-align: left;
 }
+.chip svg { flex: none; width: 16px; height: 16px; color: var(--app-brand-deep); }
 .chip:hover {
-  border-color: var(--app-brand);
+  border-color: color-mix(in srgb, var(--app-brand) 50%, var(--app-card));
   color: var(--app-brand-deep);
   background: var(--app-brand-soft);
 }
 
 .msg {
   display: flex;
-  gap: 8px;
-  flex-shrink: 0;
+  gap: 12px;
+  flex: none;
   min-width: 0;
+  width: min(100%, 840px);
+  margin-inline: auto;
 }
-.msg.user {
-  justify-content: flex-end;
-}
-.embedded .msg-list { padding: 20px clamp(14px, 3vw, 36px); gap: 24px; }
-.embedded .msg, .embedded .welcome { width: 100%; max-width: 920px; margin-inline: auto; }
-.embedded .panel-foot { padding-inline: clamp(14px, 3vw, 36px); }
-.embedded .input-row { max-width: 920px; margin-inline: auto; }
+.msg.user { justify-content: flex-end; }
 .avatar {
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
-  flex-shrink: 0;
-  display: grid;
-  place-items: center;
-  font-size: 12px;
-  font-weight: 700;
-  color: #fff;
-  margin-top: 2px;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
 }
-.av-ai {
-  background: var(--app-brand);
-}
+.avatar svg { width: 18px; height: 18px; }
 .firefly-avatar {
   position: relative;
   overflow: hidden;
@@ -1931,23 +1749,19 @@ function askFromEvent(e) {
   transform-origin: 50% 12%;
 }
 .bubble {
-  max-width: 82%;
-  padding: 10px 12px;
-  border-radius: 12px;
-  font-size: 13.5px;
-  line-height: 1.7;
-  word-break: break-word;
-}
-.bubble.assistant {
-  background: var(--app-bg);
-  border: 1px solid var(--app-border);
+  font-size: var(--message-font);
+  line-height: 1.75;
   color: var(--app-text-1);
 }
 .bubble.user {
-  background: var(--app-brand);
-  color: #fff;
-  border-bottom-right-radius: 4px;
+  max-width: 85%;
+  padding: 10px 14px;
+  border-radius: 12px 12px 4px 12px;
+  background: var(--app-brand-soft);
+  overflow-wrap: anywhere;
 }
+.bubble.user > span { white-space: pre-wrap; }
+html.dark[data-skin="firefly"] .bubble.user { background: var(--app-brand); }
 /* 用户提问保留气泡（一眼能分清谁说的）；AI 回答不套框，直接铺满面板，
    像一篇文档那样读——短栏里再套一层 82% 的气泡，等于把正文挤成 330px。 */
 .bubble.assistant {
@@ -1964,16 +1778,17 @@ function askFromEvent(e) {
 }
 .bubble.assistant .md-body {
   min-width: 0;
+  overflow-x: auto;
 }
 
 /* ---- AI 回答的排版：按"对话内阅读"收档 ----
    全局那套是给笔记页的宽栏调的（正文 15px/1.8、标题 26/21/18px —— 见 style.css 的 `--md-h*`），
    拿到 ~450px 的面板里就又大又散：标题像横幅、段间距过大、表格被挤到逐字换行。
-   这里整体降一档并收紧节奏（正文 13.5px、标题 1.3/1.18/1.06/1em）。
+   窄栏正文 14px，宽栏正文 15px。标题使用 1.3/1.18/1.06/1em。
    注意：全局标题字号带 !important，所以下面这几条字号**也必须带 !important** 才能生效
    —— 光靠"选择器更具体"胜不过 !important。 */
 .bubble.assistant .md-body :deep(.md-editor-preview.md-editor-preview) {
-  font-size: 13.5px;
+  font-size: var(--message-font);
   line-height: 1.72;
   padding: 0;
   background: transparent;
@@ -2055,33 +1870,18 @@ function askFromEvent(e) {
 .bubble.assistant .md-body :deep(.md-editor-preview.md-editor-preview pre) {
   margin: 0.6em 0;
 }
-/* 正文降到 13.5px 后，全局 0.875em 的行内代码只有 11.8px，比正文小太多 */
+/* 窄栏行内代码保持可读。 */
 .bubble.assistant .md-body :deep(.md-editor-preview.md-editor-preview code) {
   font-size: 0.92em;
 }
 
 
-.evt-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 8px;
-}
-.evt {
-  font-size: 11px;
-  color: var(--app-brand-deep);
-  background: var(--app-brand-soft);
-  padding: 3px 8px;
-  border-radius: 999px;
-}
-
-/* 思考过程：折叠块。刻意做得比正文"轻"——虚线感的分隔 + 弱化文字，
-   让它读起来像"过程记录"，而不是回答的一部分（回答才是主视觉）。 */
+/* 多行思考记录默认折叠，避免挤占答复。 */
 .think {
   margin: 0 0 10px;
-  border: 1px dashed var(--app-border);
+  border: 1px solid var(--app-border-weak);
   border-radius: var(--radius);
-  background: var(--app-code-bg);
+  background: var(--app-bg);
 }
 .think-head {
   cursor: pointer;
@@ -2089,13 +1889,16 @@ function askFromEvent(e) {
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--app-text-2);
   user-select: none;
 }
 .think-head:hover {
   color: var(--app-brand-deep);
 }
+.think-head svg { width: 14px; height: 14px; margin-left: auto; }
+.think[open] .think-head svg { transform: rotate(180deg); }
+.think-body:focus-visible { outline-offset: -2px; }
 .think-title {
   font-weight: 600;
 }
@@ -2114,15 +1917,14 @@ function askFromEvent(e) {
   word-break: break-word;
 }
 
-/* 自动检索的透明度提示：刻意比工具角标更轻（工具是"做了事"，这个是"看了什么"）。
-   11px 小字按项目规则用 text-2，不用更弱的 text-3。 */
+/* 回答来源 */
 .ref-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-bottom: 8px;
-  font-size: 11px;
+  font-size: var(--font-caption);
   color: var(--app-text-2);
 }
 
@@ -2153,7 +1955,9 @@ function askFromEvent(e) {
   text-overflow: ellipsis;
 }
 .ref-channels {
-  flex-shrink: 0;
+  max-width: 64%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--app-brand-deep);
 }
 
@@ -2165,32 +1969,7 @@ function askFromEvent(e) {
 .grounding-line ul { margin: 5px 0 0; padding-left: 20px; }
 .grounding-line li { overflow-wrap: anywhere; }
 
-.typing {
-  display: flex;
-  gap: 4px;
-  padding: 3px 0;
-}
-.typing span {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--app-text-3);
-  animation: blink 1.2s infinite;
-}
-.typing span:nth-child(2) {
-  animation-delay: 0.2s;
-}
-.typing span:nth-child(3) {
-  animation-delay: 0.4s;
-}
-@keyframes blink {
-  0%, 80%, 100% {
-    opacity: 0.25;
-  }
-  40% {
-    opacity: 1;
-  }
-}
+/* 错误与恢复操作保留在原消息位置。 */
 .err {
   display: flex;
   flex-direction: column;
@@ -2222,9 +2001,9 @@ function askFromEvent(e) {
 }
 .latest-btn:hover { color: var(--app-brand-deep); border-color: var(--app-brand); }
 .latest-btn svg { width: 14px; height: 14px; }
-.act-btn:focus-visible, .send-btn:focus-visible, .latest-btn:focus-visible, .web-toggle:focus-visible {
+.panel button:focus-visible {
   outline: 2px solid var(--app-brand);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 .msg-actions {
@@ -2234,12 +2013,13 @@ function askFromEvent(e) {
   gap: 8px;
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px dashed var(--app-border);
+  border-top: 1px solid var(--app-border-weak);
 }
 .act-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   min-height: 32px;
   max-width: 100%;
   white-space: normal;
@@ -2254,9 +2034,10 @@ function askFromEvent(e) {
   padding: 4px 12px;
   border-radius: 8px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: border-color var(--dur-fast) ease;
 }
-.act-btn:hover {
+.act-btn svg { width: 14px; height: 14px; }
+.act-btn:hover:not(:disabled) {
   border-color: var(--app-brand);
 }
 .act-btn:disabled { opacity: .6; cursor: not-allowed; }
@@ -2266,7 +2047,7 @@ function askFromEvent(e) {
 .act-btn.primary {
   background: var(--app-brand);
   border-color: var(--app-brand);
-  color: #fff;
+  color: var(--app-card);
   font-weight: 500;
 }
 .msg-actions .act-btn.primary {
@@ -2277,14 +2058,14 @@ function askFromEvent(e) {
 .saved-tag {
   margin-top: 8px;
   font-size: 12px;
-  color: #16a34a;
+  color: var(--app-brand-deep);
 }
 
-/* 待确认的写操作卡片：做得像"一张待办"，并在标题里明说"确认前不会写入" ——
-   这句话本身就是这个功能的价值所在（用户因此敢让 AI 自由发挥）。 */
+/* 与消息正文和输入区对齐，长预览在确认框内滚动。 */
 .pending-box {
   container-type: inline-size;
-  margin: 0 12px 8px;
+  width: min(840px, calc(100% - 2 * var(--panel-gutter)));
+  margin: 0 auto var(--space-sm);
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border));
   border-radius: 10px;
@@ -2296,7 +2077,7 @@ function askFromEvent(e) {
 
 .pending-head {
   margin-bottom: 8px;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--app-brand-deep);
 }
@@ -2411,7 +2192,7 @@ function askFromEvent(e) {
   font-size: 12px;
   line-height: 1.6;
   color: var(--app-text-1);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .pending-btns {
@@ -2436,104 +2217,140 @@ function askFromEvent(e) {
 }
 
 .panel-foot {
-  flex-shrink: 0;
-  border-top: 1px solid var(--app-border);
-  padding: 12px 14px 14px;
+  flex: none;
+  width: 100%;
+  max-width: calc(840px + 2 * var(--panel-gutter));
+  margin-inline: auto;
+  padding: 6px var(--panel-gutter) var(--panel-gutter);
 }
-.input-row {
+.draft-attachments {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-sm);
-  align-items: center;
+  gap: 6px;
+  padding: 2px;
+  margin: 0 0 6px;
+  list-style: none;
+  max-height: 18dvh;
+  overflow-y: auto;
 }
-/* 联网开关：小、贴着输入框，一眼看出开/关 */
+.sent-attachments { padding: 0; margin: 4px 0 0; list-style: none; font-size: 12px; overflow-wrap: anywhere; }
+.attachment-hint, .attachment-error { margin: 0 0 6px; font-size: 12px; color: var(--app-text-2); overflow-wrap: anywhere; }
+.attachment-error { color: var(--el-color-danger); }
+.active-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 var(--space-sm) 2px;
+  color: var(--app-text-2);
+  font-size: var(--font-caption);
+  white-space: nowrap;
+}
+.active-note svg { width: 15px; height: 15px; flex: none; }
+.active-note strong { min-width: 0; font-weight: 600; color: var(--app-brand-deep); }
+.input-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  background: var(--app-card);
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+.input-row:focus-within {
+  border-color: var(--app-brand);
+  box-shadow: 0 0 0 3px var(--app-brand-glow);
+}
+.chat-input {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  min-height: 32px;
+  max-height: min(180px, 30dvh);
+  resize: vertical;
+  line-height: 1.6;
+  border: 0;
+  background: transparent;
+  color: var(--app-text-1);
+  padding: 0 2px;
+  font-size: var(--font-body);
+  font-family: inherit;
+  outline: none;
+}
+.chat-input::placeholder { color: var(--app-text-3); }
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
 .web-toggle {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: var(--control-h);
-  padding: 0 10px;
+  gap: var(--space-xs);
+  height: var(--control-h-inline);
+  padding: 0 9px;
   border: 1px solid var(--app-border);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   background: var(--app-card);
-  color: var(--app-text-3);
-  font-size: 12px;
+  color: var(--app-text-2);
+  font: inherit;
+  font-size: var(--font-caption);
   cursor: pointer;
-  transition: all var(--dur-fast) ease;
   white-space: nowrap;
-}
-.web-toggle:hover {
-  color: var(--app-text-1);
-  border-color: var(--app-border-weak);
 }
 .web-toggle.on {
   color: var(--app-brand-deep);
-  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
+  border-color: var(--app-brand-soft);
   background: var(--app-brand-soft);
 }
-.web-state {
-  font-weight: 600;
-}
-.chat-input {
-  flex: 1 1 180px;
-  min-width: 0;
-  height: 64px;
-  min-height: 38px;
-  max-height: min(180px, 30dvh);
-  resize: vertical;
-  line-height: 1.55;
-  border: 1px solid var(--app-border);
-  border-radius: 10px;
-  background: var(--app-bg);
-  color: var(--app-text-1);
-  padding: 9px 12px;
-  font-size: 13.5px;
-  font-family: inherit;
-  outline: none;
-  transition: border-color 0.15s ease;
-}
-.chat-input:focus {
-  border-color: var(--app-brand);
-}
-/* P4：基础规则里的 outline:none 会抹掉键盘焦点环，这里为键盘导航补回 */
-.chat-input:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--app-brand) 55%, transparent);
-  outline-offset: 2px;
-}
-.chat-input::placeholder {
+.web-toggle:hover { border-color: var(--app-brand); }
+.web-state { font-weight: 600; }
+.foot-hint {
+  margin: 0 0 0 auto;
+  font-size: var(--font-caption);
+  line-height: 1.5;
   color: var(--app-text-3);
+  text-align: right;
 }
 .send-btn {
-  flex-shrink: 0;
+  flex: none;
   width: var(--control-h);
   height: var(--control-h);
   border: none;
-  border-radius: 10px;
+  border-radius: 50%;
   background: var(--app-brand);
-  color: #fff;
+  color: var(--app-card);
   cursor: pointer;
   display: grid;
   place-items: center;
-  transition: opacity 0.15s ease;
 }
-.send-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
+.send-btn:hover:not(:disabled) { background: var(--app-brand-deep); }
+.send-btn:disabled { opacity: .45; cursor: not-allowed; }
 
-@media (max-width: 480px), (max-height: 600px) {
-  .panel-head { padding: 10px; }
-  .msg-list { padding: 10px; }
-  .panel-foot { padding: 8px 10px; }
-  .agent-root:not(.agent-embedded) { right: 12px; bottom: 12px; }
-  .fab--pet { --pet-size: 69px; }
+@container chat (min-width: 640px) {
+  .panel { --message-font: 15px; }
+  .msg-list { gap: var(--space-lg); }
 }
-.foot-hint {
-  margin-top: 8px;
-  font-size: 11px;
-  color: var(--app-text-3);
-  text-align: center;
+@container chat (max-width: 400px) {
+  .head-left, .msg { gap: var(--space-sm); }
+  .head-avatar { width: 32px; height: 32px; }
+  .panel-head, .session-bar { padding-block: var(--space-sm); }
+  .input-row { padding: 9px; }
+  .foot-hint { font-size: 11px; }
+  .sess-toggle { padding-inline: 4px; }
+}
+@container chat (max-width: 340px) {
+  .msg.assistant > .avatar, .sess-meta > span { display: none; }
+  .foot-hint { line-height: 1.4; }
+}
+@media (max-height: 600px) {
+  .panel-head, .session-bar { padding-block: 6px; }
+  .msg-list { padding-block: var(--space-sm); }
+  .panel-foot { padding-bottom: var(--space-sm); }
+  .input-row { gap: var(--space-xs); padding-block: var(--space-sm); }
+  .chat-input { height: 34px; }
 }
 
 .save-form {
@@ -2551,25 +2368,4 @@ function askFromEvent(e) {
   font-size: 13px;
 }
 
-/* 抽屉开关动画 */
-.fab-enter-active,
-.fab-leave-active {
-  transition: opacity 0.18s ease, transform 0.18s ease;
-}
-.fab-enter-from,
-.fab-leave-to {
-  opacity: 0;
-  transform: translateY(8px);
-}
-@media (prefers-reduced-motion: reduce) {
-  .fab--pet,
-  .fab-pet-art img {
-    transition: none;
-    animation: none;
-  }
-  .fab--pet:is(:hover, :focus-visible) .fab-pet-art img,
-  .fab--pet:is(.fab-enter-from, .fab-leave-to) {
-    transform: none;
-  }
-}
 </style>

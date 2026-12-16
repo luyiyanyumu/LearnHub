@@ -8,6 +8,7 @@ import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.dyh.learnhub.ai.AgentContentBatch;
 import org.dyh.learnhub.ai.AgentService;
+import org.dyh.learnhub.dto.AiChatAttachment;
 import org.dyh.learnhub.entity.AgentEvent;
 import org.dyh.learnhub.entity.AgentPendingAction;
 import org.dyh.learnhub.mapper.AgentEventMapper;
@@ -30,6 +31,62 @@ class AgentSessionProgressTest {
     private final AgentSessionService sessions = new AgentSessionService(mock(AgentSessionMapper.class), events,
             actions, mock(LearningActivityService.class));
     private final ObjectMapper json = new ObjectMapper();
+
+    @Test void oldAssistantEnvelopeReadsAsMarkdownWithoutChangingTheEventOrUserExamples() throws Exception {
+        String markdown = "## 合成安装步骤\n\n```powershell\nWrite-Output 'ready'\n```";
+        var options = List.of(Map.of("kind", "copy", "label", "复制示例"),
+                Map.of("kind", "merge_note", "label", "合并", "noteId", 73));
+        String raw = "```json\n" + json.writeValueAsString(Map.of("reply", markdown, "replyActions", options)) + "\n```";
+        var saved = event("assistant", raw);
+        saved.setId(72L);
+        saved.setFinishReason("stop");
+        sessions.append("synthetic-session", "assistant", raw, null, null);
+        var inserted = ArgumentCaptor.forClass(AgentEvent.class);
+        verify(events).insert(inserted.capture());
+        var literal = inserted.getValue();
+        assertEquals(AgentSessionService.ASSISTANT_MARKDOWN_MARKER, literal.getToolCallId());
+        when(events.selectList(any())).thenReturn(List.of(event("user", raw), saved, literal));
+
+        var display = sessions.messagesForDisplay("synthetic-session");
+        assertEquals(raw, display.get(0).get("content"));
+        assertEquals(markdown, display.get(1).get("content"));
+        assertEquals(List.of(Map.of("kind", "copy", "label", "复制示例", "prompt", "", "id", "reply-action-1")),
+                display.get(1).get("replyActions"));
+        assertEquals(raw, display.get(2).get("content"));
+        assertEquals(List.of(), display.get(2).get("replyActions"));
+        var projected = sessions.projection("synthetic-session", 8);
+        assertEquals(List.of(raw, markdown, raw), projected.stream().map(AgentEvent::getContent).toList());
+        assertEquals(saved.getId(), projected.get(1).getId());
+        assertEquals(saved.getFinishReason(), projected.get(1).getFinishReason());
+        assertEquals(raw, saved.getContent());
+    }
+
+    @Test void historicalSuggestionsRespectTruncationAndAnExplicitEmptyActionsEvent() {
+        String content = "{\"reply\":\"合成正文\",\"replyActions\":[{\"kind\":\"save_note\",\"label\":\"保存\"}]}";
+        var truncated = event("assistant", content);
+        truncated.setFinishReason("length");
+        when(events.selectList(any())).thenReturn(List.of(event("user", "一"), truncated, event("user", "二"),
+                event("reply_actions", "{\"actions\":[]}"), event("assistant", content)));
+        var messages = sessions.messagesForDisplay("synthetic-session");
+        assertEquals("合成正文", messages.get(1).get("content"));
+        assertEquals(List.of(), messages.get(1).get("replyActions"));
+        assertEquals("合成正文", messages.get(3).get("content"));
+        assertEquals(List.of(), messages.get(3).get("replyActions"));
+    }
+
+    @Test void attachmentEvidenceStaysWithItsUserEventAndHistoryReturnsOnlyMetadata() {
+        var file = new AiChatAttachment("合成截图.png", "image", "只传给模型的合成识别文字", true, "ocr");
+        sessions.appendUserWithAttachments("synthetic-session", "合成问题", List.of(file));
+        ArgumentCaptor<AgentEvent> saved = ArgumentCaptor.forClass(AgentEvent.class);
+        verify(events).insert(saved.capture());
+        assertEquals(List.of(file), AgentSessionService.attachmentsOf(saved.getValue()));
+        when(events.selectList(any())).thenReturn(List.of(saved.getValue(), event("user", "追问")));
+        var displayed = sessions.messagesForDisplay("synthetic-session");
+        assertEquals("合成问题", displayed.getFirst().get("content"));
+        assertEquals(List.of(file.metadata()), displayed.getFirst().get("attachments"));
+        assertFalse(displayed.toString().contains(file.text()));
+        assertFalse(displayed.get(1).containsKey("attachments"));
+    }
 
     @BeforeEach void initializeActionQueryMetadata() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "synthetic-action-progress"),

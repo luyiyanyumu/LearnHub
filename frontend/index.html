@@ -14,7 +14,8 @@
           var dark = s === 'dark' || (s !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
           var root = document.documentElement
           if (dark) root.classList.add('dark')
-          if (localStorage.getItem('learnhub-skin') === 'firefly') root.setAttribute('data-skin', 'firefly')
+          var skin = localStorage.getItem('learnhub-skin')
+          if (['classic', 'mono', 'firefly'].includes(skin)) root.setAttribute('data-skin', skin)
         } catch (e) {}
       })()
     </script>

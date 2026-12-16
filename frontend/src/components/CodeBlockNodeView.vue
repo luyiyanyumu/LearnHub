@@ -5,8 +5,12 @@ import { EditorState, Compartment, Transaction } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language'
-import { ArrowDown, ArrowUp, Check, DocumentCopy, Edit, FullScreen, Share, View } from '@element-plus/icons-vue'
-import MermaidPreview from './MermaidPreview.vue'
+import { ArrowDown, ArrowUp, Check, DocumentCopy, Edit, FullScreen, RefreshRight, Share, VideoPlay, View } from '@element-plus/icons-vue'
+import HtmlDemoPreview from './HtmlDemoPreview.vue'
+import { closeHistory } from '@tiptap/pm/history'
+import NoteDiagramPreview from './NoteDiagramPreview.vue'
+import { noteDiagramKind, parseNoteDiagram } from '../utils/noteDiagramCodec.js'
+import { prepareDiagram } from '../utils/noteDiagramEditor.js'
 import { codeBlockChange, codeBlockDocument } from '../utils/codeBlockViewState.js'
 import { createCodeBlockViewport } from '../utils/codeBlockViewport.js'
 import { highlightCodeBlockLines, loadCodeBlockLanguage } from '../utils/codeBlockHighlight.js'
@@ -17,6 +21,33 @@ const host = ref(null)
 const view = shallowRef(null)
 const languageSelect = ref(null)
 const diagramPreview = ref(null)
+const studio = shallowRef(null)
+const diagramTitle = computed(() => {
+  const kind = noteDiagramKind(props.node.attrs.code)
+  return kind === 'mindmap' ? '思维导图' : kind === 'flowchart' ? '流程图' : 'Mermaid 图表'
+})
+const diagram = computed(() => {
+  if (!isMermaid.value || showSource.value || collapsed.value || !previewActive.value) return null
+  const model = parseNoteDiagram(props.node.attrs.code)
+  return model && prepareDiagram(model)
+})
+function openDiagram(editable, initial) {
+  if (!diagram.value) return diagramPreview.value?.openViewer()
+  if (editable && readonly) return
+  studio.value = { model: diagram.value, editable, initial, original: props.node.attrs.code }
+}
+function commitDiagram(code) {
+  const editor = props.editor
+  if (!studio.value?.editable || readonly || disposed || !previewActive.value || editor.isDestroyed || !editor.isEditable) return false
+  const pos = props.getPos()
+  if (!Number.isInteger(pos)) return false
+  const current = editor.state.doc.nodeAt(pos)
+  if (current?.type.name !== props.node.type.name || current.attrs.language !== props.node.attrs.language || current.attrs.code !== studio.value.original || !isMermaid.value) return false
+  const tr = editor.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, code })
+  editor.view.dispatch(closeHistory(tr))
+  editor.view.dispatch(closeHistory(editor.state.tr).setMeta('addToHistory', false))
+  return true
+}
 const controlsMounted = ref(false)
 const languageOptionsMounted = ref(false)
 const previewActive = ref(true)
@@ -26,7 +57,33 @@ const collapsed = ref(false)
 const copied = ref(false)
 const mermaidMode = ref('preview')
 const isMermaid = computed(() => String(props.node.attrs.language || '').toLowerCase() === 'mermaid')
-const showSource = computed(() => !isMermaid.value || mermaidMode.value === 'source')
+const isHtml = computed(() => /^html?$/i.test(String(props.node.attrs.language || '').trim()))
+const htmlRun = ref(0)
+const autoHtml = ref(false)
+const htmlSourceRequested = ref(false)
+const wantsHtml = computed(() => autoHtml.value && isHtml.value && !htmlSourceRequested.value && !!props.node.attrs.code?.trim())
+const showSource = computed(() => !wantsHtml.value && !htmlRun.value && (!isMermaid.value || mermaidMode.value === 'source'))
+
+function runHtml() {
+  if (!isHtml.value || !previewActive.value || disposed || props.editor.isDestroyed || !props.node.attrs.code?.trim()) return
+  collapsed.value = false
+  htmlSourceRequested.value = false
+  htmlRun.value++
+}
+
+function showHtmlSource() {
+  htmlSourceRequested.value = true
+  htmlRun.value = 0
+}
+
+// Keep the user's editor open across keystrokes and viewport callbacks. A new
+// reading session or an explicit run can opt back into the preview.
+watch([() => props.node.attrs.language, () => props.node.attrs.code], showHtmlSource, { flush: 'sync' })
+watch([collapsed, previewActive], ([folded, active]) => {
+  if (folded || !active) { htmlRun.value = 0; studio.value = null }
+  else if (wantsHtml.value) viewport?.refresh()
+}, { flush: 'sync' })
+
 const langComp = new Compartment()
 let disposed = false
 let languageVersion = 0
@@ -43,6 +100,7 @@ const detectedLanguage = computed(() => isAutomatic.value ? detectTerminalCodeLa
 const renderLanguage = computed(() => isAutomatic.value ? detectedLanguage.value : props.node.attrs.language)
 const selectedLanguage = computed(() => isAutomatic.value ? 'auto' : terminalCodeLanguage(props.node.attrs.language) || props.node.attrs.language)
 function languageLabel(value) {
+  if (value === 'html') return 'HTML'
   const language = value === 'auto' ? detectedLanguage.value : value
   const label = TERMINAL_CODE_LANGUAGES.find(option => option.value === language)?.label || language
   if (value !== 'auto') return label
@@ -159,8 +217,20 @@ onMounted(() => {
   viewport = createCodeBlockViewport({
     editor: props.editor,
     element,
-    activate() { readingActive = true; prepareReading() },
-    onActivity(active) { previewActive.value = active; if (active) prepareReading() },
+    activate() {
+      readingActive = true
+      if (wantsHtml.value && !collapsed.value && !htmlRun.value) runHtml()
+      else prepareReading()
+    },
+    onActivity(active, autoPreview = false) {
+      previewActive.value = active
+      if (autoHtml.value !== autoPreview) {
+        autoHtml.value = autoPreview
+        htmlSourceRequested.value = false
+        htmlRun.value = 0
+      }
+      if (active) prepareReading()
+    },
   })
   // Only the selected, visible source editor may take focus after insertion.
   let pos = null
@@ -202,19 +272,20 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
 </script>
 
 <template>
-  <NodeViewWrapper class="code-block-cm" :class="{ 'is-selected': selected, 'is-diagram': isMermaid }" :data-line="node.attrs.dataLine || null">
+  <NodeViewWrapper class="code-block-cm" :class="{ 'is-selected': selected, 'is-diagram': isMermaid, 'is-html': isHtml }" :data-line="node.attrs.dataLine || null">
     <div class="cm-head" contenteditable="false" @mousedown.stop @click.stop @keydown.stop>
       <template v-if="isMermaid">
-        <div class="diagram-heading"><el-icon class="diagram-heading-icon"><Share /></el-icon><span>流程图</span><span class="diagram-format">Mermaid</span></div>
-        <div class="diagram-modes" role="group" aria-label="流程图显示模式">
+        <div class="diagram-heading"><el-icon class="diagram-heading-icon"><Share /></el-icon><span>{{ diagramTitle }}</span><span v-if="diagramTitle !== 'Mermaid 图表'" class="diagram-format">Mermaid</span></div>
+        <div class="diagram-modes" role="group" :aria-label="diagramTitle + '显示模式'">
           <el-button class="diagram-mode" :class="{ 'is-active': mermaidMode === 'preview' }" :icon="View" :aria-pressed="mermaidMode === 'preview'" @click="setMermaidMode('preview')">预览</el-button>
           <el-button class="diagram-mode" :class="{ 'is-active': mermaidMode === 'source' }" :icon="Edit" :aria-pressed="mermaidMode === 'source'" @click="setMermaidMode('source')">源码</el-button>
         </div>
         <div class="diagram-actions">
-          <el-button class="diagram-action diagram-enlarge" text :icon="FullScreen" title="查看大图" aria-label="查看流程图大图" :disabled="collapsed || showSource" @click="diagramPreview?.openViewer()"><span>查看大图</span></el-button>
-          <el-button class="diagram-action" text :icon="copied ? Check : DocumentCopy" :title="copied ? '已复制' : '复制源码'" :aria-label="copied ? '已复制流程图源码' : '复制流程图源码'" @click="copyCode" />
-          <el-button class="diagram-action" text :icon="collapsed ? ArrowDown : ArrowUp" :title="collapsed ? '展开' : '折叠'" :aria-label="collapsed ? '展开流程图' : '折叠流程图'" :aria-expanded="!collapsed" @click="collapsed = !collapsed" />
-          <span class="sr-only" role="status">{{ copied ? '流程图源码已复制' : '' }}</span>
+          <el-button v-if="diagram && !readonly" class="diagram-action diagram-edit" text :icon="Edit" @click="openDiagram(true)">编辑图表</el-button>
+          <el-button class="diagram-action diagram-enlarge" text :icon="FullScreen" title="查看大图" :aria-label="'查看' + diagramTitle + '大图'" :disabled="collapsed || showSource" @click="openDiagram(false)"><span>查看大图</span></el-button>
+          <el-button class="diagram-action" text :icon="copied ? Check : DocumentCopy" :title="copied ? '已复制' : '复制源码'" :aria-label="(copied ? '已复制' : '复制') + diagramTitle + '源码'" @click="copyCode" />
+          <el-button class="diagram-action" text :icon="collapsed ? ArrowDown : ArrowUp" :title="collapsed ? '展开' : '折叠'" :aria-label="(collapsed ? '展开' : '折叠') + diagramTitle" :aria-expanded="!collapsed" @click="collapsed = !collapsed" />
+          <span class="sr-only" role="status">{{ copied ? diagramTitle + '源码已复制' : '' }}</span>
         </div>
       </template>
       <template v-else>
@@ -231,11 +302,21 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
       <!-- 只读时语言是静态标签：没有语言就不显示（跟下拉没选中时的空白一致） -->
       <span v-else-if="node.attrs.language || detectedLanguage" class="cm-lang-text">{{ languageLabel(selectedLanguage) }}</span>
       <span class="cm-head-spacer" />
+      <template v-if="isHtml">
+        <el-button v-if="htmlRun" class="cm-btn" text size="small" :icon="RefreshRight" title="重新运行" aria-label="重新运行" @click="runHtml" />
+        <el-button class="cm-btn html-run" text size="small" :icon="htmlRun ? Edit : VideoPlay" :disabled="!node.attrs.code?.trim()"
+                   :title="htmlRun ? '停止演示并返回源码' : '仅运行你信任的 HTML 代码'" @click="htmlRun ? showHtmlSource() : runHtml()">
+          {{ htmlRun ? '返回源码' : '运行预览' }}
+        </el-button>
+      </template>
       <el-button class="cm-btn" text size="small" @click="copyCode">{{ copied ? '已复制' : '复制代码' }}</el-button>
       <el-button class="cm-btn" text size="small" :aria-expanded="!collapsed" @click="collapsed = !collapsed">{{ collapsed ? '展开' : '折叠' }}</el-button>
       </template>
     </div>
-    <MermaidPreview v-if="isMermaid" ref="diagramPreview" v-show="!collapsed && !showSource" :source="node.attrs.code || ''" :active="previewActive && !collapsed && !showSource" />
+    <HtmlDemoPreview v-if="htmlRun && isHtml && previewActive && !collapsed" :key="htmlRun" :source="node.attrs.code" />
+    <NoteDiagramPreview v-if="isMermaid" ref="diagramPreview" :model="diagram" :source="node.attrs.code || ''"
+                        :active="previewActive && !collapsed && !showSource" :studio="studio" :commit="commitDiagram"
+                        @edit="openDiagram(!readonly, $event)" @close="studio = null" />
     <div v-if="isMermaid" v-show="!collapsed && showSource" class="diagram-source-meta" contenteditable="false">
       <span>{{ readonly ? '查看源码' : '编辑源码后，切换预览查看效果' }}</span>
       <el-select v-if="!readonly && controlsMounted" ref="languageSelect" class="cm-lang" size="small" :model-value="selectedLanguage" aria-label="代码语言" filterable @change="changeLang" @visible-change="open => { if (open) languageOptionsMounted = true }">
@@ -264,6 +345,7 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
 .diagram-mode.el-button.is-active { background: var(--app-brand-soft); color: var(--app-brand-deep); font-weight: 600; }
 .diagram-actions { display: flex; align-items: center; gap: 4px; }
 .diagram-action.el-button { height: 32px; min-width: 32px; padding: 8px; margin: 0; color: var(--app-text-2); font-size: 14px; }
+.diagram-edit.el-button { font-size: 13px; color: var(--app-brand-deep); background: var(--app-brand-soft); }
 .diagram-enlarge.el-button { font-size: 12px; }
 .diagram-action.el-button:not(:disabled):hover { background: var(--app-brand-soft); color: var(--app-brand-deep); }
 .diagram-mode.el-button:focus-visible, .diagram-action.el-button:focus-visible { outline: 2px solid var(--app-brand); outline-offset: 2px; }
@@ -290,6 +372,9 @@ onBeforeUnmount(() => { disposed = true; viewport?.dispose(); languageVersion++;
 .cm-lang-text { font: 12px/1 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--app-text-2); padding: 2px 2px; user-select: none; }
 .cm-head-spacer { flex: 1; }
 .cm-btn.el-button { height: 28px; margin-left: 0; font-size: 12px; color: var(--app-text-2); padding: 2px 8px; }
+.cm-btn.html-run:not(:disabled) { color: var(--app-brand); font-weight: 600; }
+.is-html .code-block-cm-host { max-height: min(56vh, 520px); overflow: auto; }
+.is-html .cm-lang { width: 92px; }
 .cm-btn:hover { background: color-mix(in srgb, var(--app-text-1) 8%, transparent); color: var(--app-text-1); }
 .cm-btn:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
 @media (max-width: 480px) { .cm-head { padding: 6px; gap: 4px; } .cm-lang { width: 106px; } .cm-btn.el-button { padding: 2px 6px; } }

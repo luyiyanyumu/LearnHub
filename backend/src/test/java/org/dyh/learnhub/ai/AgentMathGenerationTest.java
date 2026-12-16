@@ -70,8 +70,6 @@ class AgentMathGenerationTest {
         String question = "把相似度整理成笔记；解释数学定义并保留具体编程实现。";
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn(customizedPrompt);
         when(sessions.ensure(null, null, question)).thenReturn("synthetic-math-session");
-        when(contexts.build(question, RetrievalContextService.MAX_PASSAGES, "fused", false, false))
-                .thenReturn(RetrievalContextService.Context.empty());
         answer(BODY);
         AiChatRequest request = new AiChatRequest();
         request.setMessage(question);

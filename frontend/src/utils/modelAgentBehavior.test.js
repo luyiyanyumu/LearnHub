@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import * as icons from '@element-plus/icons-vue'
+import * as agentLauncher from '../composables/useAgentLauncher.js'
+import * as chatAttachments from '../composables/useChatAttachments.js'
 import * as profileView from './modelProfileView.js'
 import * as noteMerge from './agentNoteMerge.js'
 import * as noteEdit from './agentNoteEdit.js'
@@ -32,6 +35,7 @@ test('restored sessions retain their chat profile when model profiles arrive bef
   const sessions = deferred(), profiles = deferred(), events = []
   window.addEventListener('lh-agent-current', event => events.push(event.detail))
   const modules = {
+    '@element-plus/icons-vue': icons,
     vue, 'vue-router': { useRouter: () => ({}) },
     'element-plus': { ElMessage: {}, ElMessageBox: {} },
     '../api': { aiApi: { async status() { return { configured: true } }, async session() { return { messages: [] } } },
@@ -45,6 +49,9 @@ test('restored sessions retain their chat profile when model profiles arrive bef
     '../utils/agentNoteEdit': noteEdit, '../utils/retrievalDisplay': retrievalDisplay,
     '../utils/groundingDisplay': { groundingDisplay }, '../utils/modelProfileView': profileView,
     '../composables/useTheme': { isDark: vue.ref(false) },
+    '../composables/useAgentLauncher.js': agentLauncher,
+    '../composables/useChatAttachments.js': chatAttachments,
+    '../composables/useAgentWorkspace.js': { agentWorkspaceDraft: vue.ref(false) },
     '../composables/useNoteTabs.js': { noteTabs: vue.ref([]) },
   }
   const renderer = vue.createRenderer({

@@ -3,6 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import { buildMarkdownOutline } from '../utils/markdownOutline.js'
 
 const source = readFileSync(new URL('./MarkdownContinuousView.vue', import.meta.url), 'utf8')
 const compiled = compileScript(parse(source).descriptor, { id: 'markdown-scroll-test' }).content
@@ -58,6 +59,8 @@ function reader(sectionCount, options = {}) {
       const node = { nodeType: 1, dataset: { mdScrollSection: String(row.index) }, closest() { return this },
         getBoundingClientRect: () => ({ top: sectionTop(row.index), bottom: sectionTop(row.index) + height, height }),
         contains: target => target.sectionIndex === row.index,
+        querySelector: selector => selector === '[data-md-body]' ? { sectionIndex: row.index,
+          querySelectorAll: selector => node.querySelectorAll(selector) } : null,
         querySelectorAll: selector => {
           const button = (dataset, offset, id) => ({
             id, dataset, sectionIndex: row.index,
@@ -65,6 +68,9 @@ function reader(sectionCount, options = {}) {
             focus: () => { document.activeElement = node; focused.push(row.index) },
             setAttribute() {}, removeAttribute() {},
           })
+          if (selector === 'p' || selector === 'h1,h2,h3,h4,h5,h6')
+            return (options.outlines || []).filter(item => item.sectionIndex === row.index && !!item.id === (selector !== 'p'))
+              .map(item => ({ ...button({}, item.offset, item.id), textContent: item.text }))
           if (selector === 'button[data-review-block]' || selector === 'button[data-code-source-block]') {
             const field = selector.includes('review-block') ? 'reviewBlock' : 'codeSourceBlock'
             return (options.buttons || []).filter(item => item.sectionIndex === row.index && field in item.dataset)
@@ -87,8 +93,86 @@ function reader(sectionCount, options = {}) {
     querySelector: selector => sections().find(item => selector.includes(`"${item.dataset.mdScrollSection}"`)),
     getBoundingClientRect: () => ({ top: -scroller.scrollTop }) })
   return { state, rendered, targeted, pageChanges, focused, positions, document, scroller, sections, key, active, initialPosition,
-    jump: exposed.jumpToSection, review: exposed.jumpToReviewBlock, capture: exposed.captureReadingPosition, close: () => app.unmount() }
+    jump: exposed.jumpToSection, review: exposed.jumpToReviewBlock, search: exposed.jumpToSearchMatch, outline: exposed.jumpToOutlineEntry,
+    capture: exposed.captureReadingPosition, close: () => app.unmount() }
 }
+
+test('an outline jump keeps keyboard focus and follows the selected heading after images above it load', async () => {
+  let y = 447
+  const h = reader(54, { rememberPosition: true, outlines: [
+    { sectionIndex: 39, id: '示例-1', offset: () => 33 },
+    { sectionIndex: 40, id: '示例', offset: () => 55 },
+    { sectionIndex: 40, id: '示例-1', offset: () => y },
+  ] })
+  try {
+    const button = {}
+    h.document.activeElement = button
+    const [, entry] = buildMarkdownOutline({ markdown: '# 示例\n\n## **示例**' })
+    assert.equal(await h.outline({ ...entry, section: 40, page: 323 }), 'heading')
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + y)
+    assert.equal(h.document.activeElement, button)
+    assert.equal(h.capture().sectionIndex, 40)
+    assert.ok(h.rendered.every(index => index === 0 || index >= 39 && index <= 41))
+    y += 267
+    await h.state.updateViewport()
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + y)
+    h.state.releaseRestore()
+    y += 30
+    await h.state.updateViewport()
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + y - 30)
+  } finally { h.close() }
+})
+
+test('a plain numbered heading jumps to its paragraph even when repeated in one document', async () => {
+  const h = reader(1, { ordinaryMarkdown: true, outlines: [
+    { sectionIndex: 0, text: '第一章 开始', offset: () => 32 },
+    { sectionIndex: 0, text: '合成正文。', offset: () => 146 },
+    { sectionIndex: 0, text: '第一章 开始', offset: () => 454 },
+    { sectionIndex: 0, text: '<!-- 合成注释 -->', offset: () => 494 },
+    { sectionIndex: 0, text: '第二章 实验', offset: () => 536 },
+  ] })
+  try {
+    const [, entry, afterComment] = buildMarkdownOutline({
+      markdown: '第一章 开始\n\n合成正文。\n\n第一章 **开始**\n\n<!-- 合成注释 -->\n\n第二章 实验',
+    })
+    assert.equal(await h.outline(entry), 'heading')
+    assert.equal(h.scroller.scrollTop, 454)
+    assert.equal(await h.outline(afterComment), 'heading')
+    assert.equal(h.scroller.scrollTop, 536)
+    assert.equal(await h.outline({ section: 0, page: 1 }), false)
+  } finally { h.close() }
+})
+
+test('a PDF bookmark without a Markdown title selects only its verified source page inside the requested section', async () => {
+  const h = reader(54, { rememberPosition: true })
+  try {
+    assert.equal(await h.outline({ section: 40, page: 324 }), 'page')
+    assert.equal(h.scroller.scrollTop, 40 * 1200 + 450)
+    assert.deepEqual(h.capture(), { sectionIndex: 40, anchorId: 'source-page-324', offset: 0 })
+    assert.deepEqual(h.focused, [])
+    assert.equal(await h.outline({ section: 40, page: 329 }), false)
+    assert.equal(await h.outline({ section: 54, page: 433 }), false)
+    const pending = h.outline({ section: 41, page: 329 })
+    h.key.value = 'new-version'
+    assert.equal(await pending, false)
+  } finally { h.close() }
+})
+
+test('a far full-text match mounts only its window and scrolls to the range without taking keyboard focus', async () => {
+  const h = reader(54, { ordinaryMarkdown: true, rememberPosition: true })
+  try {
+    const field = {}
+    h.document.activeElement = field
+    assert.equal(await h.search(51, body => ({
+      startContainer: body,
+      getBoundingClientRect: () => ({ top: 51 * 1200 + 300 - h.scroller.scrollTop }),
+    })), 'search')
+    assert.equal(h.scroller.scrollTop, 51 * 1200 + 300)
+    assert.equal(h.document.activeElement, field)
+    assert.equal(h.capture().sectionIndex, 51)
+    assert.ok(h.rendered.every(index => index === 0 || index >= 50 && index <= 52))
+  } finally { h.close() }
+})
 
 test('the whole document is scrollable from the first paint and only the visible window renders', async () => {
   const h = reader(54)

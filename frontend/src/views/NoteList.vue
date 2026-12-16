@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Document, Download, Folder, MoreFilled, Plus, Search } from '@element-plus/icons-vue'
+import { ArrowDown, Download, Folder, FolderOpened, MoreFilled, Notebook, Plus } from '@element-plus/icons-vue'
 import { categoryApi, tagApi, noteApi, folderApi, saveBlob } from '../api'
 import FolderExplorerToolbar from '../components/FolderExplorerToolbar.vue'
 import FolderMoveDialog from '../components/FolderMoveDialog.vue'
@@ -39,6 +39,7 @@ const foldersLoading = ref(false)
 const selectedFolder = ref(folderExplorerScope(route.query))
 const selectedIds = ref([])
 const noteTable = ref(null)
+const expandedEntry = ref(null)
 const explorerToolbar = ref(null)
 const moveVisible = ref(false)
 const moveIds = ref([])
@@ -75,6 +76,7 @@ function selectFolder(value) {
 }
 
 function clearDirectorySelection() {
+  expandedEntry.value = null
   noteTable.value?.clearSelection()
   selectedIds.value = []
   moveVisible.value = false
@@ -311,13 +313,18 @@ async function reloadMeta() {
 
 <template>
   <div class="page notes-page">
-    <header class="notes-heading">
-      <div class="notes-heading-copy">
+    <header class="head notes-heading">
+      <div>
         <h2 class="page-h2">笔记</h2>
-        <span class="notes-description">整理与继续编辑</span>
+        <p class="head-sub" role="status" :aria-busy="loading || foldersLoading">
+          <template v-if="loadError">笔记数量暂不可用</template>
+          <template v-else>
+            <template v-if="selectedFolder !== null">{{ visibleFolderCount }} 个文件夹 · </template>{{ total }} 篇笔记
+          </template>
+        </p>
       </div>
       <div class="notes-heading-actions">
-        <el-button :icon="Download" :loading="importing" title="导入 Markdown / HTML 文件" @click="pickImport">导入</el-button>
+        <el-button :icon="Download" :loading="importing" title="导入 Markdown、纯文本或 HTML 文件" @click="pickImport">导入</el-button>
         <el-button type="primary" :icon="Plus" @click="openNew">新建笔记</el-button>
       </div>
       <input ref="importInput" type="file" multiple hidden :accept="IMPORT_ACCEPT" @change="onImportChosen" />
@@ -326,49 +333,31 @@ async function reloadMeta() {
     <el-card class="note-workspace note-content" shadow="never" v-loading="loading || exporting || importing">
       <FolderExplorerToolbar
         ref="explorerToolbar"
+        v-model:keyword="query.kw"
         kind="note"
         :folders="folders"
         :model-value="selectedFolder"
         :loading="foldersLoading"
+        :filtered="!!(query.categoryId || query.tagId)"
         @update:model-value="selectFolder"
         @changed="foldersChanged"
-      />
-    <div class="toolbar note-toolbar" role="search" aria-label="筛选笔记">
-      <el-input
-        v-model="query.kw"
-        placeholder="搜索标题 / 内容"
-        aria-label="搜索笔记标题或内容"
-        class="note-search"
-        :prefix-icon="Search"
-        clearable
-        @keyup.enter="search"
-        @clear="search"
+        @search="search"
+        @reset="resetFilter"
       >
-        <template #append>
-          <el-button @click="search">搜索</el-button>
+        <template #filters>
+          <el-select v-model="query.categoryId" placeholder="全部分类" aria-label="按分类筛选" clearable @change="search">
+            <el-option v-for="c in categories" :key="c.id" :label="'　'.repeat(c.depth) + c.name" :value="c.id" />
+          </el-select>
+          <el-select v-model="query.tagId" placeholder="全部标签" aria-label="按标签筛选" clearable @change="search">
+            <el-option v-for="t in tags" :key="t.id" :label="t.name" :value="t.id" />
+          </el-select>
         </template>
-      </el-input>
-      <el-button v-if="query.categoryId || query.tagId || query.kw" text class="reset-filter" @click="resetFilter">重置筛选</el-button>
-      <div class="note-filters">
-      <el-select v-model="query.categoryId" placeholder="全部分类" aria-label="按分类筛选" clearable class="note-filter" @change="search">
-        <el-option v-for="c in categories" :key="c.id" :label="'　'.repeat(c.depth) + c.name" :value="c.id" />
-      </el-select>
-      <el-select v-model="query.tagId" placeholder="全部标签" aria-label="按标签筛选" clearable class="note-filter" @change="search">
-        <el-option v-for="t in tags" :key="t.id" :label="t.name" :value="t.id" />
-      </el-select>
-      </div>
-    </div>
-
-        <div class="folder-context">
-          <div class="folder-context-title">
-            <span class="directory-count"><template v-if="selectedFolder !== null"><b>{{ visibleFolderCount }}</b> 个文件夹 <span aria-hidden="true">·</span> </template><b>{{ total }}</b> 篇笔记</span>
-          </div>
-          <div v-if="selectedIds.length" class="selection-actions">
-            <span class="selection-count">已选 {{ selectedIds.length }} 篇</span>
-            <el-button @click="openMove()">移动到…</el-button>
-            <el-button text @click="noteTable?.clearSelection()">取消选择</el-button>
-          </div>
-        </div>
+        <template v-if="selectedIds.length" #selection>
+          <span role="status">已选 {{ selectedIds.length }} 篇</span>
+          <el-button :icon="FolderOpened" @click="openMove()">移动到</el-button>
+          <el-button text @click="noteTable?.clearSelection()">取消选择</el-button>
+        </template>
+      </FolderExplorerToolbar>
       <StateView
         v-if="loadError && !loading"
         state="error"
@@ -382,84 +371,82 @@ async function reloadMeta() {
         ref="noteTable"
         :data="explorerRows"
         row-key="__explorerKey"
-        class="note-table"
+        class="note-table explorer-table"
+        :aria-label="folderTitle"
+        :scrollbar-tabindex="0"
+        scrollbar-always-on
         :row-class-name="({ row }) => isExplorerFolder(row) ? 'explorer-folder-row' : ''"
         @selection-change="onSelectionChange"
         @row-dblclick="onRowDoubleClick"
       >
         <el-table-column type="selection" width="44" :selectable="row => !isExplorerFolder(row)" />
-        <el-table-column label="名称" min-width="300">
+        <el-table-column label="名称" class-name="entry-cell" min-width="248">
           <template #default="{ row }">
-            <div v-if="isExplorerFolder(row)" class="explorer-folder-name">
-              <span class="entry-icon folder-entry-icon"><el-icon><Folder /></el-icon></span>
-              <div class="explorer-folder-label">
-                <button type="button" class="title-link folder-link" :title="`打开文件夹 ${row.name}`" @click.stop="openRow(row)">{{ row.name }}</button>
-                <div class="summary">{{ folderSummary(row) }}</div>
+            <div class="note-entry">
+              <el-icon v-if="isExplorerFolder(row)" class="entry-icon folder-entry-icon" aria-hidden="true"><Folder /></el-icon>
+              <el-icon v-else class="entry-icon document-entry-icon" aria-hidden="true"><Notebook /></el-icon>
+              <div class="entry-label">
+                <button type="button" class="title-link" :title="isExplorerFolder(row) ? `打开文件夹 ${row.name}` : row.title"
+                  @click.stop="openRow(row)">{{ isExplorerFolder(row) ? row.name : row.title || '无标题笔记' }}</button>
+                <div v-if="isExplorerFolder(row)" class="summary">{{ folderSummary(row) }}</div>
+                <div v-else-if="row.summary" class="summary" :title="row.summary">{{ row.summary }}</div>
+                <div v-else class="summary compact-only">{{ row.categoryName || '未分类' }}<template v-if="row.updatedAt"> · {{ time(row.updatedAt).slice(0, 10) }}</template></div>
               </div>
-            </div>
-            <div v-else class="note-entry-name">
-              <span class="entry-icon document-entry-icon"><el-icon><Document /></el-icon></span>
-              <div class="note-entry-label">
-                <button type="button" class="title-link" :title="row.title" @click.stop="openRow(row)">{{ row.title }}</button>
-                <div class="summary" :class="{ 'empty-summary': !row.summary }" :title="row.summary || undefined">{{ row.summary || '暂无摘要' }}</div>
-              </div>
+              <el-button text class="compact-toggle" :icon="ArrowDown"
+                :aria-label="`${row.name || row.title || '无标题笔记'} 的详情和操作`" :aria-expanded="expandedEntry === row.__explorerKey"
+                @click.stop="expandedEntry = expandedEntry === row.__explorerKey ? null : row.__explorerKey" />
             </div>
           </template>
         </el-table-column>
-        <el-table-column v-if="selectedFolder === null" label="文件夹" min-width="145" show-overflow-tooltip>
+        <el-table-column v-if="selectedFolder === null" label="文件夹" class-name="detail-cell folder-cell" min-width="145" show-overflow-tooltip>
           <template #default="{ row }">{{ folderPath(folders, row.folderId ?? 0) }}</template>
         </el-table-column>
-        <el-table-column label="分类" width="110">
+        <el-table-column label="分类" class-name="detail-cell category-cell" width="110">
           <template #default="{ row }">
-            <span v-if="isExplorerFolder(row)" class="folder-kind">文件夹</span>
-            <el-tag v-else-if="row.categoryName" size="small" type="info">{{ row.categoryName }}</el-tag>
+            <span v-if="isExplorerFolder(row)" class="empty-meta">文件夹</span>
+            <span v-else-if="row.categoryName" class="note-category" :title="row.categoryName">{{ row.categoryName }}</span>
             <span v-else class="empty-meta">未分类</span>
           </template>
         </el-table-column>
-        <el-table-column label="标签" width="150">
+        <el-table-column label="标签" class-name="detail-cell tags-cell" width="168">
           <template #default="{ row }">
             <template v-if="!isExplorerFolder(row)">
               <div v-if="row.tags?.length" class="note-tags" :title="row.tags.map(tag => tag.name).join('、')">
-                <el-tag v-for="t in row.tags.slice(0, 2)" :key="t.id" size="small" class="tag-item" effect="plain"><span>{{ t.name }}</span></el-tag>
+                <el-tag v-for="t in row.tags.slice(0, 2)" :key="t.id" size="small" class="tag-item" :disable-transitions="true">{{ t.name }}</el-tag>
                 <span v-if="row.tags.length > 2" class="extra-tags" :aria-label="`另有 ${row.tags.length - 2} 个标签`">+{{ row.tags.length - 2 }}</span>
               </div>
               <span v-if="!row.tags?.length" class="empty-meta" aria-label="无标签">—</span>
             </template>
           </template>
         </el-table-column>
-        <el-table-column label="更新时间" width="160">
+        <el-table-column label="更新时间" class-name="detail-cell time-cell" width="160">
           <template #default="{ row }"><span class="updated-time">{{ time(row.updatedAt) || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="116" fixed="right">
+        <el-table-column label="操作" class-name="detail-cell actions-cell" width="116" fixed="right" align="center">
           <template #default="{ row }">
             <div class="row-actions">
-            <template v-if="isExplorerFolder(row)">
-              <el-button link type="primary" @click.stop="openRow(row)">打开</el-button>
-              <el-dropdown trigger="click" @command="action => manageFolder(action, row)">
-                <el-button text class="row-more" :aria-label="`${row.name} 的文件夹操作`" @click.stop><el-icon><MoreFilled /></el-icon></el-button>
+              <el-button link type="primary" @click.stop="openRow(row)">{{ isExplorerFolder(row) ? '打开' : '编辑' }}</el-button>
+              <el-dropdown trigger="click" @command="action => isExplorerFolder(row) ? manageFolder(action, row) : onNoteCommand(action, row)">
+                <el-button text class="row-more" :icon="MoreFilled"
+                  :aria-label="isExplorerFolder(row) ? `${row.name} 的文件夹操作` : `${row.title} 的笔记操作`" @click.stop />
                 <template #dropdown>
                   <el-dropdown-menu>
-                    <el-dropdown-item command="create">新建子文件夹</el-dropdown-item>
-                    <el-dropdown-item command="rename">重命名</el-dropdown-item>
-                    <el-dropdown-item command="delete" :disabled="!!row.childrenCount">{{ row.childrenCount ? '含子文件夹，暂不可删除' : '删除文件夹' }}</el-dropdown-item>
+                    <template v-if="isExplorerFolder(row)">
+                      <el-dropdown-item command="create">新建子文件夹</el-dropdown-item>
+                      <el-dropdown-item command="rename">重命名</el-dropdown-item>
+                      <el-dropdown-item command="delete" :disabled="!!row.childrenCount" divided class="delete-menu-item">
+                        {{ row.childrenCount ? '含子文件夹，暂不可删除' : '删除文件夹' }}
+                      </el-dropdown-item>
+                    </template>
+                    <template v-else>
+                      <el-dropdown-item command="move">移动到文件夹…</el-dropdown-item>
+                      <el-dropdown-item command="md" divided>导出 Markdown (.md)</el-dropdown-item>
+                      <el-dropdown-item command="html">导出网页 HTML (.html)</el-dropdown-item>
+                      <el-dropdown-item command="delete" divided class="delete-menu-item">删除笔记</el-dropdown-item>
+                    </template>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
-            </template>
-            <template v-else>
-            <el-button link type="primary" @click.stop="openRow(row)">编辑</el-button>
-            <el-dropdown trigger="click" @command="action => onNoteCommand(action, row)">
-              <el-button text class="row-more" :aria-label="`${row.title} 的笔记操作`" @click.stop><el-icon><MoreFilled /></el-icon></el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item command="move">移动到文件夹…</el-dropdown-item>
-                  <el-dropdown-item command="md" divided>导出 Markdown (.md)</el-dropdown-item>
-                  <el-dropdown-item command="html">导出网页 HTML (.html)</el-dropdown-item>
-                  <el-dropdown-item command="delete" divided class="delete-menu-item">删除笔记</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-            </template>
             </div>
           </template>
         </el-table-column>
@@ -468,17 +455,17 @@ async function reloadMeta() {
           <el-empty v-if="!loadError" :description="query.kw || query.categoryId || query.tagId ? '没有匹配的内容，试试调整筛选条件' : '这里还没有内容，可以新建文件夹、笔记或导入已有笔记'" :image-size="80" />
         </template>
       </el-table>
-      <footer class="notes-footer">
-        <span>双击打开 · 按 Enter 打开所选名称</span>
-      <div v-if="total > query.size" class="pager">
+      <footer v-if="explorerRows.length || total > query.size" class="notes-footer">
+        <span>双击行，或聚焦名称后按 <kbd>Enter</kbd> 打开</span>
         <el-pagination
+          v-if="total > query.size"
           v-model:current-page="query.page"
           :page-size="query.size"
           :total="total"
+          :pager-count="5"
           layout="total, prev, pager, next"
           @current-change="load"
         />
-      </div>
       </footer>
     </el-card>
     <FolderMoveDialog v-model="moveVisible" kind="note" :folders="folders" :ids="moveIds" label="笔记" @moved="onMoved" />
@@ -486,73 +473,39 @@ async function reloadMeta() {
 </template>
 
 <style scoped>
-.notes-page {
-  --notes-controls-inset: 20px;
-  --notes-card-border: 1px;
-  --notes-heading-inset: calc(var(--notes-controls-inset) + var(--notes-card-border));
-  max-width: 1760px;
-  width: 100%;
-  box-sizing: border-box;
-  margin: 0 auto;
-  padding: 24px 28px 96px;
+.notes-page { padding-bottom: 96px; }
+.notes-heading .head-sub { font-variant-numeric: tabular-nums; }
+.notes-heading-actions { display: flex; align-items: center; gap: var(--space-sm); }
+.notes-heading-actions .el-button + .el-button { margin-left: 0; }
+.note-workspace { min-width: 0; container: note-collection / inline-size; }
+.note-workspace :deep(.el-card__body) { padding: 0; }
+.note-table :deep(.el-table__body tr) { height: 66px; }
+.note-table :deep(.el-table__body td) { padding: 10px 0; }
+.note-table :deep(.el-table__body tr:focus-within > td),
+.note-table :deep(.el-table__body tr:has(.el-checkbox.is-checked) > td) { background-color: var(--el-table-row-hover-bg-color); }
+.note-table :deep(.explorer-folder-row .el-checkbox) { visibility: hidden; }
+.note-table :deep(.el-scrollbar__wrap:focus-visible) { outline-offset: -2px; }
+.note-entry { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.entry-icon.el-icon {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  font-size: 19px;
+  background: color-mix(in srgb, currentColor 10%, var(--app-card));
 }
-.notes-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px 24px; margin-bottom: 16px; }
-.notes-heading-copy { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 16px; min-width: 0; }
-.notes-heading .page-h2 { font-size: var(--font-title); line-height: var(--lh-title); letter-spacing: -.04em; }
-.notes-description { color: var(--app-text-3); font-size: var(--font-caption); line-height: var(--lh-caption); }
-.notes-heading-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: var(--space-sm);
-  max-width: calc(100% - var(--notes-heading-inset));
-  margin-inline-start: auto;
-  margin-inline-end: var(--notes-heading-inset);
-}
-.notes-heading-actions :deep(.el-button) { width: var(--control-w); max-width: 100%; height: var(--control-h); padding: 0 12px; border-radius: var(--radius); margin: 0; }
-.note-workspace.el-card { min-width: 0; container: note-collection / inline-size; border-width: var(--notes-card-border); border-radius: var(--radius-xl); box-shadow: var(--shadow-sm); }
-.note-content :deep(.el-card__body) { padding: 0; }
-.note-toolbar { gap: var(--space-sm); margin: 0; padding: 16px var(--notes-controls-inset) 8px; }
-.note-toolbar :deep(.el-input), .note-toolbar :deep(.el-select), .note-toolbar :deep(.el-button) { --el-component-size: var(--control-h); }
-.note-toolbar :deep(.el-select__wrapper) { min-height: var(--control-h); }
-.note-toolbar .note-search { flex: 0 1 var(--control-search-w); width: var(--control-search-w); min-width: 0; max-width: 100%; }
-.note-search :deep(.el-input-group__append) { background: var(--app-card); color: var(--app-text-2); }
-.note-filters { display: flex; flex-wrap: wrap; gap: var(--space-sm); margin-left: auto; min-width: 0; max-width: 100%; }
-.note-filter { width: var(--control-w); max-width: 100%; }
-.note-toolbar > .el-button + .el-button { margin-left: 0; }
-.reset-filter { height: var(--control-h); padding: 0 8px; }
-.note-content :deep(.folder-explorer) { margin: 0; padding: 12px var(--notes-controls-inset); border-bottom: 1px solid var(--app-border-weak); }
-.note-content :deep(.explorer-toolbar) { padding: 0; border: 0; background: transparent; }
-.note-content :deep(.explorer-path) { background: var(--app-bg); }
-.folder-context, .folder-context-title, .selection-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.folder-context { justify-content: space-between; flex-wrap: wrap; gap: 10px; min-height: 36px; padding: 4px 20px 10px; }
-.folder-context-title { min-width: 0; gap: 12px; flex-wrap: wrap; }
-.directory-count { color: var(--app-text-3); font-size: var(--font-caption); white-space: nowrap; }
-.directory-count span { margin: 0 4px; }
-.directory-count b { font-weight: 550; color: var(--app-text-2); font-variant-numeric: tabular-nums; }
-.selection-actions { min-height: var(--control-h); flex-wrap: wrap; gap: var(--space-sm); max-width: 100%; }
-.selection-actions > .el-button:not(.is-text) { width: var(--control-w); max-width: 100%; }
-.selection-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.selection-count { color: var(--app-brand-deep); font-size: var(--font-caption); white-space: nowrap; }
-.note-table.el-table { width: calc(100% - 24px); margin: 0 12px; --el-table-header-bg-color: var(--app-bg); --el-table-border-color: var(--app-border-weak); --el-table-row-hover-bg-color: color-mix(in srgb, var(--app-brand-soft) 55%, var(--app-card)); }
-.note-table :deep(.el-table__header th) { padding: 10px 0; font-weight: 500; }
-.note-table :deep(.el-table__body td) { padding: 12px 0; }
-.note-table :deep(.el-table__inner-wrapper::before) { display: none; }
-.note-table :deep(.el-checkbox__inner) { border-radius: 4px; border-color: color-mix(in srgb, var(--app-text-3) 75%, var(--app-border)); }
-.note-table :deep(.el-checkbox__input.is-checked .el-checkbox__inner),
-.note-table :deep(.el-checkbox__input.is-indeterminate .el-checkbox__inner) { border-color: var(--app-brand); background-color: var(--app-brand); }
-.note-table :deep(.el-table__body tr:focus-within > td) { background-color: var(--el-table-row-hover-bg-color); }
-.title-link {
+.folder-entry-icon { color: color-mix(in srgb, var(--el-color-warning) 80%, var(--app-text-1)); }
+.document-entry-icon { color: var(--app-brand-deep); }
+.entry-label { flex: 1; min-width: 0; line-height: 1.5; }
+.title-link, .summary, .note-category, .note-tags .tag-item :deep(.el-tag__content) {
   display: block;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.title-link {
+  min-height: 24px;
   text-align: left;
   padding: 0;
   border: 0;
@@ -561,90 +514,51 @@ async function reloadMeta() {
   color: var(--app-text-1);
   font-weight: 550;
   cursor: pointer;
-  text-decoration: none;
 }
-
-.title-link:hover {
+.title-link:hover { color: var(--app-brand-deep); }
+.title-link:focus-visible { outline: 2px solid var(--app-brand); outline-offset: 1px; border-radius: 3px; }
+.summary, .empty-meta, .extra-tags { font-size: var(--font-caption); color: var(--app-text-3); }
+.note-category { color: var(--app-text-2); font-size: 13px; }
+.updated-time { font-size: var(--font-caption); color: var(--app-text-2); font-variant-numeric: tabular-nums; }
+.note-tags { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.note-tags .tag-item {
+  min-width: 0;
+  max-width: 100%;
+  height: 22px;
+  padding-inline: 7px;
+  border: 0;
+  background: var(--app-brand-soft);
   color: var(--app-brand-deep);
 }
-.title-link:focus-visible {
-  outline: 2px solid var(--app-brand);
-  outline-offset: 3px;
-  border-radius: 3px;
-}
-.explorer-folder-name, .note-entry-name { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.entry-icon { display: flex; align-items: center; justify-content: center; flex: 0 0 32px; width: 32px; height: 36px; box-sizing: border-box; border-radius: var(--radius); font-size: 20px; }
-.folder-entry-icon { background: var(--app-brand-soft); color: var(--app-brand-deep); }
-.document-entry-icon { background: var(--app-bg); color: var(--app-text-2); border: 1px solid var(--app-border-weak); font-size: 18px; }
-.explorer-folder-label, .note-entry-label { flex: 1; min-width: 0; line-height: 1.5; }
-.folder-kind, .empty-meta { font-size: var(--font-caption); color: var(--app-text-3); }
-.updated-time { font-size: var(--font-caption); color: var(--app-text-2); font-variant-numeric: tabular-nums; }
-.note-table :deep(.explorer-folder-row .el-checkbox) { visibility: hidden; }
-.note-table :deep(.explorer-folder-row) { cursor: default; }
-
-.summary {
-  font-size: 12px;
+.extra-tags { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.row-actions { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.row-actions .is-link { min-height: var(--control-h-inline); font-size: 13px; }
+.row-actions .row-more { width: 32px; height: 32px; padding: 0; font-size: 16px; color: var(--app-text-2); }
+.row-more:hover, .row-more:focus-visible { color: var(--app-brand-deep); background: var(--app-brand-soft); }
+.delete-menu-item:not(.is-disabled) { color: var(--el-color-danger); }
+.notes-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 20px;
+  font-size: var(--font-caption);
   color: var(--app-text-3);
-  margin-top: 4px;
-  line-height: 1.5;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
 }
+.notes-footer kbd { font: inherit; padding: 1px 5px; border: 1px solid var(--app-border); border-radius: 4px; background: var(--app-bg); }
+.notes-footer .el-pagination { min-width: 0; max-width: 100%; overflow-x: auto; margin-left: auto; }
 
-.note-tags { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.note-tags .tag-item { min-width: 0; max-width: 96px; flex: 0 1 auto; }
-.note-tags .tag-item:first-child { flex-shrink: 0; max-width: 64px; }
-.note-tags .tag-item :deep(.el-tag__content), .note-tags .tag-item span { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.extra-tags { flex: 0 0 auto; color: var(--app-text-3); font-size: var(--font-caption); font-variant-numeric: tabular-nums; }
-
-.row-actions { display: flex; align-items: center; gap: 10px; }
-.row-actions :deep(.el-button) { font-size: 12px; }
-.row-more.el-button { width: 32px; height: 32px; padding: 0; margin: 0; color: var(--app-text-3); }
-.row-more.el-button:hover, .row-more.el-button:focus-visible { color: var(--app-brand-deep); background: var(--app-brand-soft); }
-.row-more.el-button:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
-.delete-menu-item { color: var(--el-color-danger); }
-.notes-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 12px 20px; margin-top: 4px; border-top: 1px solid var(--app-border-weak); }
-.notes-footer > span { font-size: var(--font-caption); color: var(--app-text-3); }
-.pager { display: flex; justify-content: flex-start; width: max-content; min-width: 0; max-width: 100%; overflow-x: auto; margin-left: auto; }
-.pager :deep(.el-pagination) { flex: 0 0 auto; }
-@media (max-width: 1100px) {
-  .notes-page { padding: 20px 24px 96px; }
-  .notes-heading { gap: 16px; }
+@media (max-width: 540px) {
+  .notes-heading-actions { width: 100%; }
+  .notes-heading-actions .el-button { flex: 1; }
 }
-@media (max-width: 760px) {
-  .notes-page { --notes-controls-inset: 16px; padding: 16px 16px 96px; }
-  .notes-heading { align-items: stretch; flex-direction: column; gap: 12px; margin-bottom: 16px; }
-  .notes-heading .page-h2 { font-size: 26px; }
-  .notes-description { font-size: 12px; }
-  .notes-heading-actions { margin-inline-start: var(--notes-heading-inset); }
-  .notes-heading-actions :deep(.el-button) { flex: 1 1 var(--control-w); min-width: min(var(--control-w), 100%); }
-  .note-toolbar { padding-block-start: 12px; }
-  .note-toolbar .note-search { flex-basis: 100%; max-width: none; width: 100%; }
-  .note-filters { width: 100%; margin-left: 0; }
-  .note-filter { flex: 1 1 var(--control-w); min-width: min(var(--control-w), 100%); width: var(--control-w); }
-  .note-content :deep(.explorer-actions) { justify-content: flex-end; }
-  .folder-context { padding: 4px 16px 10px; }
-  .folder-context-title { gap: 6px 10px; }
-  .note-table.el-table { width: calc(100% - 16px); margin: 0 8px; }
-  .note-table :deep(.el-table__body td) { padding: 12px 0; }
-  .notes-footer { padding: 12px 16px; }
-  .notes-footer > span { width: 100%; }
-  .pager { max-width: 100%; overflow-x: auto; }
-  /* Fixed action cells must join the table's horizontal scroll on narrow screens. */
-  .note-table :deep(.el-table__body-wrapper tr td.el-table-fixed-column--right),
-  .note-table :deep(.el-table__header-wrapper tr th.el-table-fixed-column--right) { position: static !important; right: auto !important; }
-  .note-table :deep(.el-table-fixed-column--right::before),
-  .note-table :deep(.el-table-fixed-column--right::after) { display: none; box-shadow: none !important; }
-}
-/* The collection can be narrow even on a wide screen with navigation open. */
-@container note-collection (max-width: 680px) {
-  .note-toolbar .note-search { flex-basis: 100%; max-width: 100%; }
-  .note-filters { flex: 1 1 100%; margin-left: 0; }
-  .note-filter { flex: 1 1 var(--control-w); min-width: min(var(--control-w), 100%); width: var(--control-w); }
-  .note-table :deep(.el-table-fixed-column--right) { position: static !important; right: auto !important; }
-  .note-table :deep(.el-table-fixed-column--right::before),
-  .note-table :deep(.el-table-fixed-column--right::after) { display: none; box-shadow: none !important; }
+@container note-collection (max-width: 760px) {
+  .notes-footer { padding: 12px; }
+  .notes-footer > span { display: none; }
+  .notes-footer:not(:has(.el-pagination)) { display: none; }
+  .notes-footer .el-pagination { --el-pagination-button-width: 28px; --el-pagination-item-gap: 0; margin-inline: auto; }
+  .notes-footer :deep(.el-pagination__total) { display: none; }
 }
 </style>
+<style scoped src="./explorerCompact.css"></style>

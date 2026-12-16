@@ -56,7 +56,7 @@ public class DocumentBlockRecognition {
             this("此区域识别出多种结构，请对照原图手动核对");
         }
 
-        private AmbiguousCrop(String message) {
+        AmbiguousCrop(String message) {
             super(message);
         }
     }
@@ -85,8 +85,30 @@ public class DocumentBlockRecognition {
                 yield result.blocks().stream().map(block -> new Piece(new Preview(block.text(), "text", method), null, null)).toList();
             }
             case "deepseek_ocr" -> deepSeek(png, method);
-            default -> vision(png, source, method, allowMixedFormula);
+            default -> vision(png, source, method);
         };
+        boolean display = "formula".equals(source.type()) && (source.presentation() == null
+                || !"inline".equals(source.presentation().placement()));
+        Preview result = assemble(pieces, method, display, allowMixedFormula, codeImage);
+        try {
+            DocumentBlockReview.confirm(source, result.contentType(), result.content(), null, null);
+        } catch (IllegalArgumentException | IllegalStateException invalid) {
+            throw new IllegalStateException("识别结果未通过当前内容类型校验，请换一种方式或对照原图修改");
+        }
+        return result;
+    }
+
+    /** A corrected cloud draft is for manual review. It has no permission to replace the existing block. */
+    static Preview correctedPreview(DocumentStructureClient.Result verified) {
+        var result = assemble(visionPieces(verified, "vision"), "vision", true, true, false);
+        if (!Set.of("formula", "markdown").contains(result.contentType())) throw new AmbiguousCrop();
+        DocumentBlockReview.preview(new DocumentBlockReview.Draft("formula", 0, false,
+                result.contentType(), result.content(), null));
+        return result;
+    }
+
+    private static Preview assemble(List<Piece> pieces, String method, boolean display,
+                                    boolean allowMixedFormula, boolean codeImage) {
         var content = pieces.stream().filter(piece -> StringUtils.hasText(piece.preview().content())).toList();
         if (content.isEmpty()) throw new IllegalStateException("此区域未识别到可核对的内容，可换一种识别方式或对照原图修改");
         if (allowMixedFormula && content.size() != pieces.size())
@@ -101,16 +123,11 @@ public class DocumentBlockRecognition {
         } else if (content.size() == 1) {
             result = content.getFirst().preview();
         } else {
-            result = mergeNumberedFormula(source, content);
+            result = display ? mergeNumberedFormula(content) : null;
             if (result == null) {
                 if (!allowMixedFormula) throw new AmbiguousCrop();
                 result = mixedFormulaPreview(content, method);
             }
-        }
-        try {
-            DocumentBlockReview.confirm(source, result.contentType(), result.content(), null, null);
-        } catch (IllegalArgumentException | IllegalStateException invalid) {
-            throw new IllegalStateException("识别结果未通过当前内容类型校验，请换一种方式或对照原图修改");
         }
         return result;
     }
@@ -141,9 +158,8 @@ public class DocumentBlockRecognition {
         return new Preview(markdown, "markdown", method);
     }
 
-    private static Preview mergeNumberedFormula(DocumentIngestionService.Block source, List<Piece> parts) {
-        if (!"formula".equals(source.type()) || parts.size() != 2
-                || source.presentation() != null && "inline".equals(source.presentation().placement())) return null;
+    private static Preview mergeNumberedFormula(List<Piece> parts) {
+        if (parts.size() != 2) return null;
         var formula = parts.getFirst();
         var number = parts.getLast();
         if (formula.number() != null) {
@@ -248,7 +264,7 @@ public class DocumentBlockRecognition {
                 }).toList();
     }
 
-    private List<Piece> vision(byte[] png, DocumentIngestionService.Block source, String method, boolean formulaCrop) {
+    private List<Piece> vision(byte[] png, DocumentIngestionService.Block source, String method) {
         if (DocumentBlockReview.isFigure(source)) {
             var result = vision.analyze(png, "image", TIMEOUT);
             if (!"recognized".equals(result.status()) || result.uncertain()) {
@@ -259,7 +275,11 @@ public class DocumentBlockRecognition {
             String text = StringUtils.hasText(result.questionText()) ? result.questionText() : result.ocrText();
             return List.of(new Piece(new Preview(text, "text", method), null, null));
         }
-        var result = formulaCrop ? vision.recognizeFormulaCrop(png, TIMEOUT) : vision.recognizePage(png, TIMEOUT);
+        var result = "formula".equals(source.type()) ? vision.recognizeFormulaCrop(png, TIMEOUT) : vision.recognizePage(png, TIMEOUT);
+        return visionPieces(result, method);
+    }
+
+    private static List<Piece> visionPieces(DocumentStructureClient.Result result, String method) {
         return result.blocks().stream().map(block -> switch (block.type()) {
             case "figure", "image" -> new Piece(new Preview("", "text", method), null, null);
             case "formula" -> piece(new Preview(block.latex(), "formula", method), block.rect(), block.latex());

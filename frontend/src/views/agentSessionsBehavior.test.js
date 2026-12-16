@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import * as icons from '@element-plus/icons-vue'
+import * as workspace from '../composables/useAgentWorkspace.js'
 import * as profileView from '../utils/modelProfileView.js'
 
 const source = readFileSync(new URL('./AgentSessions.vue', import.meta.url), 'utf8')
@@ -27,7 +29,8 @@ function harness(options = {}) {
   window.addEventListener('lh-agent-switch', event => switches.push({ ...event.detail, saved: values.get('lh-agent-session') }))
   window.addEventListener('lh-agent-session-model', event => modelEvents.push(event.detail))
   const component = factory({
-    vue, '../components/AgentPanel.vue': {}, '../utils/modelProfileView': profileView,
+    '@element-plus/icons-vue': icons,
+    vue, '../composables/useAgentWorkspace.js': workspace, '../utils/modelProfileView': profileView,
     'element-plus': { ElMessage: { success() {} }, ElMessageBox: { async confirm() {} } },
     '../api': { modelApi: {
       sessions: () => pendingList?.promise ?? Promise.resolve(data),
@@ -37,7 +40,7 @@ function harness(options = {}) {
       async setSessionModel(id, profileId) { modelChanges.push({ id, profileId }); if (options.setModel) await options.setModel(id, profileId) },
     } },
   })
-  component.render = () => null
+  component.render = () => vue.h('div', { ref: 'chatHost' })
   const renderer = vue.createRenderer({
     createElement: tag => ({ tag, children: [] }), createText: text => ({ text }), createComment: text => ({ text }),
     insert: (child, parent) => parent.children.push(child), remove() {}, setText() {}, setElementText() {}, patchProp() {}, parentNode: () => null, nextSibling: () => null,
@@ -52,7 +55,7 @@ function harness(options = {}) {
   }
 }
 
-test('first automatic selection persists before notifying the newly mounted panel', async () => {
+test('first automatic selection persists before notifying the shared panel', async () => {
   const h = harness({ saved: 'missing' })
   try {
     await flush()
@@ -60,6 +63,30 @@ test('first automatic selection persists before notifying the newly mounted pane
     assert.equal(h.values.get('lh-agent-session'), 'first')
     assert.deepEqual(h.switches, [{ id: 'first', saved: 'first' }])
   } finally { h.dispose() }
+})
+
+test('an unsent draft or pending first turn keeps its host and receives its session without a switch', async () => {
+  workspace.agentWorkspaceDraft.value = true
+  const h = harness()
+  try {
+    const host = workspace.agentWorkspaceHost.value
+    assert.ok(host)
+    await flush()
+    assert.equal(workspace.agentWorkspaceActive.value, true)
+    assert.equal(h.state.activeId, '')
+    assert.deepEqual(h.switches, [])
+    window.dispatchEvent(new CustomEvent('lh-agent-current', { detail: { id: 'created-by-panel', modelProfileId: '' } }))
+    workspace.agentWorkspaceDraft.value = false
+    await h.state.loadAll()
+    assert.equal(h.state.activeId, 'created-by-panel')
+    assert.equal(workspace.agentWorkspaceHost.value, host)
+    assert.deepEqual(h.switches, [])
+  } finally {
+    workspace.agentWorkspaceDraft.value = false
+    h.dispose()
+  }
+  assert.equal(workspace.agentWorkspaceHost.value, null)
+  assert.equal(workspace.agentWorkspaceActive.value, false)
 })
 
 test('saved selection restores its own model and survives a delayed list omitting a newer selection', async () => {
@@ -166,6 +193,25 @@ test('failed refresh preserves the list and selected conversation', async () => 
     assert.equal(h.state.activeId, 'first')
     assert.equal(h.state.sessions.length, 2)
     assert.equal(h.state.loading, false)
+  } finally { h.dispose() }
+})
+
+test('filtering recent titles does not switch conversations, and selecting a result collapses narrow history', async () => {
+  const h = harness()
+  try {
+    await flush()
+    h.state.historyExpanded = true
+    h.state.search = '  乙  '
+    assert.deepEqual(h.state.matchingSessions.map(row => row.id), ['second'])
+    assert.equal(h.state.activeId, 'first')
+    h.state.chooseSession('second')
+    await flush()
+    assert.equal(h.state.historyExpanded, false)
+    assert.equal(h.switches.at(-1).id, 'second')
+    h.state.search = '不存在'
+    assert.equal(h.state.matchingSessions.length, 0)
+    await h.state.createSession()
+    assert.equal(h.state.matchingSessions[0].id, 'created')
   } finally { h.dispose() }
 })
 

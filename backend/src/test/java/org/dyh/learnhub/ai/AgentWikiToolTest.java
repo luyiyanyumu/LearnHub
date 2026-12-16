@@ -104,6 +104,7 @@ class AgentWikiToolTest {
 
     @Test void agentCanFollowWikiLinksAndReadTheActualSourceWithoutMakingWikiAReference() throws Exception {
         configure();
+        when(grounding.enabled()).thenReturn(true);
         when(wiki.searchView("ReAct", 4)).thenReturn(Map.of("ok", true, "items", List.of(
                 Map.of("pageId", 3, "pageTitle", "ReAct", "topicKey", "entity:react", "sectionKey", "relations"))));
         when(wiki.readPage("entity:react", "relations", 2500)).thenReturn(Map.of("ok", true,
@@ -132,6 +133,7 @@ class AgentWikiToolTest {
 
     @Test void budgetRejectsFurtherWikiCallsButLeavesSourceReadsAvailableAndResetsForTheNextRequest() throws Exception {
         configure();
+        when(grounding.enabled()).thenReturn(true);
         sourceNote();
         when(wiki.searchView(anyString(), anyInt())).thenReturn(Map.of("ok", true, "items", List.of()));
         when(wiki.readPage(anyString(), anyString(), anyInt())).thenReturn(Map.of("ok", true, "sections", List.of()));
@@ -160,8 +162,6 @@ class AgentWikiToolTest {
     @Test void wikiServiceFailureReturnsAnErrorAndDoesNotClaimReadEvidence() throws Exception {
         configure();
         when(wiki.searchView("ReAct", 4)).thenThrow(new IllegalStateException("索引暂不可用"));
-        when(grounding.check(eq(QUESTION), eq(""), eq("按原文回答。"))).thenReturn(
-                GroundingService.Result.skipped("没有原文"));
         var searchRound = toolRound(call("s", "search_wiki", Map.of("query", "ReAct")));
         var finalRound = answer();
         whenChat().thenReturn(searchRound, finalRound);
@@ -172,7 +172,7 @@ class AgentWikiToolTest {
         JsonNode result = allToolResults().getFirst();
         assertFalse(result.path("ok").asBoolean());
         assertTrue(result.path("error").asText().contains("索引暂不可用"));
-        verify(grounding).check(QUESTION, "", "按原文回答。");
+        verify(grounding, never()).check(anyString(), anyString(), anyString());
     }
 
     private JsonNode dispatch(String tool, Map<String, ?> args) throws Exception {
@@ -193,9 +193,6 @@ class AgentWikiToolTest {
         when(client.isConfigured()).thenReturn(true);
         when(sessions.ensure(null, null, QUESTION)).thenReturn("wiki-session");
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("系统提示");
-        // Wiki tools can be explicitly used even if automatic Wiki injection is disabled.
-        when(contexts.build(QUESTION, 8, "fused", false, false)).thenReturn(RetrievalContextService.Context.empty());
-        when(grounding.enabled()).thenReturn(true);
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(
                 new ModelRouting.ModelTarget("test", "test", "http://unused", "dummy", "mock", true));
     }

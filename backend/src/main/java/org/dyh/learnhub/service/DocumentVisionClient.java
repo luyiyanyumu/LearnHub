@@ -20,8 +20,10 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+
+import org.dyh.learnhub.service.DocumentFormulaComparison.Verdict;
 
 /** Stateless visual transcription using the existing formula model profile, never a document-selected URL. */
 @Service
@@ -76,13 +78,19 @@ public class DocumentVisionClient {
             逐块转写这张裁图，使用同样的 JSON 块结构。裁图可能包含多行独立公式、相邻文字或被误标为公式的程序代码。
             程序语句使用 type=code，逐字保留缩进、反斜杠、引号、运算符和冒号等符号。
             按原图阅读顺序输出。独立的公式行分别使用 type=formula，同一公式的多行保留在一个块中。
-            每行的可见名称或说明使用 type=para，放在它原来对应公式的前后。保留公式原有编号。
+            公式有上横线时，逐条看清左右端点，按实际覆盖范围写入 \\overline{...}。只盖右边字母写 P\\overline{Q}，只盖左边字母写 \\overline{P}Q，一条线覆盖两字母才写 \\overline{PQ}。
+            分开的横线分别转写，嵌套横线保留层级。端点模糊或被裁断、无法确认覆盖范围时，设 uncertain=true。
+            仅当原图是按位对齐的算术竖式（含二进制）时，将竖式及其逐行标注放在同一个 type=formula 块。数字逐位分列，保持原图右对齐，保留空位、进位所在行、运算符和横线，不重新计算。
+            竖式的 array 列格式只用 l、c、r，原图中的横线用 \\hline。若有侧边标注，用另一个 array 逐行写 \\text{可见标注}，与数字 array 在同一个 latex 字段内用 \\qquad 隔开，不使用 @{...}。
+            原图单独标出符号位时，保留符号位和其余每一位数字，并把符号位单独放一列。输出前检查每行单元格均有对应的列，空位留空，不为对齐删掉任何数字。
+            竖式之外，每行的可见名称或说明使用 type=para，放在它原来对应公式的前后。保留公式原有编号。
             标签和公式对齐，或多行公式上下排列，都不表示有表格。仅在确实可见表格的行列与单元格时使用 type=table。
             """;
     private final DeepSeekClient client;
     private final ModelRouting routing;
     private final ObjectMapper json = new ObjectMapper();
-    private final ThreadLocal<Optional<ModelRouting.ModelTarget>> recognitionTarget = new ThreadLocal<>();
+    private record Pin(ModelRouting.ModelTarget target, BooleanSupplier stopping) { }
+    private final ThreadLocal<Pin> recognitionTarget = new ThreadLocal<>();
 
     public DocumentVisionClient(DeepSeekClient client, ModelRouting routing) { this.client = client; this.routing = routing; }
 
@@ -133,15 +141,55 @@ public class DocumentVisionClient {
 
     /** Recognizes one whole page and shares the bounded block schema used by structured OCR. */
     DocumentStructureClient.Result recognizePage(byte[] png, Duration timeout) {
-        return recognizeBlocks(png, timeout, "逐块转写这张原件页面。");
+        return recognizeBlocks(png, timeout, "逐块转写这张原件页面。", target(), false);
     }
 
     DocumentStructureClient.Result recognizeFormulaCrop(byte[] png, Duration timeout) {
-        return recognizeBlocks(png, timeout, FORMULA_CROP_INSTRUCTION);
+        var pin = recognitionTarget.get();
+        var budget = new DocumentFormulaComparison.Budget(pin == null ? () -> false : pin.stopping());
+        return readCheckedCrop(png, timeout, target(), budget, "");
     }
 
-    private DocumentStructureClient.Result recognizeBlocks(byte[] png, Duration timeout, String instruction) {
-        var target = target();
+    /** Cloud reviews already have the first transcription. Neither path can exceed two rereads. */
+    DocumentStructureClient.Result readCheckedCrop(byte[] png, Duration timeout, ModelRouting.ModelTarget target,
+                                                   DocumentFormulaComparison.Budget budget, String feedback) {
+        List<String> surrounding = null;
+        for (int attempt = feedback.isEmpty() ? 0 : 1; attempt <= 2; attempt++) {
+            String instruction = FORMULA_CROP_INSTRUCTION;
+            if (attempt > 0) instruction += "\n上一次校验未通过。" + feedback
+                    + "。重新逐行读取同一张原图，保留全部公式和原有正文，不根据计算结果修改数字。看不清时设 uncertain=true。";
+            var result = recognizeBlocks(png, budget.remaining(timeout), instruction, target, true);
+            var formulas = result.blocks().stream().filter(block -> "formula".equals(block.type()))
+                    .map(DocumentStructureClient.Block::latex).toList();
+            if (formulas.isEmpty()) {
+                if (attempt == 0) return result; // The crop may actually be source code or prose.
+                throw new DocumentBlockRecognition.AmbiguousCrop("重读后未找到原公式，请对照原图核对");
+            }
+            if (formulas.stream().anyMatch(latex -> latex.contains("?") || latex.contains("？")))
+                throw new DocumentBlockRecognition.AmbiguousCrop("公式中含有无法辨认的字符，请对照原图核对");
+            var context = result.blocks().stream().filter(block -> !"formula".equals(block.type()))
+                    .map(block -> block.type() + "\n" + block.text()).toList();
+            if (surrounding != null && !surrounding.equals(context))
+                throw new DocumentBlockRecognition.AmbiguousCrop("多次识别的相邻文字不一致，请对照原图核对");
+            surrounding = context;
+            boolean complex = attempt > 0 || formulas.stream().anyMatch(FormulaQualityChecks::requiresVisualCheck);
+            if (!complex) {
+                feedback = formulas.stream().map(FormulaQualityChecks::problem)
+                        .filter(problem -> !problem.isBlank()).findFirst().orElse("");
+                if (feedback.isEmpty()) return result;
+                continue;
+            }
+            var decision = DocumentFormulaComparison.assess(client, target, png, formulas, true, budget);
+            if (decision.verdict() == Verdict.MATCHES) return result;
+            if (decision.verdict() == Verdict.UNCERTAIN)
+                throw new DocumentBlockRecognition.AmbiguousCrop("无法确认公式渲染结果与原图一致，请对照原图核对");
+            feedback = decision.feedback();
+        }
+        throw new DocumentBlockRecognition.AmbiguousCrop("已重读两次，公式仍未通过核对。" + feedback + "。请对照原图手动修改");
+    }
+
+    private DocumentStructureClient.Result recognizeBlocks(byte[] png, Duration timeout, String instruction,
+                                                            ModelRouting.ModelTarget target, boolean formulaCrop) {
         String reason = unavailable(target);
         if (!reason.isEmpty()) throw new IllegalStateException(reason);
         if (timeout == null || timeout.isNegative() || timeout.isZero())
@@ -150,6 +198,7 @@ public class DocumentVisionClient {
             validatePng(png);
             var answer = transcribe(png, PAGE_PROMPT, instruction, timeout, target);
             if (answer == null || answer.message() == null || answer.truncated()
+                    || formulaCrop && (!"stop".equals(answer.finishReason()) || answer.message().hasNonNull("function_call"))
                     || answer.message().hasNonNull("refusal") || !answer.message().path("tool_calls").isEmpty())
                 throw new IllegalArgumentException();
             String raw = answer.message().path("content").asText("");
@@ -186,6 +235,7 @@ public class DocumentVisionClient {
             }
             return new DocumentStructureClient.Result(PAGE_COORDINATES, PAGE_COORDINATES, List.copyOf(parsed), List.of());
         } catch (UncertainPage uncertain) {
+            if (formulaCrop) throw new DocumentBlockRecognition.AmbiguousCrop("多模态识别结果待核对，请对照原图修改");
             throw new IllegalStateException("多模态识别结果待核对，未采纳本页文字");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -239,14 +289,18 @@ public class DocumentVisionClient {
     }
 
     Runnable pinRecognitionTarget() {
+        return pinRecognitionTarget(() -> false);
+    }
+
+    Runnable pinRecognitionTarget(BooleanSupplier stopping) {
         if (recognitionTarget.get() != null) return () -> { };
-        recognitionTarget.set(Optional.ofNullable(target()));
+        recognitionTarget.set(new Pin(target(), stopping));
         return recognitionTarget::remove;
     }
 
     private ModelRouting.ModelTarget target() {
         var pinned = recognitionTarget.get();
-        if (pinned != null) return pinned.orElse(null);
+        if (pinned != null) return pinned.target();
         try { return routing.forTask(ModelRouting.TASK_DOCUMENT_VISION); }
         catch (RuntimeException unavailable) { return null; }
     }

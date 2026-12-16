@@ -10,7 +10,11 @@
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.0",
+    "@codemirror/state": "^6.7.4",
+    "@codemirror/view": "^6.43.11",
     "@element-plus/icons-vue": "^2.3.2",
+    "@lezer/markdown": "^1.7.2",
+    "@lucide/vue": "^1.42.0",
     "@tiptap/core": "^3.31.4",
     "@tiptap/extension-code-block": "^3.31.4",
     "@tiptap/extension-table": "^3.31.4",

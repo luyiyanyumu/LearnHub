@@ -5,6 +5,10 @@ const REFERENCE_DEFINITION = /^(?:[ \t>]|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t]))*\[
 const MAX_SECTION_PAGES = 8
 const MAX_SECTION_CHARS = 30000
 
+export function readerPageMarkers(source) {
+  return Array.from(source.matchAll(PAGE_MARKER))
+}
+
 // Only split writer-generated page or chapter boundaries. Reference definitions
 // may resolve across pages, so those documents still use the full renderer.
 export function readerMarkdownSections(artifact, useSourceMarkers) {
@@ -13,7 +17,7 @@ export function readerMarkdownSections(artifact, useSourceMarkers) {
   if (!useSourceMarkers || typeof source !== 'string' || !Array.isArray(pages) || pages.length < 2
       || pages.length <= MAX_SECTION_PAGES && source.length <= MAX_SECTION_CHARS
       || REFERENCE_DEFINITION.test(source)) return []
-  const markers = Array.from(source.matchAll(PAGE_MARKER))
+  const markers = readerPageMarkers(source)
   if (markers.length !== pages.length || markers[0].index !== 0) return []
 
   const continuations = readerCodeContinuations(pages)

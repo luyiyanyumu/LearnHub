@@ -11,6 +11,8 @@ import org.dyh.learnhub.service.RetrievalHit;
 import org.dyh.learnhub.service.SettingsService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
@@ -21,7 +23,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -82,52 +83,37 @@ class AgentRetrievalTest {
         verifyNoInteractions(retrieval, client);
     }
 
-    @Test void knowledgeToolKeepsItsArgumentsAndResponseShapeWhileUsingSharedSearch() throws Exception {
-        when(retrieval.search("JVM", 24)).thenReturn(List.of(hit(4, 2)));
-        String result = ReflectionTestUtils.invokeMethod(agent, "searchKnowledge", json.readTree("{\"keyword\":\" JVM \"}"));
-        JsonNode out = json.readTree(result);
-        assertTrue(out.path("ok").asBoolean());
-        assertEquals("JVM", out.path("keyword").asText());
-        JsonNode item = out.path("items").get(0);
-        assertEquals("note", item.path("type").asText());
-        assertEquals(4L, item.path("id").asLong());
-        assertEquals("原文", item.path("snippet").asText());
-        assertEquals("分类", item.path("category").asText());
-        assertEquals("note:4:2", item.path("passageKey").asText());
-        verify(retrieval).search("JVM", 24);
-    }
-
-    @Test void chatInjectsAndReportsTheSameContextUsedByEvaluation() throws Exception {
-        var context = new RetrievalContextService.Context(List.of("证据块一", "社区摘要块"), List.of(hit(1, 0)),
-                List.of(Map.of("type", "note", "id", 1L, "title", "测试来源", "seq", 0, "channels", List.of("graph"))));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void modelCanAnswerDirectlyWithOrWithoutAnEditorExcerpt(boolean withNote) throws Exception {
+        String question = withNote ? "用一句话概括当前段落" : "局部变量是什么？";
+        String excerpt = "合成实验中记录了三次温度变化。";
         when(client.isConfigured()).thenReturn(true);
-        when(sessions.ensure(null, null, "问题")).thenReturn("session");
+        when(sessions.ensure(null, null, question)).thenReturn("session");
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("系统提示");
-        when(settings.wikiInjectEnabled()).thenReturn(true);
-        when(settings.kgInjectEnabled()).thenReturn(true);
-        when(contexts.build("问题", 8, "fused", true, true)).thenReturn(context);
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(
                 new ModelRouting.ModelTarget("test", "test", "http://unused", "dummy", "mock", true));
-        var response = new DeepSeekClient.ChatResult(json.readTree("{\"content\":\"已回答\"}"), "stop", 1, 1, 0);
+        var response = new DeepSeekClient.ChatResult(json.createObjectNode().put("content", "已回答"), "stop", 1, 1, 0);
         when(client.chatFull(anyList(), anyList(), anyString(), anyString(), anyString(), anyInt(),
-                anyDouble(), nullable(String.class), nullable(String.class), any(Duration.class)))
-                .thenReturn(response);
+                anyDouble(), nullable(String.class), nullable(String.class), any(Duration.class))).thenReturn(response);
         var request = new AiChatRequest();
-        request.setMessage("问题");
+        request.setMessage(question);
+        if (withNote) request.setNoteContext(excerpt);
 
         var chat = agent.chat(request);
-        var evidence = agent.evidenceFor("问题", 8, "fused", true, true);
 
-        assertEquals(context.retrieved(), chat.getRetrieved());
-        assertEquals(context.text(), evidence.text());
-        ArgumentCaptor<List<?>> messages = ArgumentCaptor.forClass(List.class);
-        verify(client).chatFull(messages.capture(), anyList(), anyString(), anyString(), anyString(), anyInt(),
+        assertEquals("已回答", chat.getReply());
+        assertTrue(chat.getRetrieved().isEmpty());
+        ArgumentCaptor<List<?>> messages = ArgumentCaptor.captor();
+        ArgumentCaptor<List<?>> offeredTools = ArgumentCaptor.captor();
+        verify(client).chatFull(messages.capture(), offeredTools.capture(), anyString(), anyString(), anyString(), anyInt(),
                 anyDouble(), nullable(String.class), nullable(String.class), any(Duration.class));
-        List<JsonNode> asJson = messages.getValue().stream().map(json::valueToTree).map(JsonNode.class::cast).toList();
-        assertTrue(asJson.stream().anyMatch(m -> "证据块一".equals(m.path("content").asText())));
-        assertTrue(asJson.stream().anyMatch(m -> "社区摘要块".equals(m.path("content").asText())));
-        assertEquals("问题", asJson.getLast().path("content").asText());
-        verify(contexts, times(2)).build("问题", 8, "fused", true, true);
+        JsonNode input = json.valueToTree(messages.getValue());
+        assertEquals(question, input.get(input.size() - 1).path("content").asText());
+        assertEquals(withNote, input.findValuesAsText("content").stream().anyMatch(text -> text.contains(excerpt)));
+        assertTrue(json.<JsonNode>valueToTree(offeredTools.getValue()).findValuesAsText("name").contains("search_knowledge"));
+        verifyNoInteractions(contexts, retrieval);
+        verify(grounding, never()).check(anyString(), anyString(), anyString());
     }
 
     private static RetrievalHit hit(long id, int seq) {

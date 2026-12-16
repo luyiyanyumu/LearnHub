@@ -110,13 +110,16 @@ test('Markdown version reads and exports remain pinned while publication is a se
   }
   try {
     await fileApi.markdown(41)
-    await fileApi.markdown(41, 'published')
+    const signal = new AbortController().signal
+    await fileApi.markdown(41, 'published', signal)
     const revision = { version: 'candidate', sourceRevision: 'a'.repeat(64), artifactRevision: 'b'.repeat(64) }
     await fileApi.downloadMarkdown(41, false, revision)
     await fileApi.downloadMarkdown(41, true, revision)
     assert.deepEqual(calls.map(call => call.method), ['get', 'get', 'get', 'get'])
-    assert.deepEqual(calls[0].params, { version: 'latest' })
-    assert.deepEqual(calls[1].params, { version: 'published' })
+    assert.deepEqual(calls[0].params, { version: 'latest', reader: true })
+    assert.deepEqual(calls[1].params, { version: 'published', reader: true })
+    assert.equal(calls[1].signal, signal)
+    assert.equal(calls[1].timeout, 120000)
     assert.deepEqual(calls[2].params, revision)
     assert.deepEqual(calls[3].params, revision)
     await fileApi.publishScan(41, revision)

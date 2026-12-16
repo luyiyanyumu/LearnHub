@@ -14,6 +14,7 @@ import org.dyh.learnhub.service.FileStorageService.CleaningMethod;
 import org.dyh.learnhub.service.DocumentVisionClient;
 import org.dyh.learnhub.service.DocumentProcessingJobs;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -60,11 +61,18 @@ public class DocumentExtractionController {
         }
     }
 
+    @ExceptionHandler(FileStorageService.MarkdownCandidateUnavailable.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public Result<Void> markdownCandidateUnavailable(FileStorageService.MarkdownCandidateUnavailable stale) {
+        return Result.error(409, stale.getMessage());
+    }
+
     @GetMapping("/{id}/markdown")
     public Result<Map<String,Object>> markdown(@PathVariable Long id, @RequestParam(defaultValue="latest") String version,
                                               @RequestParam(required=false) String sourceRevision,
-                                              @RequestParam(required=false) String artifactRevision) {
-        return Result.ok(files.markdownOf(id,version,sourceRevision,artifactRevision));
+                                              @RequestParam(required=false) String artifactRevision,
+                                              @RequestParam(defaultValue="false") boolean reader) {
+        return Result.ok(files.markdownOf(id,version,sourceRevision,artifactRevision,reader));
     }
 
     @GetMapping("/{id}/markdown/download")

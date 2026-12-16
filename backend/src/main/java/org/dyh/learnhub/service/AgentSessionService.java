@@ -6,13 +6,16 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dyh.learnhub.ai.AgentContentBatch;
 import org.dyh.learnhub.ai.AgentProgressDetails;
+import org.dyh.learnhub.ai.AgentReplyEnvelope;
 import org.dyh.learnhub.ai.AgentService;
+import org.dyh.learnhub.dto.AiChatAttachment;
 import org.dyh.learnhub.entity.AgentEvent;
 import org.dyh.learnhub.entity.AgentPendingAction;
 import org.dyh.learnhub.entity.AgentSession;
 import org.dyh.learnhub.mapper.AgentEventMapper;
 import org.dyh.learnhub.mapper.AgentPendingActionMapper;
 import org.dyh.learnhub.mapper.AgentSessionMapper;
+import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -61,6 +64,8 @@ public class AgentSessionService {
     /** 角色常量：只在这里定义一次，避免各处字符串写错 */
     public static final String ROLE_USER = "user";
     public static final String ROLE_ASSISTANT = "assistant";
+    /** An already-decoded answer can itself intentionally contain an example reply envelope. */
+    public static final String ASSISTANT_MARKDOWN_MARKER = "assistant-markdown:v1";
     public static final String ROLE_TOOL = "tool";
     public static final String ROLE_SUMMARY = "summary";
     /** Hidden semantic working memory; it is neither a conversation turn nor a tool result. */
@@ -217,12 +222,32 @@ public class AgentSessionService {
      */
     public void append(String sessionId, String role, String content, String toolName, String toolCallId,
                        Integer tokens, String finishReason) {
+        append(sessionId, role, content, toolName, toolCallId, tokens, finishReason, null);
+    }
+
+    public void appendUserWithAttachments(String sessionId, String content, List<AiChatAttachment> attachments) {
+        append(sessionId, ROLE_USER, content, null, null, null, null,
+                DISPLAY_JSON.valueToTree(attachments).toString());
+    }
+
+    public static List<AiChatAttachment> attachmentsOf(AgentEvent event) {
+        if (!ROLE_USER.equals(event.getRole()) || !StringUtils.hasText(event.getAttachmentsJson())) return List.of();
+        try {
+            return DISPLAY_JSON.readerForListOf(AiChatAttachment.class).readValue(event.getAttachmentsJson());
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            throw new IllegalStateException("会话中保存的附件内容无法读取");
+        }
+    }
+
+    private void append(String sessionId, String role, String content, String toolName, String toolCallId,
+                        Integer tokens, String finishReason, String attachmentsJson) {
         AgentEvent e = new AgentEvent();
         e.setSessionId(sessionId);
         e.setRole(role);
         e.setContent(content);
+        e.setAttachmentsJson(attachmentsJson);
         e.setToolName(toolName);
-        e.setToolCallId(toolCallId);
+        e.setToolCallId(ROLE_ASSISTANT.equals(role) && toolCallId == null ? ASSISTANT_MARKDOWN_MARKER : toolCallId);
         e.setTokens(tokens);
         e.setFinishReason(finishReason);
         eventMapper.insert(e);
@@ -324,7 +349,7 @@ public class AgentSessionService {
                 uncovered.add(e);
             }
         }
-        return uncovered.size() >= COMPACT_MIN_EVENTS ? uncovered : List.of();
+        return uncovered.size() >= COMPACT_MIN_EVENTS ? projectedTurns(uncovered) : List.of();
     }
 
     /** 会话里全部 user/assistant 事件（时间正序），投影与压缩共用 */
@@ -333,6 +358,22 @@ public class AgentSessionService {
                 .eq(AgentEvent::getSessionId, sessionId)
                 .in(AgentEvent::getRole, List.of(ROLE_USER, ROLE_ASSISTANT))
                 .orderByAsc(AgentEvent::getId));
+    }
+
+    private static AgentReplyEnvelope legacyEnvelope(AgentEvent e) {
+        if (!ROLE_ASSISTANT.equals(e.getRole()) || ASSISTANT_MARKDOWN_MARKER.equals(e.getToolCallId())) return null;
+        return AgentReplyEnvelope.parse(e.getContent());
+    }
+
+    private static List<AgentEvent> projectedTurns(List<AgentEvent> turns) {
+        return turns.stream().map(e -> {
+            AgentReplyEnvelope envelope = legacyEnvelope(e);
+            if (envelope == null) return e;
+            AgentEvent projected = new AgentEvent();
+            BeanUtils.copyProperties(e, projected);
+            projected.setContent(envelope.reply());
+            return projected;
+        }).toList();
     }
 
     /**
@@ -347,7 +388,7 @@ public class AgentSessionService {
         List<AgentEvent> all = turns(sessionId);
         int max = Math.max(2, rounds * 2); // 一轮 = 一问一答
         if (all.size() <= max) {
-            return all;
+            return projectedTurns(all);
         }
         int recentStart = all.size() - max;
         Long watermark = latestSummaryCoveredEventId(sessionId);
@@ -361,7 +402,7 @@ public class AgentSessionService {
         int from = Math.max(0, awaitingCompaction.size() - (COMPACT_MIN_EVENTS - 1));
         List<AgentEvent> projection = new ArrayList<>(awaitingCompaction.subList(from, awaitingCompaction.size()));
         projection.addAll(all.subList(recentStart, all.size()));
-        return projection;
+        return projectedTurns(projection);
     }
 
     /**
@@ -374,7 +415,7 @@ public class AgentSessionService {
         List<String> pendingTools = new ArrayList<>();
         String pendingReasoning = "";
         Map<String, Object> pendingProgress = Map.of();
-        List<Map<String, Object>> pendingReplyActions = List.of();
+        List<Map<String, Object>> pendingReplyActions = null;
         for (AgentEvent e : allEvents(sessionId)) {
             switch (e.getRole()) {
                 case ROLE_USER -> {
@@ -387,8 +428,11 @@ public class AgentSessionService {
                     pendingTools.clear();
                     pendingReasoning = "";
                     pendingProgress = Map.of();
-                    pendingReplyActions = List.of();
-                    out.add(bubble(ROLE_USER, e.getContent(), List.of(), ""));
+                    pendingReplyActions = null;
+                    var user = bubble(ROLE_USER, e.getContent(), List.of(), "");
+                    var attachments = attachmentsOf(e);
+                    if (!attachments.isEmpty()) user.put("attachments", attachments.stream().map(AiChatAttachment::metadata).toList());
+                    out.add(user);
                 }
                 case ROLE_TOOL -> {
                     if (StringUtils.hasText(e.getContent())) {
@@ -421,14 +465,18 @@ public class AgentSessionService {
                     }
                 }
                 case ROLE_ASSISTANT -> {
-                    Map<String, Object> answer = bubble(ROLE_ASSISTANT, e.getContent(), new ArrayList<>(pendingTools), pendingReasoning);
+                    AgentReplyEnvelope envelope = legacyEnvelope(e);
+                    String body = envelope == null ? e.getContent() : envelope.reply();
+                    Map<String, Object> answer = bubble(ROLE_ASSISTANT, body, new ArrayList<>(pendingTools), pendingReasoning);
                     answer.putAll(pendingProgress);
-                    answer.put("replyActions", pendingReplyActions);
+                    if (pendingReplyActions != null) answer.put("replyActions", pendingReplyActions);
+                    else if (envelope != null) answer.put("replyActions", ReplyActions.sanitize(
+                            envelope.replyActions(), null, "length".equals(e.getFinishReason())));
                     out.add(answer);
                     pendingTools.clear();
                     pendingReasoning = "";
                     pendingProgress = Map.of();
-                    pendingReplyActions = List.of();
+                    pendingReplyActions = null;
                 }
                 default -> {
                     // summary 是给模型用的内部事件，不在界面出现

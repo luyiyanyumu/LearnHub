@@ -1351,36 +1351,36 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page knowledge-page" :class="{ 'knowledge-page-graph': tab === 'graph', 'knowledge-page-overview': tab === 'graph' && isCommunityOverview }">
-    <header class="knowledge-header">
+    <header class="head knowledge-header">
       <div class="knowledge-heading">
-        <h1>知识库</h1>
-        <div class="knowledge-header-actions">
-          <span class="index-indicator" :class="{ stale: kbView.warning, unavailable: kbView.unavailable || kbView.keywordOnly }" :title="kbView.description"><i />{{ indexState }}</span>
-          <el-button :icon="Setting" @click="maintenanceOpen = true">知识库维护<span v-if="maintenanceBusy" class="maintenance-running">进行中</span></el-button>
-        </div>
-      </div>
-      <div class="knowledge-navigation">
-        <nav class="workspace-tabs" role="tablist" aria-label="知识库工作区">
-          <button v-for="(workspace, index) in workspaces" :id="'knowledge-tab-' + workspace.key" :key="workspace.key" :ref="el => workspaceButtons[index] = el" type="button" role="tab" :title="workspace.description" :aria-selected="tab === workspace.key" :aria-controls="'knowledge-panel-' + workspace.key" :tabindex="tab === workspace.key ? 0 : -1" :class="{ active: tab === workspace.key }" @click="chooseTab(workspace.key)" @keydown="moveWorkspaceTab($event, index)">
-            <el-icon><component :is="workspace.icon" /></el-icon><b>{{ workspace.title }}</b>
-          </button>
-        </nav>
-        <dl class="knowledge-summary" aria-label="知识库概况">
+        <h1 class="page-h2">知识库</h1>
+        <dl class="head-sub knowledge-summary" aria-label="知识库概况">
           <div><dt>原文来源</dt><dd>{{ formatCount(kb?.currentSources) }}<small>份</small></dd></div>
           <div><dt>索引片段</dt><dd>{{ formatCount(kb?.chunks) }}<small>块</small></dd></div>
           <div><dt>图谱概念</dt><dd>{{ formatCount(concept.stat?.nodes) }}<small>个</small></dd></div>
           <div><dt>已生成 Wiki</dt><dd>{{ topicsReady ? formatCount(generatedTopicCount) : '—' }}<small>页</small><span v-if="staleTopicCount" class="summary-stale">{{ staleTopicCount }} 待更新</span></dd></div>
         </dl>
       </div>
+      <div class="knowledge-header-actions">
+        <span class="index-indicator" :class="{ stale: kbView.warning, unavailable: kbView.unavailable || kbView.keywordOnly }" :title="kbView.description"><i />{{ indexState }}</span>
+        <el-button :icon="Setting" @click="maintenanceOpen = true">知识库维护<span v-if="maintenanceBusy" class="maintenance-running">进行中</span></el-button>
+      </div>
     </header>
+    <div class="knowledge-navigation">
+      <nav class="workspace-tabs" role="tablist" aria-label="知识库工作区">
+        <button v-for="(workspace, index) in workspaces" :id="'knowledge-tab-' + workspace.key" :key="workspace.key" :ref="el => workspaceButtons[index] = el" type="button" role="tab" :title="workspace.description" :aria-selected="tab === workspace.key" :aria-controls="'knowledge-panel-' + workspace.key" :tabindex="tab === workspace.key ? 0 : -1" :class="{ active: tab === workspace.key }" @click="chooseTab(workspace.key)" @keydown="moveWorkspaceTab($event, index)">
+          <el-icon aria-hidden="true"><component :is="workspace.icon" /></el-icon><b>{{ workspace.title }}</b>
+        </button>
+      </nav>
+    </div>
     <div :id="'knowledge-panel-' + tab" class="workspace-content" role="tabpanel" :aria-labelledby="'knowledge-tab-' + tab">
     <!-- ============ 知识图谱 ============ -->
     <template v-if="tab === 'graph'">
       <div class="graph-fill">
         <div class="graph-toolbar">
-          <div class="layer" aria-label="图谱层级">
-            <button type="button" :class="{ on: layer === 'concept' }" @click="layer = 'concept'">概念层<template v-if="concept.stat">（{{ concept.stat.nodes }}）</template></button>
-            <button type="button" :class="{ on: layer === 'doc' }" @click="layer = 'doc'">文档层</button>
+          <div class="layer" role="group" aria-label="图谱层级">
+            <button type="button" :class="{ on: layer === 'concept' }" :aria-pressed="layer === 'concept'" @click="layer = 'concept'">概念层<template v-if="concept.stat">（{{ concept.stat.nodes }}）</template></button>
+            <button type="button" :class="{ on: layer === 'doc' }" :aria-pressed="layer === 'doc'" @click="layer = 'doc'">文档层</button>
           </div>
           <span class="graph-description">{{ layer === 'concept' ? '先看社区星系，再展开概念与原文关系' : '查看笔记、资料与速查卡之间的联系' }}</span>
           <div class="graph-actions">
@@ -1409,7 +1409,7 @@ onBeforeUnmount(() => {
               <el-option label="仅规则推导" value="derived" />
             </el-select>
           </label>
-          <label class="graph-checkbox"><input v-model="showIsolated" type="checkbox" />显示孤立概念</label>
+          <el-checkbox v-model="showIsolated" class="graph-checkbox">显示孤立概念</el-checkbox>
         </div>
         <nav v-if="layer === 'concept' && !isCommunityOverview" class="graph-view-navigation" aria-label="图谱层级导航">
           <el-button @click="returnToCommunityOverview">← 社区星系</el-button>
@@ -1447,13 +1447,13 @@ onBeforeUnmount(() => {
           </section>
 
           <aside class="graph-inspector" aria-label="图谱探索与检索依据">
-            <div class="inspector-tabs">
-              <button type="button" :class="{ on: inspectorTab === 'explore' }" @click="inspectorTab = 'explore'">探索图谱</button>
-              <button type="button" :class="{ on: inspectorTab === 'retrieve' }" @click="inspectorTab = 'retrieve'">检索验证</button>
+            <div class="inspector-tabs" role="group" aria-label="图谱工具">
+              <button type="button" :class="{ on: inspectorTab === 'explore' }" :aria-pressed="inspectorTab === 'explore'" @click="inspectorTab = 'explore'">探索图谱</button>
+              <button type="button" :class="{ on: inspectorTab === 'retrieve' }" :aria-pressed="inspectorTab === 'retrieve'" @click="inspectorTab = 'retrieve'">检索验证</button>
             </div>
             <div class="inspector-scroll">
               <template v-if="inspectorTab === 'explore'">
-                <input v-model="graphQuery" class="graph-search" :placeholder="layer === 'concept' ? '搜索概念或别名…' : '搜索文档或标签…'" aria-label="搜索图谱节点" @keydown.enter="graphMatches[0] && locateNode(graphMatches[0])" />
+                <el-input v-model="graphQuery" clearable :prefix-icon="Search" :placeholder="layer === 'concept' ? '搜索概念或别名…' : '搜索文档或标签…'" aria-label="搜索图谱节点" @keydown.enter="!$event.isComposing && graphMatches[0] && locateNode(graphMatches[0])" />
                 <p v-if="isCommunityOverview && !graphQuery" class="graph-overview-help">点击星团展开社区，或搜索概念直接定位到它的关系。</p>
                 <template v-if="(!selectedNode || graphQuery) && (!isCommunityOverview || graphQuery)">
                   <div class="inspector-label">{{ graphQuery ? '匹配结果' : '从一个概念开始' }}</div>
@@ -1807,45 +1807,52 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.knowledge-page { min-width: 0; max-width: 1800px; margin: 0 auto; padding: 16px 24px; }
+.knowledge-page { min-width: 0; max-width: 1800px; margin: 0 auto; }
 .knowledge-page-graph { display: flex; flex-direction: column; height: 100%; min-height: 640px; box-sizing: border-box; }
-.knowledge-header { flex-shrink: 0; margin-bottom: 12px; }
-.knowledge-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
-.knowledge-heading h1 { margin: 0; font-size: 22px; line-height: 32px; letter-spacing: -.4px; font-weight: 700; }
-.knowledge-header-actions { display: flex; align-items: center; gap: var(--space-sm); min-width: 0; max-width: 100%; margin-inline-start: auto; }
-.knowledge-header-actions > .el-button { flex: none; width: var(--control-w); }
-.knowledge-header-actions > .el-button:has(.maintenance-running) { width: auto; }
-:is(.graph-actions, .graph-view-navigation, .graph-probe-form, .page-acts, .maintenance-content) .el-button {
+.knowledge-header { flex-shrink: 0; }
+.knowledge-header-actions { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+:is(.graph-probe-form, .page-acts, .maintenance-content) .el-button {
   min-width: min(100%, var(--control-w));
   max-width: 100%;
   height: var(--control-h);
 }
 .index-indicator { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--app-text-2); }
-.index-indicator i { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--app-brand); }
-.index-indicator.stale i { background: #c58519; }
+.index-indicator i { flex: 0 0 7px; height: 7px; border-radius: 50%; background: var(--app-brand); }
+.index-indicator.stale i { background: var(--el-color-warning); }
 .index-indicator.unavailable i { background: var(--app-text-3); }
 .maintenance-running { margin-left: 8px; font-size: 12px; color: var(--app-brand-deep); }
-.knowledge-navigation { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; container: knowledge-navigation / inline-size; gap: 8px 16px; margin-top: 8px; border-bottom: 1px solid var(--app-border); }
-.knowledge-summary { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0 0 4px; }
+.knowledge-navigation { flex-shrink: 0; container: knowledge-navigation / inline-size; margin-bottom: var(--space-md); border-bottom: 1px solid var(--app-border); }
+.knowledge-summary { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .knowledge-summary > div { display: flex; align-items: baseline; flex-wrap: wrap; min-width: 0; gap: 5px; }
-.knowledge-summary dt { color: var(--app-text-3); font-size: 12px; }
-.knowledge-summary dd { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--app-text-1); }
-.knowledge-summary small { margin-left: 4px; font-weight: 400; color: var(--app-text-3); font-size: 12px; }
-.summary-stale { font-size: 11px; font-weight: 400; color: var(--app-text-3); margin-left: 6px; }
-.workspace-tabs { display: flex; align-items: stretch; gap: 4px; min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; }
-.workspace-tabs button { position: relative; display: flex; align-items: center; gap: var(--space-sm); min-height: var(--control-h); padding: 0 14px; border: 0; border-radius: 6px 6px 0 0; background: transparent; text-align: left; color: var(--app-text-2); font: inherit; cursor: pointer; transition: background var(--dur-fast); }
-.workspace-tabs button:hover { background: var(--app-card); }
-.workspace-tabs button:focus-visible { outline-offset: -2px; }
-.workspace-tabs button.active { color: var(--app-brand-deep); background: color-mix(in srgb, var(--app-brand-soft) 55%, transparent); }
-.workspace-tabs button.active::after { content: ''; position: absolute; bottom: 0; left: 12px; right: 12px; height: 2px; border-radius: 2px 2px 0 0; background: var(--app-brand); }
+.knowledge-summary dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--app-text-1); overflow-wrap: anywhere; }
+.knowledge-summary small, .summary-stale { margin-left: 4px; font-weight: 400; color: var(--app-text-3); font-size: inherit; }
+.summary-stale { color: var(--app-text-2); font-size: 12px; }
+.workspace-tabs { display: flex; gap: 20px; min-width: 0; max-width: 100%; }
+.workspace-tabs button { position: relative; display: flex; align-items: center; gap: var(--space-sm); min-height: 40px; padding: 0 4px; border: 0; background: transparent; color: var(--app-text-2); font: inherit; cursor: pointer; }
+.workspace-tabs button:hover, .workspace-tabs button.active { color: var(--app-brand-deep); }
+.workspace-tabs button:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
+.workspace-tabs button.active::after { content: ''; position: absolute; bottom: -1px; left: 0; right: 0; height: 3px; border-radius: 3px 3px 0 0; background: var(--app-brand); }
 .workspace-tabs .el-icon { font-size: 17px; }
-.workspace-tabs b { font-size: 13px; font-weight: 600; white-space: nowrap; }
+.workspace-tabs b { font-size: var(--font-body); font-weight: 600; }
 /* Keep containment below the page: drawers/dialogs remain viewport-positioned siblings. */
 .workspace-content { min-width: 0; container: knowledge-workspace / inline-size; }
+.workspace-content :deep(.query-panel),
+.workspace-content :deep(.results-list),
+.workspace-content :deep(.search-feedback) { box-shadow: var(--shadow-sm); }
+.workspace-content :deep(.query-input-wrap) { flex-grow: 1; }
+.workspace-content :deep(.query-heading) { margin-bottom: 12px; }
+.workspace-content :deep(.query-footer) { margin-top: 12px; }
+.workspace-content :deep(.source-filters button) { min-width: 0; font-size: 13px; }
+.workspace-content :deep(.source-filters button.selected) { border-color: color-mix(in srgb, var(--app-brand) 40%, var(--app-border)); }
+.workspace-content :deep(.result-row:focus-within) { background: color-mix(in srgb, var(--app-brand-soft) 28%, transparent); }
+.workspace-content :deep(.result-snippet) { max-width: 80em; line-height: 1.75; }
+.workspace-content :deep(.result-metadata) { overflow-wrap: anywhere; }
+.workspace-content :deep(.result-rank),
+.workspace-content :deep(.source-label) { font-size: 12px; }
 .knowledge-page-graph .workspace-content { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .wiki-view-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }
-.wiki-view-header h2 { margin: 0; font-size: 20px; }
-.wiki-view-header p { margin: 4px 0 0; font-size: 12px; color: var(--app-text-3); }
+.wiki-view-header h2 { margin: 0; font-size: 16px; }
+.wiki-view-header p { margin: 4px 0 0; font-size: 13px; color: var(--app-text-3); }
 .wiki-view-header > span { color: var(--app-text-3); font-size: 12px; }
 .maintenance-intro { margin: 0 0 24px; color: var(--app-text-2); line-height: 1.8; font-size: 14px; }
 .maintenance-auto { padding: 20px; margin-bottom: 24px; border: 1px solid var(--app-border); border-radius: var(--radius-lg); background: var(--app-card); color: var(--app-text-1); }
@@ -2289,7 +2296,7 @@ onBeforeUnmount(() => {
   opacity: 0.85;
 }
 .badge {
-  font-size: 10.5px;
+  font-size: 12px;
   border-radius: 99px;
   padding: 1px 6px;
   background: var(--app-bg);
@@ -2305,14 +2312,14 @@ onBeforeUnmount(() => {
 }
 /* 质量校验徽标：通过=绿系、有问题=橙系（都用令牌派生，深浅主题一致） */
 .badge-ok {
-  color: #15803d;
-  border-color: color-mix(in srgb, #15803d 35%, transparent);
-  background: color-mix(in srgb, #15803d 10%, transparent);
+  color: var(--app-brand-deep);
+  border-color: color-mix(in srgb, var(--app-brand) 35%, transparent);
+  background: var(--app-brand-soft);
 }
 .badge-warn {
-  color: #b45309;
-  border-color: color-mix(in srgb, #b45309 35%, transparent);
-  background: color-mix(in srgb, #b45309 10%, transparent);
+  color: color-mix(in srgb, var(--el-color-warning) 45%, var(--app-text-1));
+  border-color: color-mix(in srgb, var(--el-color-warning) 35%, transparent);
+  background: color-mix(in srgb, var(--el-color-warning) 10%, transparent);
 }
 /* 生成进度：本地小模型出一页 20~35 秒，这段反馈很关键 */
 .wiki-progress {
@@ -2330,8 +2337,9 @@ onBeforeUnmount(() => {
   color: var(--app-text-3);
 }
 .wiki-main {
-  border: 1px solid var(--app-border-weak);
-  border-radius: var(--radius);
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
   background: var(--app-card);
   padding: 24px;
   min-width: 0;
@@ -2359,13 +2367,14 @@ onBeforeUnmount(() => {
 }
 .page-title {
   margin: 0;
-  font-size: 17px;
+  font-size: 18px;
+  overflow-wrap: anywhere;
   font-weight: 650;
   color: var(--app-text-1);
 }
 /* 类型标签：和侧栏圆点同色系，让"这页是什么"一眼可辨 */
 .type-tag {
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1.6;
   padding: 0 7px;
   border-radius: 99px;
@@ -2374,27 +2383,27 @@ onBeforeUnmount(() => {
   background: var(--app-bg);
 }
 .tag-category {
-  color: #0b7f72;
-  border-color: color-mix(in srgb, #0e9f8e 35%, transparent);
-  background: color-mix(in srgb, #0e9f8e 10%, transparent);
+  color: var(--app-brand-deep);
+  border-color: var(--app-brand-soft);
+  background: var(--app-brand-soft);
 }
 .tag-tag {
-  color: #4f46e5;
+  color: color-mix(in srgb, #6366f1 45%, var(--app-text-1));
   border-color: color-mix(in srgb, #6366f1 35%, transparent);
   background: color-mix(in srgb, #6366f1 10%, transparent);
 }
 .tag-entity {
-  color: #b45309;
+  color: color-mix(in srgb, #d97706 45%, var(--app-text-1));
   border-color: color-mix(in srgb, #d97706 35%, transparent);
   background: color-mix(in srgb, #d97706 10%, transparent);
 }
 .tag-index {
-  color: #0e7490;
+  color: color-mix(in srgb, #0891b2 45%, var(--app-text-1));
   border-color: color-mix(in srgb, #0891b2 35%, transparent);
   background: color-mix(in srgb, #0891b2 10%, transparent);
 }
 .tag-lint {
-  color: #be185d;
+  color: color-mix(in srgb, #db2777 45%, var(--app-text-1));
   border-color: color-mix(in srgb, #db2777 35%, transparent);
   background: color-mix(in srgb, #db2777 10%, transparent);
 }
@@ -2406,7 +2415,8 @@ onBeforeUnmount(() => {
   margin-top: 6px;
 }
 .meta-chip {
-  font-size: 11.5px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
   color: var(--app-text-3);
   padding: 0 6px;
   line-height: 1.7;
@@ -2432,7 +2442,7 @@ onBeforeUnmount(() => {
 .dependency-summary { margin-left: 8px; }
 .dependency-status { display: inline-block; border-radius: 4px; padding: 1px 6px; background: var(--app-bg); color: var(--app-text-3); line-height: 1.6; }
 .dependency-status.current { background: var(--app-brand-soft); color: var(--app-brand-deep); }
-.dependency-status.stale, .dependency-status.changed, .dependency-status.missing { background: color-mix(in srgb, #d97706 10%, transparent); color: #b45309; }
+.dependency-status.stale, .dependency-status.changed, .dependency-status.missing { background: color-mix(in srgb, var(--el-color-warning) 10%, transparent); color: color-mix(in srgb, var(--el-color-warning) 45%, var(--app-text-1)); }
 .dependency-body { padding: 0 12px 12px; border-top: 1px solid var(--app-border-weak); }
 .dependency-notice { color: var(--app-text-2); line-height: 1.7; margin: 10px 0; }
 .dependency-reason { color: var(--app-text-2); line-height: 1.7; margin: 8px 0; }
@@ -2490,7 +2500,7 @@ onBeforeUnmount(() => {
   color: var(--app-text-1);
 }
 .kb-stale {
-  color: #b45309;
+  color: color-mix(in srgb, var(--el-color-warning) 45%, var(--app-text-1));
 }
 .kb-progress {
   margin-bottom: 10px;
@@ -2522,39 +2532,35 @@ onBeforeUnmount(() => {
 .graph-view-navigation { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); flex-shrink: 0; }
 .graph-view-navigation > span { min-width: 0; flex: 0 1 auto; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--app-text-1); }
 .graph-view-navigation small, .graph-overview-help { font-size: 12px; color: var(--app-text-2); line-height: 1.7; }
-.head { flex-shrink: 0; }
 .graph-toolbar { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; flex-shrink: 0; }
 .graph-description { font-size: 12px; color: var(--app-text-3); }
 .graph-actions { display: flex; flex-wrap: wrap; gap: var(--space-sm); max-width: 100%; margin-left: auto; }
 .graph-actions .el-button + .el-button { margin-left: 0; }
-.graph-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm); padding: 6px 10px; border: 1px solid var(--app-border-weak); border-radius: 8px; background: var(--app-card); flex-shrink: 0; }
+.graph-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; border: 1px solid var(--app-border); border-radius: var(--radius-lg); background: var(--app-card); flex-shrink: 0; }
 .graph-fill > .kb-progress { flex-shrink: 0; }
 .graph-select-label { display: inline-flex; align-items: center; gap: var(--space-sm); font-size: 12px; color: var(--app-text-3); min-width: 0; }
 .graph-filters .el-select { width: var(--control-w); }
 .graph-filters :deep(.el-select__wrapper) { min-height: var(--control-h); }
 .graph-filters > *, .graph-select-label .el-select { max-width: 100%; min-width: 0; }
-.graph-checkbox { display: inline-flex; align-items: center; min-height: var(--control-h); gap: 5px; font-size: 12px; color: var(--app-text-2); cursor: pointer; }
-.graph-checkbox input { accent-color: var(--app-brand); }
+.graph-checkbox { --el-checkbox-font-size: 13px; --el-checkbox-text-color: var(--app-text-2); }
 .text-action { border: 0; padding: 2px 0; background: none; color: var(--app-brand-deep); font-size: 12px; cursor: pointer; }
 .text-action:hover { text-decoration: underline; }
 .graph-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 12px; flex: 1; min-height: 410px; }
-.graph-stage { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--app-border-weak); border-radius: 12px; background: var(--app-card); overflow: hidden; }
+.graph-stage, .graph-inspector { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--app-border); border-radius: var(--radius-lg); background: var(--app-card); overflow: hidden; }
 .graph-stage-head { padding: 8px 12px; border-bottom: 1px solid var(--app-border-weak); display: flex; align-items: center; gap: 6px; justify-content: space-between; flex-wrap: wrap; flex-shrink: 0; }
 .graph-stage-head > div { display: flex; flex-wrap: wrap; min-width: 0; gap: 4px 12px; align-items: center; }
 .graph-stage-head b { font-size: 13px; color: var(--app-text-1); }
 .graph-stage .kg-box { border: 0; border-radius: 0; min-height: 320px; flex: 1 1 0; }
-.graph-stage-3d .kg-box { background: #fff; color-scheme: light; }
+.graph-stage-3d .kg-box { background: var(--app-card); }
 .graph-stage-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--app-border-weak); padding: 6px 12px; flex-shrink: 0; }
 .line-direct { border-top-color: var(--app-brand); }
 .line-derived { border-top-color: var(--app-text-3); }
-.graph-inspector { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--app-border-weak); border-radius: 12px; background: var(--app-card); overflow: hidden; }
 .inspector-tabs { display: flex; padding: 7px; gap: 4px; border-bottom: 1px solid var(--app-border-weak); }
 .inspector-tabs button { flex: 1; min-height: var(--control-h); border: 0; border-radius: 6px; background: transparent; padding: 0 var(--space-sm); color: var(--app-text-3); cursor: pointer; font-size: 12px; }
 .inspector-tabs button.on { background: var(--app-brand-soft); color: var(--app-brand-deep); font-weight: 600; }
 .inspector-scroll { padding: 14px; overflow-y: auto; flex: 1; min-height: 0; overscroll-behavior: contain; }
-.graph-search { width: min(100%, var(--control-search-w)); height: var(--control-h); box-sizing: border-box; border: 1px solid var(--app-border); border-radius: var(--radius); color: var(--app-text-1); background: var(--app-bg); padding: 0 11px; font: inherit; font-size: 12px; }
-.graph-search:focus, .graph-probe-form textarea:focus { outline: 2px solid var(--app-brand); outline-offset: 2px; }
-.inspector-label { display: flex; justify-content: space-between; color: var(--app-text-3); font-size: 11px; margin: 18px 0 9px; }
+.graph-probe-form textarea:focus { outline: 2px solid var(--app-brand); outline-offset: 2px; }
+.inspector-label { display: flex; justify-content: space-between; color: var(--app-text-2); font-size: 13px; font-weight: 600; margin: 18px 0 9px; }
 .graph-node-list { display: flex; flex-direction: column; gap: 3px; }
 .graph-node-list button { display: flex; gap: 8px; align-items: center; justify-content: space-between; width: 100%; min-height: 38px; border: 0; border-radius: 6px; background: transparent; color: var(--app-text-1); font-size: 13px; text-align: left; padding: 8px; cursor: pointer; }
 .graph-node-list button:hover { background: var(--app-brand-soft); }
@@ -2602,13 +2608,8 @@ onBeforeUnmount(() => {
 .summary-status .hint { line-height: 1.7; }
 .knowledge-page-overview { height: auto; min-height: 100%; }
 .graph-workspace-overview { min-height: 720px; }
-.graph-stage-overview { min-height: 720px; height: auto; background: #fff; border-color: #e6e9ef; }
-.graph-stage-overview > .graph-stage-head, .graph-stage-overview > .graph-stage-foot { background: #fff; border-color: #e6e9ef; }
-.graph-stage-overview > .graph-stage-head b { color: #384a67; font-weight: 500; }
-.graph-stage-overview > .graph-stage-head .hint, .graph-stage-overview > .graph-stage-foot .hint { color: #67758b; }
-.graph-stage-overview :deep(.el-empty__description p) { color: #49566a; }
-.graph-stage-overview :deep(.el-loading-mask) { background: #ffffffcc; }
-.graph-stage-overview .kg-box { min-height: 640px; flex: 1 1 auto; overflow: visible; background: #fff; border-color: #e6e9ef; }
+.graph-stage-overview { min-height: 720px; height: auto; }
+.graph-stage-overview .kg-box { min-height: 640px; flex: 1 1 auto; overflow: visible; }
 .graph-workspace-overview .graph-inspector { height: 720px; }
 @media (min-width: 1600px) { .graph-workspace { grid-template-columns: minmax(0, 1fr) 350px; } }
 @media (max-width: 1050px) { .graph-description { display: none; } .graph-workspace { grid-template-columns: minmax(0, 1fr) 280px; gap: 10px; } .graph-stage-head .hint { font-size: 11px; } }
@@ -2619,10 +2620,7 @@ onBeforeUnmount(() => {
   .wiki-view-header { flex-wrap: wrap; }
 }
 @media (max-width: 860px) {
-  .knowledge-page { padding: 14px 18px; }
   .knowledge-page-graph { height: auto; min-height: 100%; }
-  .knowledge-navigation { gap: 6px; }
-  .knowledge-summary { width: 100%; padding-bottom: 8px; }
   .graph-workspace { grid-template-columns: 1fr; flex: none; }
   .graph-stage { height: 500px; }
   .graph-inspector { height: 460px; }
@@ -2635,10 +2633,9 @@ onBeforeUnmount(() => {
   .wiki > .wiki-navigator :deep(.navigator-list) { max-height: 300px; }
 }
 @media (max-width: 560px) {
-  .knowledge-page { padding: 12px 14px; }
-  .knowledge-heading h1 { font-size: 20px; }
+  .knowledge-heading, .knowledge-header-actions { width: 100%; }
+  .knowledge-header-actions { justify-content: space-between; }
   .knowledge-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; }
-  .knowledge-summary dt, .knowledge-summary small { font-size: 11px; }
   .workspace-tabs { gap: 0; width: 100%; }
   .workspace-tabs button { flex: 1; justify-content: center; padding: 0 6px; gap: 5px; }
   .workspace-tabs .el-icon { font-size: 16px; }
@@ -2649,7 +2646,6 @@ onBeforeUnmount(() => {
   .graph-stage { height: 440px; }
   .graph-stage-overview { height: auto; }
   .wiki-main { padding: 16px; }
-  .page-title { overflow-wrap: anywhere; }
   .maintenance-section > summary small { display: none; }
 }
 /* Navigation width and browser zoom both reduce the workspace, independently of viewport breakpoints. */
@@ -2675,9 +2671,11 @@ onBeforeUnmount(() => {
   .wiki-main { padding: 16px; }
   .probe-result { grid-template-columns: minmax(0, 1fr); }
 }
-@container knowledge-navigation (max-width: 300px) {
+@container knowledge-navigation (max-width: 320px) {
   .workspace-tabs .el-icon { display: none; }
-  .workspace-tabs button { min-width: 0; gap: 0; }
+  .workspace-tabs { gap: 0; }
+  .workspace-tabs button { flex: 1; min-width: 0; gap: 0; justify-content: center; padding-inline: 2px; }
+  .workspace-tabs b { font-size: 13px; }
 }
 
 </style>

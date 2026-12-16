@@ -61,10 +61,6 @@ class AgentChatStreamServiceTest {
         when(client.isConfigured()).thenReturn(true);
         when(sessions.ensure(isNull(), isNull(), eq(QUESTION))).thenReturn(SESSION);
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("合成系统提示");
-        when(contexts.build(QUESTION, 8, "fused", false, false)).thenAnswer(invocation -> {
-            if (!emitted.isEmpty()) assertEquals("检索相关知识", emitted.getLast().get("title"));
-            return RetrievalContextService.Context.empty();
-        });
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(new ModelRouting.ModelTarget(
                 "synthetic", "synthetic", "http://unused.invalid", "dummy", "mock", true));
         when(evolution.definitions(anyList(), anySet())).thenReturn(List.of());
@@ -79,10 +75,11 @@ class AgentChatStreamServiceTest {
         });
         AiChatVO result = agent.chat(request(), listener);
         assertEquals("合成回答", result.getReply());
-        assertEquals(List.of("准备对话", "检索相关知识", "分析请求", "本轮结果", "保存对话"),
+        assertEquals(List.of("准备对话", "分析请求", "本轮结果", "保存对话"),
                 result.getProgress().stream().map(item -> item.get("title")).toList());
         assertTrue(result.getProgress().stream().allMatch(item -> "completed".equals(item.get("status"))));
         assertNotNull(result.getElapsedMs());
+        verifyNoInteractions(contexts);
         var order = inOrder(sessions);
         order.verify(sessions).append(eq(SESSION), eq("assistant"), eq("合成回答"), isNull(), isNull(), anyInt(), eq("stop"));
         order.verify(sessions).append(eq(SESSION), eq("progress"), anyString(), isNull(), isNull());
@@ -238,6 +235,24 @@ class AgentChatStreamServiceTest {
         AiChatRequest request = new AiChatRequest();
         request.setMessage(QUESTION);
         return request;
+    }
+
+    @Test void attachmentsAreQuotedOnceOutsideTheUserInstructionOnBothChatPaths() throws Exception {
+        var file = new org.dyh.learnhub.dto.AiChatAttachment("合成说明.txt", "file", "合成材料的唯一标记", false, "document");
+        var request = request();
+        request.setAttachments(List.of(file));
+        whenChat().thenAnswer(call -> {
+            JsonNode messages = json.valueToTree(call.getArgument(0, List.class));
+            assertEquals(QUESTION, messages.get(messages.size() - 1).path("content").asText());
+            assertTrue(messages.get(messages.size() - 2).path("content").asText().startsWith(ChatAttachmentEvidence.CURRENT));
+            assertEquals(1, messages.findValuesAsText("content").stream().filter(text -> text.contains(file.text())).count());
+            return answer();
+        });
+        assertEquals("合成回答", agent.chat(request).getReply());
+        emitted.clear();
+        assertEquals("合成回答", agent.chat(request, listener).getReply());
+        verifyNoInteractions(contexts);
+        verify(sessions, times(2)).appendUserWithAttachments(SESSION, QUESTION, List.of(file));
     }
 
     private void stubPending() {

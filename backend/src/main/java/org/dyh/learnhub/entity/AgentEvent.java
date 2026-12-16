@@ -30,6 +30,9 @@ public class AgentEvent {
 
     private String content;
 
+    /** Prepared attachment evidence for user turns. Display projections return only its metadata. */
+    private String attachmentsJson;
+
     /** 工具名（role=tool 时） */
     private String toolName;
 

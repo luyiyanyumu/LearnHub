@@ -15,6 +15,7 @@ import githubCss from 'highlight.js/styles/github.css?raw'
 import githubDarkCss from 'highlight.js/styles/github-dark.css?raw'
 import { fixHtmlQuotes } from './htmlQuotes'
 import mdCallout from './mdCallout'
+import calloutCss from '../styles/noteCallout.css?raw'
 import mdAnchor from './mdAnchor'
 import mdMath from './mdMath'
 import { renderMermaid, mermaidFrameDocument, mermaidSvgSize } from './mermaidPreview'
@@ -48,7 +49,7 @@ const md = new MarkdownIt({
     return `<pre class="hljs"><code${language}>${highlightTerminalCode(code, lang)?.html ?? esc(code)}</code></pre>`
   },
 })
-md.use(mdCallout) // :::名称 … ::: 彩色提示块，与编辑器预览保持一致
+md.use(mdCallout) // :::名称 … ::: 提示块，与编辑器预览保持一致
 md.use(mdAnchor) // 给标题加 id：手写目录 [小节](#id) 在导出文件里也能跳（与预览同一套规则）
 md.use(mdMath) // 数学公式：$…$ / $$…$$ → KaTeX（与笔记编辑器同一套插件与渲染参数）
 
@@ -222,17 +223,6 @@ body {
 .markdown-body th { background: #f6f8fa; font-weight: 600; }
 .markdown-body hr { border: 0; border-top: 2px solid #d8dee4; margin: 2em 0; }
 .markdown-body del { color: #6e7781; }
-/* :::名称 … ::: 彩色提示块（只用半透明底色，无左侧色条；与应用内预览保持一致） */
-.markdown-body .md-callout {
-  margin: 1em 0; padding: 10px 14px; border-radius: 8px;
-  background: rgba(144,147,153,.08);
-}
-.markdown-body .md-callout p { margin: .3em 0; }
-.markdown-body .md-callout-success { background: rgba(82,196,26,.08); }
-.markdown-body .md-callout-info, .markdown-body .md-callout-note { background: rgba(64,158,255,.08); }
-.markdown-body .md-callout-warning, .markdown-body .md-callout-attention { background: rgba(230,162,60,.1); }
-.markdown-body .md-callout-danger, .markdown-body .md-callout-error { background: rgba(245,108,108,.08); }
-.markdown-body .md-callout-tip { background: rgba(19,194,194,.08); }
 .doc-foot {
   margin-top: 48px; padding-top: 16px; border-top: 1px solid #d0d7de;
   color: #8c959f; font-size: 12px; text-align: center;
@@ -270,7 +260,7 @@ export async function renderNoteHtml({ title = '', content = '', meta = '' } = {
   const safeMeta = escapeHtml(meta)
   const darkCssBlock = `@media (prefers-color-scheme: dark) {\n${githubDarkCss}\n}`
   return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="note-export">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -279,6 +269,7 @@ export async function renderNoteHtml({ title = '', content = '', meta = '' } = {
 ${githubCss}
 ${katexCss}
 ${BODY_CSS}
+${calloutCss}
 ${darkCssBlock}
 </style>
 </head>

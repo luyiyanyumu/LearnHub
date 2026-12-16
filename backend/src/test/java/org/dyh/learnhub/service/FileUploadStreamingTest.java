@@ -31,15 +31,12 @@ class FileUploadStreamingTest {
     private final FileStorageService storage = new FileStorageService(files, null, texts, null, null, null,
             mock(ApplicationEventPublisher.class), mock(LearningActivityService.class), null, folders);
 
-    @Test void multipartWritesTheStreamAndKeepsFolderMetadata() throws Exception {
+    @Test void multipartWritesTheStreamAndKeepsFolderMetadataWithoutExtracting() throws Exception {
         byte[] data = {1, 2, 3};
         var upload = mock(MultipartFile.class);
         when(upload.getOriginalFilename()).thenReturn("synthetic.pdf");
         when(upload.getInputStream()).thenReturn(new ByteArrayInputStream(data));
         when(folders.requireTarget("file", 12L)).thenReturn(12L);
-        when(texts.extract(any(Path.class), eq("pdf"), eq(3L)))
-                .thenReturn(new DocumentTextService.Extracted("empty", null, null, 0));
-
         String originalUserDir = System.getProperty("user.dir");
         try {
             System.setProperty("user.dir", temp.toString());
@@ -48,10 +45,14 @@ class FileUploadStreamingTest {
             assertEquals(3L, saved.getSize());
             assertEquals(12L, saved.getFolderId());
             assertEquals(7L, saved.getCategoryId());
-            assertEquals("empty", saved.getTextStatus());
+            assertEquals("not_processed", saved.getTextStatus());
+            assertEquals(0, saved.getTextChars());
+            assertNull(saved.getTextContent());
             verify(upload).getInputStream();
             verify(upload, never()).getBytes();
             verify(files).insert(saved);
+            verify(files, never()).updateById(any(FileInfo.class));
+            verifyNoInteractions(texts);
         } finally {
             System.setProperty("user.dir", originalUserDir);
         }

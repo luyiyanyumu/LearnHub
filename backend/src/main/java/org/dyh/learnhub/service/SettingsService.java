@@ -258,9 +258,9 @@ public class SettingsService {
                沉淀成笔记时按《美化规范》：正文用 `##` / `###` 组织层级（不要用整行加粗当小标题），
                **不要写 `# 标题` 行**（标题只放笔记标题字段），**不要手写目录**（界面右侧大纲自动生成）。
             4. 你拥有操作本工作台数据的能力：把知识点沉淀成「笔记」，把短平快的命令与易错点沉淀成「速查卡」，也可以检索或读取用户已有的笔记、速查卡、分类与主题 wiki。
-            5. 系统每轮会自动检索你自己的笔记与速查卡，把相关片段附在【自动检索到的相关记录】里：
-               优先采用这些内容；如果里面没有相关的，再用 search_knowledge 主动检索，或直接回答。
-               如果用户笔记里的说法与通用答案有出入，指出差异并尊重用户自己的记录（用词可以是“你之前记的是…”）。
+            5. 根据本轮问题决定是否查工作台。一般概念、编程问答、翻译，以及依据已给文字或附件能完成的任务，直接回答。
+               用户要查自己的记录、比对多份资料或核对工作台原文时，已有资料 ID 就直接读取，需要定位出处时调用 search_knowledge。
+               引用用户记录时指出实际读到的来源。记录与通用说法有差异时说明差异，找不到相关记录时如实说明。
             6. 写操作（建/改笔记、建速查卡）会**先提交给用户确认，不会立即执行**：工具结果里出现 staged/待确认时，
                不要对用户说"已完成"，只需说明你准备了哪些改动、请他在下方卡片上点确认。
                只有用户明确要求“存成笔记 / 做个速查卡 / 记下来”，或你认为该知识点非常值得沉淀时才发起这类操作。
@@ -268,7 +268,7 @@ public class SettingsService {
             8. 工具执行结果以 JSON 返回，把它们自然地总结给用户听，不要复述原始 JSON。
             9. 需要外部或最新信息（版本号、报错原因、官网文档、别人的做法）时可以联网：
                先用 web_search 找来源，再用 web_fetch 读具体页面。四条纪律：
-               ① 优先用你自己知识库里的记录，联网只是补充；
+               ① 用户要求核对外部信息时选择相关公开来源，用户同时要求对照自己的记录时再查工作台；
                ② 每次搜索都要消耗一个完整的模型轮次（延迟与 token 都不便宜），
                   所以先把问题想清楚，一次把 query 提准，别拿搜索当试探；
                ③ 引用联网内容时必须给出 URL；
@@ -373,11 +373,21 @@ public class SettingsService {
 
     private record ChatPrompt(String value, String source) {}
 
+    /** Older installations sometimes saved the entire bundled prompt alongside personal instructions. */
+    private static String refreshBundledRetrievalText(String prompt) {
+        String oldIntro = "系统每轮会自动检索你自己的笔记与速查卡，把相关片段附在【自动检索到的相关记录】里：";
+        String oldFollowup = "优先采用这些内容；如果里面没有相关的，再用 search_knowledge 主动检索，或直接回答。";
+        if (!prompt.contains(oldIntro) || !prompt.contains(oldFollowup)) return prompt;
+        return prompt.replace(oldIntro, "根据本轮问题决定是否查工作台。")
+                .replace(oldFollowup, "普通问题或已有材料足以回答时直接作答；需要定位用户记录时调用 search_knowledge。")
+                .replace("优先用你自己知识库里的记录，联网只是补充；", "需要核对外部信息时按需联网，需要对照自己的记录时再查工作台；");
+    }
+
     private ChatPrompt resolveChatPrompt() {
         String stored = raw(KEY_CHAT_PROMPT);
-        if (StringUtils.hasText(stored)) return new ChatPrompt(stored, "custom");
+        if (StringUtils.hasText(stored)) return new ChatPrompt(refreshBundledRetrievalText(stored), "custom");
         String configured = external(KEY_CHAT_PROMPT);
-        if (StringUtils.hasText(configured)) return new ChatPrompt(configured, "external");
+        if (StringUtils.hasText(configured)) return new ChatPrompt(refreshBundledRetrievalText(configured), "external");
         return new ChatPrompt(DEFAULT_CHAT_PROMPT, "default");
     }
 

@@ -12,7 +12,7 @@ import * as connectionState from '../utils/connectionState.js'
 
 const LAYOUT_FILE = new URL('./AppLayout.vue', import.meta.url)
 const ICON_NAMES = [
-  'ArrowLeft', 'ArrowRight', 'ChatDotRound', 'Collection', 'Cpu', 'Document',
+  'Expand', 'Fold', 'Monitor', 'ChatDotRound', 'Collection', 'Cpu', 'Document',
   'FolderOpened', 'House', 'Moon', 'Notebook', 'Setting', 'Sunny',
 ]
 
@@ -105,19 +105,24 @@ const deferred = () => {
 }
 
 /** 每次挂载前先把链路状态复位，避免用例之间互相污染（模块级 ref 是单例） */
-async function renderLayout({ tree } = {}) {
+async function renderLayout({ check } = {}) {
   connectionState.markBackendUp()
-  const calls = { tree: 0 }
+  const calls = { check: 0, start: 0, stop: 0 }
   const component = compile(LAYOUT_FILE, 'app-layout-banner-behavior')({
     vue: { ...vue, defineAsyncComponent: () => stub('async-component') },
     'vue-router': { useRoute: () => ({ path: '/', fullPath: '/' }) },
     '@element-plus/icons-vue': Object.fromEntries(ICON_NAMES.map(name => [name, stub(`icon-${name}`)])),
-    '../composables/useTheme': { isDark: vue.ref(false), toggleTheme() {} },
+    '../composables/useTheme': { isDark: vue.ref(false), skin: vue.ref('default'), toggleTheme() {} },
     '../composables/useViewMode': { focusMode: vue.ref(false) },
     '../components/AgentPanel.vue': stub('agent-panel'),
+    '../composables/useAgentOverlayHost.js': { useAgentOverlayHost: () => vue.shallowRef(null) },
+    '../composables/useAgentWorkspace.js': { agentWorkspaceActive: vue.ref(false), agentWorkspaceHost: vue.shallowRef(null) },
     '../composables/useNoteTabs.js': { noteTabs: vue.ref([]), isNoteEditorRoute: () => false, openNoteRoute() {} },
-    '../utils/connectionState.js': connectionState,
-    '../api': { categoryApi: { tree: async () => { calls.tree += 1; return tree ? tree() : [] } } },
+    '../utils/connectionState.js': { ...connectionState, backendMonitor: {
+      start() { calls.start++ },
+      stop() { calls.stop++ },
+      check() { calls.check++; return check?.() },
+    } },
   })
   const harness = mount(component)
   await flush()
@@ -205,7 +210,7 @@ test('关闭后再故障的完整序列：关 → 恢复 → 又失败 → 关 �
 
 test('重试按钮：探测期间禁用并改文案，点击会调用探活接口，结束后复原', async () => {
   const pending = deferred()
-  const h = await renderLayout({ tree: () => pending.promise })
+  const h = await renderLayout({ check: () => pending.promise })
   try {
     connectionState.markBackendDown(new Error('boom'))
     await flush()
@@ -213,11 +218,11 @@ test('重试按钮：探测期间禁用并改文案，点击会调用探活接�
     assert.notEqual(retry, undefined, '应有重试按钮')
     assert.equal(h.text(retry), '重试连接')
     assert.equal(retry.props.disabled, false)
-    assert.equal(h.calls.tree, 0, '没点之前不探测')
+    assert.equal(h.calls.check, 0, '没点之前不探测')
 
     retry.props.onClick()
     await flush()
-    assert.equal(h.calls.tree, 1)
+    assert.equal(h.calls.check, 1)
     assert.equal(h.text(h.retryButton()), '正在重试…', '探测中应给出反馈')
     assert.equal(h.retryButton().props.disabled, true, '探测中不应重复点击')
 
@@ -228,12 +233,12 @@ test('重试按钮：探测期间禁用并改文案，点击会调用探活接�
   } finally { h.app.unmount(); connectionState.markBackendUp() }
 })
 
-test('模板耦合（静态核对）：横幅的显隐绑定真实 connectionState，重试探测用既有轻接口', () => {
+test('模板耦合（静态核对）：横幅的显隐绑定真实 connectionState，手动重试使用独立探活', () => {
   const source = readFileSync(LAYOUT_FILE, 'utf8')
   const lines = source.split(/\r?\n/)
   const at = content => lines.findIndex(line => line.includes(content))
   // 必须是导入的那份全局状态，不能是布局内部的本地 ref（否则横幅和页面状态会各说各话）
-  assert.notEqual(at("import { backendDown, backendDownReason } from '../utils/connectionState.js'"), -1)
+  assert.notEqual(at("import { backendDown, backendDownReason, backendMonitor } from '../utils/connectionState.js'"), -1)
   assert.notEqual(at('v-if="backendDown && !bannerDismissed"'), -1, '横幅显隐应由 backendDown 与本地关闭位共同决定')
   assert.notEqual(at('{{ backendDownReason }}'), -1, '横幅原因来自共享状态')
   assert.equal(at(':disabled="probing"') !== -1, true)
@@ -242,6 +247,12 @@ test('模板耦合（静态核对）：横幅的显隐绑定真实 connectionSta
   const watchIndex = at('watch(backendDown, () => {')
   assert.notEqual(watchIndex, -1)
   assert.equal(lines.slice(watchIndex, watchIndex + 3).some(line => line.includes('bannerDismissed.value = false')), true)
-  // 探活用最轻的既有接口（分类树），不新增探测端点
-  assert.equal(source.includes('await categoryApi.tree()'), true)
+  assert.equal(source.includes('await backendMonitor.check()'), true)
+})
+
+test('应用挂载后启动探活，离开时清理定时器和事件监听', async () => {
+  const h = await renderLayout()
+  assert.equal(h.calls.start, 1)
+  h.app.unmount()
+  assert.equal(h.calls.stop, 1)
 })

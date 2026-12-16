@@ -35,6 +35,21 @@ node --test src/*/*.test.js
 
 新增子目录中的测试会自动纳入，无需修改这条命令（该 glob 由 node 自行展开，需 Node 22+）。
 
+## 阅读器内置发音
+
+划词菜单、原文和译文使用同一套发音功能。中文使用 Matcha，英语、日语和韩语使用 Supertonic 3。浏览器需要支持 WebAssembly SIMD、Web Worker 和 Web Audio。点击发音时，浏览器从本站加载对应语音包，在本机合成声音。选文不会发给语音服务。首次加载会稍慢。
+
+生产构建用 `scripts/readerVoices.mjs` 获取 [sherpa-onnx v2.0.4 发布包](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)，校验归档和运行文件的 SHA-256，随后将约 305 MB 的运行文件打入站点。构建机需要支持 bzip2 的 tar。开发服务器在首次请求对应语音包时准备文件。Docker 构建会单独缓存语音包。
+
+离线构建前端时，可将环境变量 `LEARNHUB_VOICE_ARCHIVES` 指向包含以下两个文件的目录。归档只需改名，保持内容不变。
+
+| 上游归档 | 本地文件名 |
+| --- | --- |
+| `sherpa-onnx-wasm-simd-2.0.4-matcha-icefall-zh-en.tar.bz2` | `matcha-icefall-zh-en.tar.bz2` |
+| `sherpa-onnx-wasm-simd-2.0.4-sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2` | `sherpa-onnx-supertonic-3.tar.bz2` |
+
+分发时保留[语音包使用条款和来源](public/assets/reader-voices/NOTICE.txt)及其引用的许可证。Supertonic 3 模型使用限制见[许可全文及附件 A](public/assets/reader-voices/licenses/Supertonic-3-OpenRAIL-M.txt)。
+
 ## 接口代理与部署
 
 [vite.config.js](vite.config.js) 配置如下：

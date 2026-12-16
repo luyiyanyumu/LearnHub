@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { parse, compileScript } from '@vue/compiler-sfc'
 import * as vue from 'vue'
+import { closeHistory } from '@tiptap/pm/history'
+import { noteDiagramKind, parseNoteDiagram } from '../utils/noteDiagramCodec.js'
+import { prepareDiagram } from '../utils/noteDiagramEditor.js'
 import { EditorState, Compartment, Transaction, Facet } from '@codemirror/state'
 import { EditorView as ActualEditorView, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab, undo } from '@codemirror/commands'
@@ -46,7 +49,8 @@ function harness(options = {}) {
   const bindings = { computed: vue.computed, nextTick: vue.nextTick, ref: vue.ref, shallowRef: vue.shallowRef, watch: vue.watch,
     EditorState, Compartment, Transaction, EditorView, keymap, lineNumbers,
     defaultKeymap, history, historyKeymap, indentWithTab, bracketMatching, syntaxHighlighting, defaultHighlightStyle,
-    nodeViewProps: {}, NodeViewWrapper: {}, MermaidPreview: {}, ArrowDown: {}, ArrowUp: {}, Check: {}, DocumentCopy: {}, Edit: {}, FullScreen: {}, Share: {}, View: {},
+    NoteDiagramPreview: {}, noteDiagramKind, parseNoteDiagram, prepareDiagram, closeHistory,
+    nodeViewProps: {}, NodeViewWrapper: {}, HtmlDemoPreview: {}, VideoPlay: {}, RefreshRight: {}, ArrowDown: {}, ArrowUp: {}, Check: {}, DocumentCopy: {}, Edit: {}, FullScreen: {}, Share: {}, View: {},
     codeBlockChange, codeBlockDocument,
     TERMINAL_CODE_LANGUAGES, detectTerminalCodeLanguage, terminalCodeLanguage,
     highlightCodeBlockLines: options.highlight || highlightCodeBlockLines,
@@ -54,7 +58,7 @@ function harness(options = {}) {
     onMounted: callback => mounted.push(callback), onBeforeUnmount: callback => unmounted.push(callback),
     createCodeBlockViewport(value) {
       viewportOptions = value
-      value.onActivity(true)
+      value.onActivity(true, options.autoHtml)
       return { request() { value.activate(); return true }, refresh() { value.activate() }, dispose() {} }
     },
   }
@@ -67,7 +71,7 @@ function harness(options = {}) {
   mounted.forEach(callback => callback())
   return { props, setup, views, attributes, loads, languageControls,
     near: () => viewportOptions.activate(),
-    activity: active => viewportOptions.onActivity(active),
+    activity: (active, autoHtml = options.autoHtml) => viewportOptions.onActivity(active, autoHtml),
     async flush() { await vue.nextTick(); await Promise.resolve(); await vue.nextTick() },
     dispose() { unmounted.forEach(callback => callback()); scope.stop() },
   }
@@ -282,5 +286,131 @@ test('pending reading work stops when the block collapses, changes mode, or its 
       assert.equal(highlights.length, 0)
       assert.equal(block.views.length, 0)
     } finally { block.dispose() }
+  }
+})
+
+test('outside reading mode HTML preview only runs on request and ends on collapse, edits and deactivation without writing the note', async () => {
+  const h = harness({ attrs: { language: 'html', code: '<button>运行</button>' } })
+  const { htmlRun, showSource, runHtml, collapsed } = h.setup
+  try {
+    h.near()
+    await h.flush()
+    assert.equal(htmlRun.value, 0)
+    assert.equal(showSource.value, true)
+    runHtml()
+    assert.equal(htmlRun.value, 1)
+    assert.equal(showSource.value, false)
+    runHtml()
+    assert.equal(htmlRun.value, 2)
+    h.activity(false)
+    runHtml()
+    h.activity(true)
+    assert.equal(htmlRun.value, 0)
+    runHtml()
+    collapsed.value = true
+    assert.equal(htmlRun.value, 0)
+    runHtml()
+    assert.equal(collapsed.value, false)
+    assert.equal(htmlRun.value, 1)
+    h.props.node.attrs.code = '<p>更改源码</p>'
+    assert.equal(htmlRun.value, 0)
+    runHtml()
+    h.props.node.attrs.language = 'plaintext'
+    runHtml()
+    assert.equal(htmlRun.value, 0)
+    assert.deepEqual(h.attributes, [])
+  } finally { h.dispose() }
+})
+
+test('HTML reading defaults to a single lazy preview and never steals editor focus or changes the draft', async () => {
+  const h = harness({ selected: true, autoHtml: true, attrs: { language: 'HTML', code: '<button>下一步</button>' } })
+  const { htmlRun, showSource, collapsed, showHtmlSource, runHtml } = h.setup
+  try {
+    assert.equal(htmlRun.value, 0)
+    assert.equal(showSource.value, false)
+    h.near()
+    await h.flush()
+    h.near()
+    assert.equal(htmlRun.value, 1)
+    assert.equal(h.views.length, 0)
+    assert.equal(h.loads.length, 0)
+    collapsed.value = true
+    h.near()
+    assert.equal(htmlRun.value, 0)
+    collapsed.value = false
+    await h.flush()
+    assert.equal(htmlRun.value, 1)
+    h.activity(false)
+    assert.equal(htmlRun.value, 0)
+    h.activity(true)
+    h.near()
+    assert.equal(htmlRun.value, 1)
+    showHtmlSource()
+    await h.flush()
+    h.near()
+    assert.equal(showSource.value, true)
+    assert.equal(htmlRun.value, 0)
+    h.props.node.attrs.code = '<p>修改后的内容</p>'
+    await h.flush()
+    h.activity(false)
+    h.activity(true)
+    h.near()
+    assert.equal(htmlRun.value, 0)
+    runHtml()
+    assert.equal(htmlRun.value, 1)
+    h.activity(true, false)
+    assert.equal(showSource.value, true)
+    assert.equal(htmlRun.value, 0)
+    h.activity(true, true)
+    h.near()
+    assert.equal(htmlRun.value, 1)
+    assert.deepEqual(h.attributes, [])
+  } finally { h.dispose() }
+})
+
+test('reading never executes unlabelled, other-language or blank HTML blocks while typing', async () => {
+  for (const language of ['', 'auto', 'plaintext', 'javascript', 'html']) {
+    const h = harness({ autoHtml: true, attrs: { language, code: language === 'html' ? '  ' : '<b>示例</b>' } })
+    try {
+      h.near()
+      assert.equal(h.setup.htmlRun.value, 0)
+      assert.equal(h.setup.showSource.value, true)
+      h.props.node.attrs.language = 'html'
+      h.props.node.attrs.code = '<button>编辑中</button>'
+      await h.flush()
+      h.near()
+      assert.equal(h.setup.htmlRun.value, 0)
+      assert.equal(h.setup.showSource.value, true)
+    } finally { h.dispose() }
+  }
+})
+
+test('visual editing is scoped to active Mermaid blocks, with complex sources and readonly previews protected', async () => {
+  const attrs = { language: 'mermaid', code: 'mindmap\n  root(主题)\n    分支' }
+  const editable = harness({ attrs })
+  const reader = harness({ attrs, readonly: true })
+  try {
+    const { setup } = editable
+    assert.equal(setup.diagramTitle.value, '思维导图')
+    assert.equal(setup.diagram.value.nodes.length, 2)
+    setup.openDiagram(true)
+    assert.ok(setup.studio.value.editable)
+    editable.activity(false)
+    assert.equal(setup.studio.value, null)
+    assert.equal(setup.commitDiagram('stale'), false)
+    assert.deepEqual(editable.attributes, [])
+    editable.activity(true)
+    editable.props.node.attrs.code = 'flowchart TD\n subgraph Graph\n A --> B\n end'
+    await editable.flush()
+    assert.equal(setup.diagram.value, null)
+    reader.setup.openDiagram(true)
+    assert.equal(reader.setup.studio.value, null)
+    reader.setup.openDiagram(false)
+    assert.equal(reader.setup.studio.value.editable, false)
+    assert.equal(reader.setup.commitDiagram('forbidden'), false)
+    assert.deepEqual(reader.attributes, [])
+  } finally {
+    editable.dispose()
+    reader.dispose()
   }
 })

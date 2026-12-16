@@ -4,16 +4,23 @@ import { ElMessage } from 'element-plus'
 import { fileApi } from '../api'
 import { createReaderTranslation, selectedReaderText, translationLimit } from '../utils/readerTranslation'
 import { createReaderSelectionHighlight } from '../utils/readerSelectionHighlight'
+import ReaderSelectionMenu from './ReaderSelectionMenu.vue'
+import ReaderSpeechButton from './ReaderSpeechButton.vue'
 
 const props = defineProps({
   fileId: { type: [Number, String], required: true },
+  filename: String,
+  active: { type: Boolean, default: true },
+  chapter: Boolean,
+  findable: Boolean,
+  selectionMarker: Object,
   /** An element containing only original text, never the toolbar or this panel. */
   sourceRoot: { type: Object, default: null },
   maxChars: { type: Number, default: undefined },
   capabilities: { type: Object, default: () => ({}) },
 })
+const emit = defineEmits(['find'])
 const targetLang = ref('简体中文')
-const automatic = ref(true)
 const locked = ref(false)
 const collapsed = ref(false)
 const width = ref(340)
@@ -26,7 +33,7 @@ const maxChars = computed(() => translationLimit(props.maxChars ?? props.capabil
 const sourceChars = computed(() => state.value.text.trim().length)
 const languages = computed(() => props.capabilities?.langs?.length ? props.capabilities.langs : ['简体中文', 'English', '日本語', '한국어'])
 const ready = computed(() => sourceChars.value > 0 && sourceChars.value <= maxChars.value)
-const selectionHighlight = createReaderSelectionHighlight(window, (rects) => {
+const selectionHighlight = props.selectionMarker ?? createReaderSelectionHighlight(window, (rects) => {
   const bounds = originalFrame.value?.getBoundingClientRect()
   selectionRects.value = bounds ? rects.map((rect) => ({
     left: `${rect.left - bounds.left}px`, top: `${rect.top - bounds.top}px`,
@@ -39,34 +46,19 @@ const session = createReaderTranslation({
   onChange: (next) => { state.value = next },
 })
 
-function translateText(text, { force = false } = {}) {
+function translateText(text, { force = false, selection } = {}) {
   if (locked.value) {
     ElMessage.info('当前译文已锁定，请先解锁再更换原文')
     return Promise.resolve(null)
   }
-  clearSelectionHighlight()
+  const root = props.sourceRoot?.$el || props.sourceRoot
+  if (selection && selectedReaderText(selection, root) === text) {
+    selectionHighlight.set(selection, root)
+    selection.removeAllRanges()
+  } else clearSelectionHighlight()
   session.selectText(text)
   collapsed.value = false
   return session.request({ force })
-}
-function captureSelection(event) {
-  const root = props.sourceRoot?.$el || props.sourceRoot
-  if (!root || !root.getClientRects().length) return
-  if (!root.contains(event.target)) {
-    // Shift selection often dispatches its key event to <body>, rather than
-    // the non-focusable paragraph. The range itself still has to belong here.
-    if (event.type !== 'keyup' || event.target?.closest?.('input, textarea, select, button, .translation-panel')) return
-  }
-  const selection = window.getSelection?.()
-  const text = selectedReaderText(selection, root)
-  if (!text || locked.value) return
-  selectionHighlight.set(selection, root)
-  session.selectText(text)
-  collapsed.value = false
-  if (automatic.value && ready.value && !state.value.loading && !state.value.translation) session.request()
-}
-function selectionKey(event) {
-  if (event.key === 'Shift' || (event.shiftKey && event.key.startsWith('Arrow'))) captureSelection(event)
 }
 function clearSelectionHighlight() {
   selectionHighlight.clear()
@@ -77,9 +69,6 @@ function clearSelectionHighlight() {
 function editSource(event) {
   clearSelectionHighlight()
   session.selectText(event.target.value, { trim: false })
-}
-function onAutomaticChange() {
-  if (automatic.value && !locked.value && ready.value && !state.value.translation && !state.value.loading) session.request()
 }
 function requestTranslation() {
   if (!locked.value) return session.request({ force: true })
@@ -121,7 +110,6 @@ watch(() => [props.fileId, targetLang.value, maxChars.value], ([fileId, language
   const changedFile = previous && String(previous[0]) !== String(fileId)
   session.setContext({ fileId, targetLang: language, maxChars: limit })
   if (changedFile) { selectionHighlight.clear(); locked.value = false }
-  if (!changedFile && automatic.value && !locked.value && ready.value && frame.value?.getClientRects().length) session.request()
 })
 watch(() => props.sourceRoot, () => selectionHighlight.clear(), { flush: 'post' })
 let layoutObserver = null
@@ -131,18 +119,12 @@ onMounted(() => {
     if (available) narrow.value = available <= 800
   })
   if (frame.value) layoutObserver.observe(frame.value)
-  document.addEventListener('mouseup', captureSelection)
-  document.addEventListener('touchend', captureSelection)
-  document.addEventListener('keyup', selectionKey)
 })
 onBeforeUnmount(() => {
   selectionHighlight.clear()
   session.clear()
   stopResize?.()
   layoutObserver?.disconnect()
-  document.removeEventListener('mouseup', captureSelection)
-  document.removeEventListener('touchend', captureSelection)
-  document.removeEventListener('keyup', selectionKey)
 })
 defineExpose({ translateText, clear })
 </script>
@@ -151,6 +133,8 @@ defineExpose({ translateText, clear })
   <div ref="frame" class="reader-translation-layout" :class="{ collapsed, narrow }" :style="{ '--translation-width': width + 'px' }">
     <div ref="originalFrame" class="reader-original" :data-selection-highlight="selectionHighlight.mode" :data-highlight-count="selectionHighlight.size">
       <slot />
+      <ReaderSelectionMenu v-if="active && sourceRoot" :source-root="sourceRoot" :filename="filename" :chapter="chapter" :findable="findable" :locked="locked"
+        @copy="copy" @translate="(text, selection) => translateText(text, { selection })" @find="emit('find', $event)" />
       <div v-if="selectionRects.length" class="reader-selection-overlay" aria-hidden="true" data-translation-ignore>
         <span v-for="(rect, index) in selectionRects" :key="index" :style="rect" />
       </div>
@@ -165,20 +149,20 @@ defineExpose({ translateText, clear })
           <button type="button" class="translation-close" aria-label="收起译文栏" title="收起译文栏" @click="collapsed = true">›</button>
         </header>
         <div class="translation-controls">
-          <select v-model="targetLang" class="reader-select" aria-label="翻译目标语言" :disabled="locked">
-            <option v-for="language in languages" :key="language" :value="language">{{ language }}</option>
-          </select>
-          <label class="translation-checkbox"><input v-model="automatic" type="checkbox" @change="onAutomaticChange" /> 划词自动翻译</label>
+          <el-select v-model="targetLang" size="small" aria-label="翻译目标语言" :disabled="locked">
+            <el-option v-for="language in languages" :key="language" :label="language" :value="language" />
+          </el-select>
           <label class="translation-checkbox" :class="{ locked }"><input v-model="locked" type="checkbox" /> 锁定译文</label>
         </div>
         <div class="translation-scroll">
-          <p class="translation-guide">{{ locked ? '译文已锁定，解锁后可选择新的文字。' : automatic ? '在左侧选择单词或段落，译文会显示在这里。' : '选择原文后，点击「翻译」查看译文。' }}</p>
+          <p class="translation-guide">{{ locked ? '译文已锁定，仍可听发音。解锁后可翻译新的选文。' : '选中文字后，可直接听发音或翻译。' }}</p>
           <div class="translation-section-head">
             <b>原文</b>
             <span class="translation-count" :class="{ exceeded: sourceChars > maxChars }">{{ sourceChars }} / {{ maxChars }}</span>
+            <ReaderSpeechButton class="translation-text-button" label="原文" :text="state.text" :active="active" />
             <button type="button" class="translation-text-button" :disabled="!state.text" @click="copy(state.text)">复制</button>
           </div>
-          <textarea :value="state.text" class="translation-source" rows="6" aria-label="待翻译原文，可修改后重新翻译" placeholder="选中文字，也可以在这里修改原文后翻译"
+          <textarea :value="state.text" class="translation-source" rows="6" aria-label="待翻译原文，可修改后重新翻译" placeholder="也可以在这里输入或粘贴原文"
                     :readonly="locked" @input="editSource" />
           <div class="translation-actions">
             <button type="button" class="reader-btn primary-translate" :disabled="!ready || state.loading || locked" @click="requestTranslation">{{ state.loading ? '翻译中…' : state.translation ? '重新翻译' : '翻译' }}</button>
@@ -187,14 +171,16 @@ defineExpose({ translateText, clear })
           <p v-if="state.error" class="translation-error" role="alert">{{ state.error }}</p>
           <div class="translation-section-head translation-result-head">
             <b>译文</b>
+            <ReaderSpeechButton class="translation-text-button" label="译文" :text="state.translation" :target="targetLang" :active="active" />
             <button type="button" class="translation-text-button" :disabled="!state.translation" @click="copy(state.translation)">复制</button>
           </div>
           <div class="translation-result" aria-live="polite" :aria-busy="state.loading">
             <p v-if="state.loading" class="translation-empty">正在翻译所选内容…</p>
             <p v-else-if="state.translation" class="translation-text">{{ state.translation }}</p>
-            <p v-else class="translation-empty">{{ state.error ? '请调整原文后重试。' : '选中即译，原文与译文对照阅读。' }}</p>
+            <p v-else class="translation-empty">{{ state.error ? '请调整原文后重试。' : '翻译结果会显示在这里。' }}</p>
           </div>
           <p v-if="state.model || capabilities.profile" class="translation-model">{{ state.model || [capabilities.profile, capabilities.model].filter(Boolean).join(' / ') }}<span v-if="state.cached"> · 已缓存</span></p>
+          <p class="translation-model">发音在本机合成，首次加载需要几秒。<a href="/assets/reader-voices/NOTICE.txt" target="_blank" rel="noopener">语音包使用条款</a></p>
         </div>
       </aside>
     </template>
@@ -203,9 +189,10 @@ defineExpose({ translateText, clear })
 
 <style scoped>
 .reader-translation-layout { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; height: 100%; position: relative; }
-.reader-original { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
-.reader-selection-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 6; overflow: hidden; }
-.reader-selection-overlay span { position: absolute; background: rgb(255 211 78 / 55%); pointer-events: none; mix-blend-mode: multiply; }
+.reader-original { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; container: selection / inline-size; }
+.translation-controls :deep(.el-select) { width: 128px; }
+.reader-selection-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 6; overflow: hidden; opacity: .22; }
+.reader-selection-overlay span { position: absolute; background: var(--app-brand); border-radius: 3px; }
 .translation-panel { display: flex; flex-direction: column; flex: 0 0 min(var(--translation-width), 55%); min-width: 240px; min-height: 0; overflow: hidden; background: var(--app-card, #fff); border: 1px solid var(--app-border, #dfe5e8); border-radius: 10px; }
 .translation-resize { width: 10px; flex-shrink: 0; cursor: col-resize; touch-action: none; position: relative; }
 .translation-resize::after { content: ''; position: absolute; width: 3px; height: 42px; border-radius: 4px; background: var(--app-border, #dfe5e8); left: 4px; top: calc(50% - 21px); }
@@ -218,10 +205,12 @@ defineExpose({ translateText, clear })
 .translation-checkbox.locked { color: var(--app-brand-deep); }
 .translation-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px 14px 18px; }
 .translation-guide { margin: 0 0 18px; font-size: 12px; line-height: 1.65; color: var(--app-text-3); }
-.translation-section-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--app-text-2); margin-bottom: 8px; }
-.translation-count { font-size: 11px; margin-left: auto; color: var(--app-text-3); }
+.translation-section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; color: var(--app-text-2); margin-bottom: 6px; }
+.translation-count { font-size: 11px; margin-left: 4px; color: var(--app-text-3); }
 .translation-count.exceeded { color: #c65c42; }
-.translation-text-button { border: 0; background: transparent; color: var(--app-brand-deep, #43847d); font-size: 12px; cursor: pointer; padding: 0; margin-left: auto; }
+.translation-text-button { border: 0; border-radius: 5px; background: transparent; color: var(--app-brand-deep); font-size: 12px; cursor: pointer; padding: 5px 6px; line-height: 16px; }
+.translation-text-button:first-of-type { margin-left: auto; }
+.translation-text-button:hover:not(:disabled), .translation-text-button:focus-visible { background: var(--app-brand-soft); }
 .translation-text-button:disabled { opacity: .4; cursor: default; }
 .translation-source { box-sizing: border-box; width: 100%; resize: vertical; min-height: 115px; max-height: 38vh; border: 1px solid var(--app-border-weak, #e7ecee); border-radius: 8px; background: var(--app-bg, #f7f9fa); color: var(--app-text-2); padding: 10px; font: inherit; font-size: 12.5px; line-height: 1.75; }
 .translation-source:focus { outline: 2px solid var(--app-brand-soft, #d2e7e2); border-color: var(--app-brand); }
@@ -233,6 +222,8 @@ defineExpose({ translateText, clear })
 .translation-text { white-space: pre-wrap; line-height: 1.9; font-size: 14px; margin: 0; overflow-wrap: anywhere; }
 .translation-empty { margin: 0; color: var(--app-text-3); font-size: 12px; line-height: 1.8; }
 .translation-model { color: var(--app-text-3); font-size: 10.5px; line-height: 1.65; overflow-wrap: anywhere; margin: 20px 0 0; }
+.translation-model + .translation-model { margin-top: 6px; }
+.translation-model a { color: var(--app-brand-deep); }
 .translation-reopen { position: absolute; right: 8px; top: 8px; z-index: 20; box-shadow: 0 2px 8px #0001; }
 .narrow { flex-direction: column; gap: 8px; }
 .narrow .translation-panel { flex: 0 0 min(43%, 360px); min-height: 0; min-width: 0; border-radius: 10px; box-shadow: 0 -3px 16px #0001; }

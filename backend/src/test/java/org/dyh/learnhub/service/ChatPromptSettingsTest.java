@@ -26,6 +26,23 @@ class ChatPromptSettingsTest {
     }
 
     @Test
+    void refreshesObsoleteBuiltInSearchInstructionsInAnOtherwiseCustomPrompt() {
+        String custom = "按我的格式回答。\r\n5. 系统每轮会自动检索你自己的笔记与速查卡，把相关片段附在【自动检索到的相关记录】里："
+                + "\r\n   优先采用这些内容；如果里面没有相关的，再用 search_knowledge 主动检索，或直接回答。"
+                + "\r\n核对我的课程资料时引用原文。";
+        var mapper = mock(AppSettingMapper.class);
+        var entry = new AppSetting();
+        entry.setSettingValue(custom);
+        when(mapper.selectById(KEY_CHAT_PROMPT)).thenReturn(entry);
+        var settings = new SettingsService(mapper, new MockEnvironment());
+        String active = settings.effective(KEY_CHAT_PROMPT);
+        assertThat(active).startsWith("按我的格式回答。\r\n5. ").endsWith("\r\n核对我的课程资料时引用原文。")
+                .contains("根据本轮问题决定是否查工作台").doesNotContain("每轮会自动检索", "优先采用这些内容");
+        assertThat(settings.snapshot()).containsEntry("chatPrompt", active).containsEntry("chatPromptSource", "custom");
+        assertThat(entry.getSettingValue()).isEqualTo(custom);
+    }
+
+    @Test
     void clearingSavedPromptUsesExternalSourceEvenWhenItsTextEqualsTheDefault() {
         var mapper = mock(AppSettingMapper.class);
         var entry = new AppSetting();

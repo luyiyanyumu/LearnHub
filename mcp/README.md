@@ -71,7 +71,7 @@ node mcp/learn-hub-mcp.mjs
 | `create_tag` | 新建标签 | 写入 |
 | `create_quick_ref` | 新建速查卡 | 写入 |
 | `update_quick_ref` | 更新速查卡 | 写入 |
-| `upload_file` | 上传 MCP 进程可读取的文件并抽取正文 | 写入 |
+| `upload_file` | 上传 MCP 进程可读取的原文件 | 写入 |
 | `upload_file_from_url` | 下载全文直链并上传到资料库 | 写入 |
 | `delete_note` | 删除笔记，带 `destructiveHint` 标注 | 删除 |
 | `delete_quick_ref` | 删除速查卡，带 `destructiveHint` 标注 | 删除 |
@@ -83,7 +83,7 @@ node mcp/learn-hub-mcp.mjs
 - **先检索，再读取正文。** 笔记和资料列表不返回正文；资料正文使用 `offset` 与 `maxChars` 按需读取，返回总长度与 `hasMore`。
 - **定向编辑校验版本。** 先用 `get_note` 取得 `content_hash`，调用 `edit_note` 时传入 `expected_hash`。默认 `dry_run` 为预览，确认后再提交。
 - **部分更新保留其他字段。** `update_note` 会先读取现有笔记，再合并传入字段，避免后端全量替换接口清空未提供的内容。
-- **上传后核对抽取状态。** 两个上传工具返回 `textStatus` 与 `textChars`；抽取失败或没有正文时附带 `notice`。扫描版 PDF 可能无法提取正文。
+- **上传后按需清洗。** 两个上传工具返回 `textStatus` 和 `textChars`。新资料显示待清洗（`not_processed`），可在资料库打开「数据清洗」手动开始。清洗并收录后可读取和检索正文。
 - **URL 上传接受全文直链。** 仅支持 HTTP/HTTPS，大小上限为 50 MiB，拒收 HTML 落地页。文件扩展名不明确时会参考 Content-Type；无法识别时需显式提供 `filename`。
 - **工具失败返回可读原因。** 业务错误使用带 `isError` 的工具结果，便于客户端修正参数。
 - **能力范围。** 提供 tools，不提供 resources 或 prompts；上传不做去重；删除操作没有回收站。
@@ -95,7 +95,7 @@ node mcp/learn-hub-mcp.mjs
 | --- | --- | --- |
 | `LEARNHUB_BASE_URL` | `http://localhost:18080` | 后端地址 |
 | `LEARNHUB_TIMEOUT_MS` | `15000` | 普通 HTTP 请求超时，单位毫秒 |
-| `LEARNHUB_UPLOAD_TIMEOUT_MS` | `180000` | 上传及后端抽取正文超时，单位毫秒 |
+| `LEARNHUB_UPLOAD_TIMEOUT_MS` | `180000` | 文件上传超时，单位毫秒 |
 | `LEARNHUB_DOWNLOAD_TIMEOUT_MS` | `180000` | 远端文件下载超时，单位毫秒 |
 
 ## 验证与排错
@@ -123,4 +123,4 @@ node mcp/smoke-test.mjs --write
 | `ENOENT` | 检查客户端能否找到 Node.js 可执行文件 |
 | 笔记不存在 | 使用 `search_notes` 获取有效 ID |
 | 正文版本已变化 | 重新读取笔记，使用最新 `content_hash` 编辑 |
-| 上传或下载超时 | 检查文件大小、网络和正文抽取耗时，再调整对应超时变量 |
+| 上传或下载超时 | 检查文件大小和网络，再调整对应超时变量 |

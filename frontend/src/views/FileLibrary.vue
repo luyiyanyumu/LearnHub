@@ -1,7 +1,7 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close } from '@element-plus/icons-vue'
+import { ArrowDown, Close, Delete, Document, Download, Expand, Fold, Folder, FolderOpened, Headset, MoreFilled, Notebook, Picture, Reading, Refresh, Upload, VideoPlay } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 import { categoryApi, fileApi, folderApi, saveBlob } from '../api'
 import FolderExplorerToolbar from '../components/FolderExplorerToolbar.vue'
@@ -10,6 +10,11 @@ import PdfReader from '../components/PdfReader.vue'
 import SourceCropSelection from '../components/SourceCropSelection.vue'
 import DocTextView from '../components/DocTextView.vue'
 import MarkdownContinuousView from '../components/MarkdownContinuousView.vue'
+import MarkdownReaderSearch from '../components/MarkdownReaderSearch.vue'
+import OriginalReaderSearch from '../components/OriginalReaderSearch.vue'
+import ReaderOutline from '../components/ReaderOutline.vue'
+import { useReaderOutline } from './useReaderOutline.js'
+import { readPdfIndex } from '../utils/readerPdf.js'
 import ExtractionBlockReview from '../components/ExtractionBlockReview.vue'
 import ImageReviewHelp from '../components/ImageReviewHelp.vue'
 import ExtractionResultFilters from '../components/ExtractionResultFilters.vue'
@@ -30,8 +35,16 @@ import { readerMarkdownSections, readerMarkdownSlice, readerMarkdownSectionForBl
 import { markdownProgressDocument, restoreMarkdownProgress, saveMarkdownProgress } from './readerMarkdownProgress.js'
 import { lastReadingTab, saveReadingTab } from '../utils/originalReadingProgress.js'
 
+const props = defineProps({
+  readerSession: { type: Object, default: null },
+  active: { type: Boolean, default: true },
+})
+const emit = defineEmits(['reader-title', 'reader-view', 'reader-position', 'close-reader'])
+const workspace = inject('learnhubReaderWorkspace', null)
 const loading = ref(false)
-const route = useRoute()
+// Each open book follows only its own deep links, never the active note's URL.
+const route = props.readerSession || useRoute()
+const sessionError = ref(false)
 const router = useRouter()
 const uploading = ref(false)
 const list = ref([])
@@ -46,6 +59,7 @@ const foldersLoading = ref(false)
 const selectedFolder = ref(folderExplorerScope(route.query))
 const folderToolbar = ref(null)
 const table = ref(null)
+const expandedEntry = ref(null)
 const selectedRows = ref([])
 const moveVisible = ref(false)
 const moveIds = ref([])
@@ -57,6 +71,7 @@ const explorerRows = computed(() => folderExplorerRows(folders.value, list.value
   scope: selectedFolder.value, keyword: query.value.kw, kind: 'file',
 }))
 const visibleFolderCount = computed(() => explorerRows.value.filter(isExplorerFolder).length)
+const fileIcons = { pdf: Document, word: Document, markdown: Notebook, image: Picture, epub: Reading, video: VideoPlay, audio: Headset }
 
 function folderPath(id) {
   return id ? folderPaths.value.get(Number(id)) || '文件夹' : '未收纳'
@@ -67,7 +82,7 @@ const currentFolderTitle = computed(() => selectedFolder.value == null
   : selectedFolder.value === 0 ? '资料库' : folderPath(selectedFolder.value))
 const hasFilter = computed(() => !!(query.value.categoryId || query.value.kw))
 const emptyMessage = computed(() => hasFilter.value
-  ? '当前文件夹没有匹配的资料，试试清除筛选条件'
+  ? '没有匹配的资料，试试清除筛选条件'
   : selectedFolder.value == null ? '资料库还是空的，上传第一份资料开始收纳' : '这个文件夹还没有资料，可上传或从其他文件夹移入')
 
 async function loadFolders() {
@@ -104,10 +119,24 @@ async function onMoved() {
 }
 
 watch(() => route.query, value => {
+  if (props.readerSession || route.path !== '/files') return
   selectedFolder.value = folderExplorerScope(value)
 })
 
+// A reader may finish a review while the list is hidden. Preserve the list's
+// folder, page and selection on ordinary switches, refreshing only after edits.
+if (workspace && !props.readerSession) {
+  let seen = workspace.fileListRevision.value
+  watch([workspace.fileListRevision, () => route.query.read], ([revision, read]) => {
+    if (read || route.path !== '/files' || seen === revision) return
+    seen = revision
+    load()
+  })
+}
+
 watch(selectedFolder, scope => {
+  if (props.readerSession || route.path !== '/files') return
+  expandedEntry.value = null
   if (folderExplorerScope(route.query) !== scope) {
     router.replace({ path: route.path, query: folderExplorerQuery(route.query, scope), hash: route.hash })
   }
@@ -116,8 +145,7 @@ watch(selectedFolder, scope => {
 })
 
 function openExplorerRow(row, _column, event) {
-  const control = event?.target?.closest?.('button, a, input, textarea, [role="button"], .el-select')
-  if (control && !control.classList?.contains('folder-name')) return
+  if (event?.target?.closest?.('button, a, input, textarea, [role="button"], .el-checkbox, .el-dropdown, .el-select')) return
   if (isExplorerFolder(row)) selectedFolder.value = Number(row.id)
   else openReader(row)
 }
@@ -207,6 +235,7 @@ async function setDevData(key) {
 }
 
 async function load() {
+  if (props.readerSession) return workspace?.invalidateList()
   const seq = ++listSeq
   loading.value = true
   selectedRows.value = []
@@ -276,13 +305,11 @@ async function onFileChosen(e) {
   const destination = selectedFolder.value
   const categoryId = uploadCategoryId.value || null
   let uploaded = 0
-  let uploadedEpub = false
   uploading.value = true
   try {
     for (const f of files) {
       await fileApi.upload(f, categoryId, destination > 0 ? destination : null)
       uploaded += 1
-      if (/\.epub$/i.test(f.name)) uploadedEpub = true
       ElMessage.success(`已上传：${f.name}`)
     }
   } finally {
@@ -292,7 +319,6 @@ async function onFileChosen(e) {
       // Keep a newly chosen view's pagination; only the upload destination returns to page one.
       if (selectedFolder.value === destination) pager.value.page = 1
       await refreshCollection()
-      if (uploadedEpub) await restorePageJobs({}, {})
     }
   }
 }
@@ -309,6 +335,11 @@ const reader = ref(null)
 const readerTab = ref('doc')
 let reviewNavigation = 0
 const originalOpened = ref(false)
+if (props.readerSession) {
+  watch([() => reader.value?.id, readerTab], ([id, tab]) => {
+    if (id) emit('reader-view', tab)
+  })
+}
 watch(readerTab, tab => {
   reviewNavigation++
   if (tab === 'doc') originalOpened.value = true
@@ -317,6 +348,9 @@ watch(readerTab, tab => {
 const MULTIMODAL_PIPELINE = 'document-ingestion-v6-vision'
 const DEEPSEEK_OCR_PIPELINE = 'document-ingestion-v7-deepseek-ocr'
 const pdfReader = ref(null)
+const originalDocumentView = ref(null)
+const originalSearch = ref(null)
+const markdownSearch = ref(null)
 const originalSourceRoot = ref(null)
 const textSourceRoot = ref(null)
 const textTranslator = ref(null)
@@ -334,6 +368,7 @@ const markdownVersion = ref('latest')
 const markdownDownloading = ref(false)
 const markdownSectionPage = ref(1)
 const markdownPreview = ref(null)
+const markdownSourceRoot = ref(null)
 const markdownPreviewOpened = ref(false)
 const showMarkdownPreview = computed(() => readerTab.value === 'text' && markdownMode.value === 'preview')
 const blockViewOpened = ref(false)
@@ -343,6 +378,7 @@ const publicationRecoverySource = ref(null)
 const publicationRecoveryError = ref('')
 const publicationRecoveryReloadRequired = ref(false)
 let markdownRequest = null
+let markdownController = null
 let markdownLoadSeq = 0
 const markdownMissing = computed(() => readerMarkdown.value && (readerMarkdown.value.status === 'not_processed' || readerMarkdown.value.format !== 'markdown'))
 const markdownArtifact = computed(() => ({ ...readerMarkdown.value, fileId: reader.value?.id, pages: readerMarkdown.value?.pages || [] }))
@@ -404,7 +440,10 @@ function persistPendingMarkdownProgress() {
   pendingMarkdownProgress = null
 }
 
+const markdownSourcePage = ref(null)
+watch(readerMarkdown, () => { markdownSourcePage.value = null })
 function trackMarkdownReadingPosition(position) {
+  markdownSourcePage.value = Number(position?.anchorId?.match(/^source-page-(\d+)$/)?.[1]) || null
   const document = markdownProgressIdentity.value
   if (!showMarkdownPreview.value || !document) return
   pendingMarkdownProgress = { document, position }
@@ -416,7 +455,9 @@ function flushMarkdownReadingProgress() {
   const document = markdownProgressIdentity.value
   const position = document && markdownPreview.value?.captureReadingPosition?.(markdownArtifact.value)
   if (position) pendingMarkdownProgress = { document, position }
+  const progress = pendingMarkdownProgress
   persistPendingMarkdownProgress()
+  return progress
 }
 
 const currentMarkdownSection = computed(() => markdownSections.value[Math.min(markdownSectionPage.value, markdownSections.value.length) - 1])
@@ -425,6 +466,11 @@ const markdownSectionSource = computed(() => {
   const section = currentMarkdownSection.value
   return section ? source.slice(section.offset, section.end) : source
 })
+async function openMarkdownSourceSection(index) {
+  markdownSectionPage.value = index + 1
+  await nextTick()
+  return markdownSourceRoot.value
+}
 function renderMarkdownSection(artifact, section, reviewLocation) {
   const view = readerMarkdownSlice(artifact, section)
   return renderExtractedMarkdown(view.markdown || '', view, undefined, { figureQuestions: true, codeContinuations: true, reviewLocation })
@@ -894,27 +940,47 @@ const layoutLoading = ref(false)
 let layoutRequest = null
 let readerSeq = 0
 
+function cancelMarkdownLoad() {
+  ++markdownLoadSeq
+  markdownController?.abort()
+  markdownController = null
+  markdownRequest = null
+  markdownLoading.value = false
+  markdownError.value = ''
+}
+
 async function ensureMarkdown(force = false) {
   const id = reader.value?.id
   if (!id || !force && readerMarkdown.value) return readerMarkdown.value
   if (!force && markdownLoading.value) return markdownRequest
   const seq = readerSeq
-  const requestSeq = ++markdownLoadSeq
+  cancelMarkdownLoad()
+  const requestSeq = markdownLoadSeq
+  const controller = new AbortController()
+  markdownController = controller
   const version = markdownVersion.value
   const current = () => seq === readerSeq && requestSeq === markdownLoadSeq && reader.value?.id === id && markdownVersion.value === version
   markdownLoading.value = true
-  markdownError.value = ''
   markdownRequest = (async () => {
     try {
-      const result = await fileApi.markdown(id, version)
+      const result = await fileApi.markdown(id, version, controller.signal)
       if (!current()) return null
       flushMarkdownReadingProgress()
       readerMarkdown.value = result
       return readerMarkdown.value
     } catch (error) {
-      if (current()) markdownError.value = error?.message || '结构化 Markdown 加载失败，请重试。'
+      if (!current()) return null
+      // An open reader can outlive its draft. Only unpinned reading may follow the latest version.
+      if (version === 'candidate' && error?.response?.status === 409) return selectMarkdownVersion('latest')
+      markdownError.value = error?.message || '结构化 Markdown 加载失败，请重试。'
       return null
-    } finally { if (current()) markdownLoading.value = false }
+    } finally {
+      if (current()) {
+        markdownLoading.value = false
+        markdownController = null
+        markdownRequest = null
+      }
+    }
   })()
   return markdownRequest
 }
@@ -922,14 +988,13 @@ async function ensureMarkdown(force = false) {
 function setMarkdownVersion(version, artifact = null) {
   flushMarkdownReadingProgress()
   markdownVersion.value = version
-  ++markdownLoadSeq
+  cancelMarkdownLoad()
   readerMarkdown.value = artifact
   markdownSectionPage.value = 1
   markdownPreviewOpened.value = showMarkdownPreview.value
   legacyReaderLayout.value = null
   blockViewOpened.value = readerTab.value === 'text' && markdownMode.value === 'blocks'
   layoutLoading.value = false
-  markdownLoading.value = false
   reviewFailure.value = null
   reportSnapshot.value = null
   publicationError.value = ''
@@ -981,20 +1046,22 @@ async function publishReviewedScan() {
   const artifact = readerMarkdown.value, id = reader.value?.id, seq = readerSeq
   const review = artifact?.retrievalReview
   if (!id || !canPublishSelectedScan.value) return
+  const current = () => seq === readerSeq && reader.value?.id === id && readerMarkdown.value === artifact
   try {
     const excluded = Number(review.excludedOtherCount) || 0
     await ElMessageBox.confirm(`将当前清洗结果中的合格内容发布到检索库。${excluded ? `其中 ${excluded} 处待核对内容会被排除，仍在阅读视图保留标记。` : ''}原件和历史记录继续保留。`, '审核并发布到检索库', { confirmButtonText: '确认发布', cancelButtonText: '继续核对', type: 'warning' })
   } catch { return }
-  if (seq !== readerSeq || artifact !== readerMarkdown.value || !canPublishSelectedScan.value) return
+  if (!current() || !canPublishSelectedScan.value) return
   publishingScan.value = true
   publicationError.value = ''
   try {
-    await fileApi.publishScan(id, { sourceRevision: review.candidateSourceRevision, artifactRevision: review.candidateArtifactRevision })
-    if (seq !== readerSeq || reader.value?.id !== id) return
+    const detail = await fileApi.publishScan(id, { sourceRevision: review.candidateSourceRevision, artifactRevision: review.candidateArtifactRevision })
+    if (!current()) return
+    Object.assign(reader.value, { pendingUpgrade: false, scanProgress: null, extraction: detail?.extraction, extractionCoverage: null })
     ElMessage.success('已审核发布，检索索引由后台维护更新')
-    await Promise.allSettled([refreshReaderArtifacts(), load()])
+    await Promise.allSettled([refreshReaderArtifacts({ afterPublication: true }), load()])
   } catch (error) {
-    if (seq === readerSeq) publicationError.value = error?.message || '发布未完成，请刷新结果后重试。'
+    if (current()) publicationError.value = error?.message || '发布未完成，请刷新结果后重试。'
   } finally { publishingScan.value = false }
 }
 
@@ -1256,12 +1323,19 @@ async function downloadMarkdown(bundle = false) {
   } finally { markdownDownloading.value = false }
 }
 
-async function refreshReaderArtifacts({ clearLocation = false } = {}) {
+async function refreshReaderArtifacts({ clearLocation = false, afterPublication = false } = {}) {
   const id = reader.value?.id
   if (!id) return
-  flushMarkdownReadingProgress()
+  const progress = flushMarkdownReadingProgress()
+  if (afterPublication) {
+    // Publication consumes the draft. Carry its bookmark to the published reader before reloading either view.
+    markdownVersion.value = 'published'
+    extractionReportMode.value = 'published'
+    if (progress?.document.version === 'candidate') saveMarkdownProgress({ ...progress.document, version: 'published' }, progress.position)
+  }
   ++readerSeq
   if (clearLocation) { readerLocation.value = null; requestedLocation.value = null; locationMessage.value = '' }
+  cancelMarkdownLoad()
   readerExtraction.value = null
   reportSnapshot.value = null
   readerMarkdown.value = null
@@ -1269,7 +1343,6 @@ async function refreshReaderArtifacts({ clearLocation = false } = {}) {
   legacyReaderLayout.value = null
   blockViewOpened.value = readerTab.value === 'text' && markdownMode.value === 'blocks'
   extractionLoading.value = false
-  markdownLoading.value = false
   layoutLoading.value = false
   readerText.value = ''
   readerStatus.value = ''
@@ -1596,7 +1669,10 @@ async function openReviewMarkdown(block, version = reviewVersion.value, artifact
   let artifact = readerMarkdown.value
   if (!matches(artifact)) {
     try { artifact = await fileApi.markdown(fileId, version) }
-    catch { if (current()) ElMessage.error('结构化 MD 加载失败，请重试。'); return }
+    catch (error) {
+      if (current()) ElMessage.error(error?.response?.status === 409 ? '清洗结果已更新，请重新加载报告后再定位。' : '结构化 MD 加载失败，请重试。')
+      return
+    }
   }
   if (!current()) return
   const target = matches(artifact) && artifact.pages?.find(item => Number(item.page) === page)?.blocks?.find(part => part.id === block.id)
@@ -1827,10 +1903,8 @@ async function reloadReviewReport(quiet = false, acceptResult = () => true) {
 
 function invalidateReviewMarkdown() {
   flushMarkdownReadingProgress()
-  ++markdownLoadSeq
+  cancelMarkdownLoad()
   readerMarkdown.value = null
-  markdownRequest = null
-  markdownLoading.value = false
   legacyReaderLayout.value = null
 }
 
@@ -1894,6 +1968,33 @@ async function recognizeExtractionItem(block, method) {
 }
 
 const docKind = computed(() => documentKind(reader.value))
+const outlineButton = ref(null)
+const outlinePanel = ref(null)
+const outline = useReaderOutline({
+  file: reader, tab: readerTab, kind: docKind, pdf: pdfReader, original: originalDocumentView,
+  markdown: readerMarkdown, sections: markdownSections, loading: markdownLoading, loadMarkdown: ensureMarkdown,
+  readPdf: options => readPdfIndex(reader.value.id, fileApi.rawUrl(reader.value.id), options),
+})
+
+async function toggleOutline() {
+  outline.toggle()
+  await nextTick()
+  if (outline.visible) outlinePanel.value?.focus()
+  else outlineButton.value?.focus({ preventScroll: true })
+}
+
+async function jumpToOutlineEntry(item) {
+  if (readerTab.value === 'text') {
+    const artifact = readerMarkdown.value
+    markdownMode.value = 'preview'
+    await nextTick()
+    if (!showMarkdownPreview.value || artifact !== readerMarkdown.value) return false
+    return markdownPreview.value?.jumpToOutlineEntry(item)
+  }
+  const source = docKind.value === 'pdf' ? pdfReader.value : originalDocumentView.value
+  return source?.jumpToOutlineEntry(item)
+}
+
 const BATCH_STATUS = {
   queued: '等待识别', running: '正在批量识别', stopping: '正在停止',
   finalizing: '正在保存一致的公式',
@@ -1941,9 +2042,10 @@ const cloudFormulaCapability = computed(() => extractionCaps.value?.cloudFormula
 const cloudFormulaTarget = computed(() => [cloudFormulaCapability.value?.profile, cloudFormulaCapability.value?.model]
   .filter(Boolean).join(' / ') || '设置中的云端多模态模型')
 const cloudFormulaAvailable = computed(() => !capsError.value && !capsLoading.value && cloudFormulaCapability.value?.available === true)
+const cloudFormulaReviewHelp = '一致时自动确认。复杂公式另附渲染图，有差异时最多重试 2 次，可能增加费用。修正结果由你确认。'
 const automaticFormulaReviewHelp = computed(() => cloudFormulaAvailable.value
-  ? `整份扫描完成后，将待核对公式的原文裁图和现有 LaTeX 发给 ${cloudFormulaTarget.value}，自动核对一次。`
-  : '配置支持图片输入的云端模型后，整份扫描完成会将待核对公式的原文裁图和现有 LaTeX 发送给该模型，自动核对一次。')
+  ? `整份扫描完成后，将待核对公式的原文裁图和现有 LaTeX 发给 ${cloudFormulaTarget.value} 自动核对。${cloudFormulaReviewHelp}`
+  : `配置支持图片输入的云端模型后，整份扫描完成时会将待核对公式的原文裁图和现有 LaTeX 发给该模型自动核对。${cloudFormulaReviewHelp}`)
 const automaticFormulaHint = computed(() => {
   const id = reader.value?.id
   if (!id) return null
@@ -2370,6 +2472,8 @@ const paragraphs = computed(() =>
 
 async function openReader(row, location = null, requestedTab = null) {
   if (isExplorerFolder(row)) return
+  if (workspace && !props.readerSession) return workspace.openFile(row, requestedTab)
+  if (props.readerSession) emit('reader-title', row.originName || '未命名资料')
   clearResultFilters()
   clearFormulaCropEditor()
   manualCropRevisions.value = new Map()
@@ -2393,12 +2497,9 @@ async function openReader(row, location = null, requestedTab = null) {
   markdownSectionPage.value = 1
   markdownPreviewOpened.value = false
   blockViewOpened.value = false
-  ++markdownLoadSeq
+  cancelMarkdownLoad()
   publicationError.value = ''
   resetPublicationRecovery()
-  markdownLoading.value = false
-  markdownRequest = null
-  markdownError.value = ''
   markdownMode.value = 'preview'
   readerStatus.value = row.textStatus || ''
   readerError.value = row.textError || ''
@@ -2432,6 +2533,7 @@ async function openReader(row, location = null, requestedTab = null) {
 }
 
 function closeReader() {
+  cancelMarkdownLoad()
   clearFormulaCropEditor()
   flushMarkdownReadingProgress()
   readRoute.cancel()
@@ -2452,7 +2554,11 @@ function rememberPdfState(id, { page, scale, mode }) {
   const position = { readPage: page, readScale: scale, readMode: mode }
   const row = list.value.find(item => item.id === id)
   if (row) Object.assign(row, position)
-  if (reader.value?.id === id) Object.assign(reader.value, position)
+  if (reader.value?.id === id) {
+    Object.assign(reader.value, position)
+    // A refresh can outrun the PDF reader's debounced server save.
+    if (props.readerSession) emit('reader-position', position)
+  }
 }
 
 async function copyReaderText() {
@@ -2492,6 +2598,7 @@ async function onDelete(row) {
   if (isExplorerFolder(row)) return
   await ElMessageBox.confirm(`确定删除资料「${row.originName}」吗？删除后不可恢复。`, '提示', { type: 'warning' })
   await fileApi.remove(row.id)
+  workspace?.forgetFile(row.id)
   ElMessage.success('已删除')
   await refreshCollection()
 }
@@ -3007,11 +3114,37 @@ function onMarkdownClick(event, reportCandidate = false) {
 
 const readRoute = createSourceRouteReader({
   load: id => fileApi.detail(id),
-  onOpen: openReader,
-  // API errors already use the request interceptor's readable notification.
+  onOpen: (row, location) => {
+    const position = !reader.value && props.readerSession?.position
+    return openReader(position ? { ...row, ...position } : row, location, requestedReaderView())
+  },
+  onMissing: readerUnavailable,
+  onError: readerUnavailable,
 })
-watch(() => [route.query.read, route.query.page, route.query.rect, route.query.sourceRevision, route.query.blockId, route.query.sourcePipeline],
-  () => readRoute.open(route.query.read, sourceLocatorFromRoute(route.query)), { immediate: true, flush: 'sync' })
+
+function readerUnavailable() {
+  if (!props.readerSession) return
+  sessionError.value = true
+  emit('reader-title', '资料加载失败')
+}
+
+function requestedReaderView() {
+  return ['doc', 'text', 'extraction'].includes(route.query.readerView) ? route.query.readerView : null
+}
+
+function followReaderLink() {
+  if (workspace && !props.readerSession) return
+  sessionError.value = false
+  const location = sourceLocatorFromRoute(route.query)
+  if (props.readerSession && reader.value && !location) {
+    if (requestedReaderView()) switchReaderTab(requestedReaderView())
+    return
+  }
+  return readRoute.open(route.query.read, location)
+}
+
+watch(() => [route.query.read, route.query.page, route.query.rect, route.query.sourceRevision, route.query.blockId, route.query.sourcePipeline, route.query.readerView],
+  followReaderLink, { immediate: true, flush: 'sync' })
 
 const routeTaskKeys = { media: '', migration: '' }
 watch(() => [route.query.read, route.query.mediaJob, route.query.migrationJob], () => {
@@ -3065,30 +3198,36 @@ async function restorePageJobs(saved, linked) {
   try {
     const activeJobs = await fileApi.activeCleaningJobs()
     if (Array.isArray(activeJobs)) for (const job of activeJobs) {
+      if (props.readerSession && String(job?.fileId) !== route.query.read) continue
       if (job?.kind === 'media' && job.id && mediaJobs.value[job.fileId]?.id !== job.id
           && !(linked.media && linked.media.fileId === String(job.fileId))) watchMediaJob(job)
       if (job?.id && ['extraction', 'structure'].includes(job.kind) && /^[1-9]\d*$/.test(String(job.fileId))) pending[job.fileId] = job
     }
   } catch { /* Reconcile saved task IDs individually if discovery is temporarily unavailable. */ }
   for (const job of Object.values(pending)) {
+    if (props.readerSession && String(job.fileId) !== route.query.read) continue
     if (!pageJobStarts.value[job.fileId] && !pageJobs.value[job.fileId]) watchPageJob(job.kind, job)
   }
 }
 
 onMounted(async () => {
-  window.addEventListener('lh-meta-changed', loadCats)
+  if (!props.readerSession) window.addEventListener('lh-meta-changed', loadCats)
   window.addEventListener('pagehide', flushMarkdownReadingProgress)
   const tasks = readExtractionTasks()
   const linked = extractionTasksFromRoute(route.query)
-  if (!linked.media) for (const task of Object.values(tasks.mediaByFile || {})) watchMediaJob(task)
-  if (tasks.migration && !linked.migration) migrationMonitor.watch(tasks.migration)
+  if (!linked.media) for (const task of Object.values(tasks.mediaByFile || {})) {
+    if (!props.readerSession || String(task.fileId) === route.query.read) watchMediaJob(task)
+  }
+  if (!props.readerSession && tasks.migration && !linked.migration) migrationMonitor.watch(tasks.migration)
   void restorePageJobs(tasks.cleaning, linked)
+  if (props.readerSession) return
   await Promise.all([loadCats(), loadFolders()])
   if (libraryUnmounted) return
   await load()
 })
 
 onBeforeUnmount(() => {
+  cancelMarkdownLoad()
   libraryUnmounted = true
   clearFormulaCropEditor()
   flushMarkdownReadingProgress()
@@ -3107,24 +3246,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page file-library">
-    <div class="toolbar library-header">
+  <div v-if="!readerSession" class="page file-library">
+    <header class="head library-header">
       <div class="library-heading">
         <h2 ref="libraryTitle" class="page-h2" tabindex="-1">资料库</h2>
-        <span class="tip">按文件夹收纳原文，清洗后的正文可参与知识库检索</span>
+        <p class="head-sub" role="status" :aria-busy="loading || foldersLoading">
+          <template v-if="selectedFolder !== null">{{ visibleFolderCount }} 个文件夹 · </template>{{ NUM.format(pager.total) }} 份资料
+        </p>
       </div>
       <div class="library-header-actions">
-        <el-button :loading="migrationStarting" :disabled="migrationBusy || !selectedRows.length"
-          :title="!migrationBusy && !selectedRows.length ? '先勾选要更新的资料' : undefined" @click="openMarkdownMigration">{{ migrationBusy ? '批量更新进行中' : '批量更新' }}</el-button>
         <el-select v-model="uploadCategoryId" class="upload-category" aria-label="上传分类" placeholder="上传分类" clearable>
           <el-option v-for="c in categories" :key="c.id" :label="catLabel(c)" :value="c.id" />
         </el-select>
-        <el-button type="primary" :loading="uploading" :title="`上传到：${selectedFolder > 0 ? currentFolderTitle : '未收纳'}`" @click="pickUpload">
-          <span class="btn-ico"><svg viewBox="0 0 24 24"><path d="M12 16V4.5M6.5 10 12 4.5 17.5 10M4.5 19.5h15" /></svg></span>上传资料
+        <el-button type="primary" :icon="Upload" :loading="uploading" :title="`上传到：${selectedFolder > 0 ? currentFolderTitle : '未收纳'}`" @click="pickUpload">
+          上传资料
         </el-button>
         <input ref="uploadInput" type="file" multiple hidden @change="onFileChosen" />
       </div>
-    </div>
+    </header>
 
     <el-dialog v-model="migrationOptionsOpen" title="批量更新" width="min(460px, calc(100vw - 24px))"
       append-to-body :close-on-click-modal="!migrationStarting" :close-on-press-escape="!migrationStarting" :show-close="!migrationStarting">
@@ -3198,48 +3337,37 @@ onBeforeUnmount(() => {
     </section>
 
     <el-card class="library-content" shadow="never">
-        <FolderExplorerToolbar
-          ref="folderToolbar"
-          v-model="selectedFolder"
-          kind="file"
-          :folders="folders"
-          :loading="foldersLoading"
-          @changed="refreshCollection"
-        />
-        <div class="collection-head">
-          <div class="collection-title">
-            <span v-if="visibleFolderCount">{{ visibleFolderCount }} 个文件夹</span>
-            <span>{{ NUM.format(pager.total) }} 份资料</span>
-          </div>
-          <div v-if="selectedRows.length" class="selection-actions">
-            <span>已选 {{ selectedRows.length }} 份</span>
-            <el-button @click="openMove()">移动到</el-button>
-            <el-button text @click="table?.clearSelection()">取消选择</el-button>
-          </div>
-          <div class="collection-filters">
-      <el-input
-        v-model="query.kw"
-        class="file-search"
-        aria-label="搜索资料"
-        placeholder="搜索文件名 / 说明 / 正文"
-        clearable
-        @keyup.enter="search"
-        @clear="search"
+      <FolderExplorerToolbar
+        ref="folderToolbar"
+        v-model="selectedFolder"
+        v-model:keyword="query.kw"
+        kind="file"
+        :folders="folders"
+        :loading="foldersLoading"
+        :filtered="!!query.categoryId"
+        @changed="refreshCollection"
+        @search="search"
+        @reset="resetFilter"
       >
-        <template #append>
-          <el-button @click="search">搜索</el-button>
+        <template #filters>
+          <el-select v-model="query.categoryId" aria-label="筛选资料分类" placeholder="全部分类" clearable @change="search">
+            <el-option v-for="c in categories" :key="c.id" :label="catLabel(c)" :value="c.id" />
+          </el-select>
         </template>
-      </el-input>
-      <el-select v-model="query.categoryId" class="file-category-filter" aria-label="筛选资料分类" placeholder="全部分类" clearable @change="search">
-        <el-option v-for="c in categories" :key="c.id" :label="catLabel(c)" :value="c.id" />
-      </el-select>
-          <el-button v-if="hasFilter" @click="resetFilter">重置</el-button>
-          </div>
-        </div>
+        <template v-if="selectedRows.length" #selection>
+          <span role="status">已选 {{ selectedRows.length }} 份</span>
+          <el-button :icon="FolderOpened" @click="openMove()">移动到</el-button>
+          <el-button :icon="Refresh" :loading="migrationStarting" :disabled="migrationBusy"
+            @click="openMarkdownMigration">{{ migrationBusy ? '批量更新进行中' : '批量更新' }}</el-button>
+          <el-button text @click="table?.clearSelection()">取消选择</el-button>
+        </template>
+      </FolderExplorerToolbar>
       <el-table
         ref="table"
-        class="file-table"
-        :class="{ 'with-locations': selectedFolder == null }"
+        class="file-table explorer-table"
+        :aria-label="currentFolderTitle"
+        :scrollbar-tabindex="0"
+        scrollbar-always-on
         :data="explorerRows"
         row-key="__explorerKey"
         :row-class-name="({ row }) => isExplorerFolder(row) ? 'explorer-folder-row' : ''"
@@ -3248,33 +3376,35 @@ onBeforeUnmount(() => {
         @row-dblclick="openExplorerRow"
       >
         <el-table-column type="selection" width="44" :selectable="selectableFile" reserve-selection />
-        <el-table-column label="名称" min-width="280">
+        <el-table-column label="名称" class-name="entry-cell" min-width="248">
           <template #default="{ row }">
-            <button
-              v-if="isExplorerFolder(row)"
-              type="button"
-              class="folder-name"
-              :title="`双击或按 Enter 打开：${row.name}`"
-              @keydown.enter.stop.prevent="openExplorerRow(row)"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
-              <span>{{ row.name }}</span>
-            </button>
-            <template v-else>
-              <span class="fname" :title="row.originName">{{ row.originName }}</span>
-              <span v-if="selectedFolder == null" class="folder-location" :title="folderPath(row.folderId)">{{ folderPath(row.folderId) }}</span>
-            </template>
+            <div class="file-entry">
+              <el-icon v-if="isExplorerFolder(row)" class="entry-icon folder-entry-icon" aria-hidden="true"><Folder /></el-icon>
+              <el-icon v-else class="entry-icon" :data-kind="documentKind(row)" aria-hidden="true">
+                <component :is="fileIcons[documentKind(row)] || Document" />
+              </el-icon>
+              <div class="entry-label">
+                <button type="button" class="entry-name" :title="isExplorerFolder(row) ? row.name : row.originName"
+                  @click.stop="openExplorerRow(row)">{{ isExplorerFolder(row) ? row.name : row.originName }}</button>
+                <div v-if="isExplorerFolder(row)" class="entry-detail">
+                  <template v-if="row.childrenCount">{{ row.childrenCount }} 个子文件夹 · </template>{{ NUM.format(row.itemCount || 0) }} 份资料
+                </div>
+                <div v-else class="entry-detail">
+                  <span class="file-type" :title="row.ext || '其他'">{{ fileExtension(row) || '其他' }}</span>
+                  <span> · {{ fmtSize(row.size) }}</span>
+                  <span class="compact-only"> · {{ textLabel(row) }}</span>
+                  <span v-if="selectedFolder == null" class="folder-location" :title="folderPath(row.folderId)"> · {{ folderPath(row.folderId) }}</span>
+                </div>
+              </div>
+              <el-button text class="compact-toggle" :icon="ArrowDown"
+                :aria-label="`${row.name || row.originName} 的详情和操作`" :aria-expanded="expandedEntry === row.__explorerKey"
+                @click.stop="expandedEntry = expandedEntry === row.__explorerKey ? null : row.__explorerKey" />
+            </div>
           </template>
         </el-table-column>
-        <el-table-column label="类型" width="80">
+        <el-table-column label="数据清洗" class-name="detail-cell cleaning-cell" width="196">
           <template #default="{ row }">
-            <span v-if="isExplorerFolder(row)" class="folder-kind">文件夹</span>
-            <el-tag v-else size="small" type="info" effect="plain">{{ row.ext || '其他' }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="数据清洗" width="196">
-          <template #default="{ row }">
-            <span v-if="isExplorerFolder(row)" class="folder-detail">{{ NUM.format(row.itemCount || 0) }} 份资料<span v-if="row.childrenCount"> · {{ row.childrenCount }} 个子文件夹</span></span>
+            <span v-if="isExplorerFolder(row)" class="empty-meta">—</span>
             <template v-else>
               <div class="extraction-row-status">
                 <el-tooltip v-if="textHint(row)" :content="textHint(row)" :trigger="['hover', 'focus']" placement="top" popper-class="extraction-tooltip">
@@ -3292,10 +3422,11 @@ onBeforeUnmount(() => {
             </template>
           </template>
         </el-table-column>
-        <el-table-column label="分类" width="132">
+        <el-table-column label="分类" class-name="detail-cell category-cell" width="132">
           <template #default="{ row }">
+            <span v-if="isExplorerFolder(row)" class="empty-meta">文件夹</span>
             <el-select
-              v-if="!isExplorerFolder(row)"
+              v-else
               :model-value="row.categoryId || undefined"
               :aria-label="`${row.originName}的分类`"
               placeholder="未分类"
@@ -3308,45 +3439,39 @@ onBeforeUnmount(() => {
             </el-select>
           </template>
         </el-table-column>
-        <el-table-column label="大小" width="88">
-          <template #default="{ row }"><span class="num">{{ isExplorerFolder(row) ? '—' : fmtSize(row.size) }}</span></template>
-        </el-table-column>
-        <el-table-column label="修改 / 上传时间" width="152">
+        <el-table-column label="修改 / 上传时间" class-name="detail-cell time-cell" width="156">
           <template #default="{ row }"><span class="num">{{ time(isExplorerFolder(row) ? row.updatedAt || row.createdAt : row.createdAt) }}</span></template>
         </el-table-column>
-        <!--
-          操作列：主操作留在行内，次要操作（说明 / 重命名 / 重抽）收进 ⋯。
-          原因：这一列是 fixed="right"，宽度就是它在窄屏上**吃掉**的宽度 ——
-          五个按钮要 270px，320px 屏上文件名（min-width 240）直接被挤出视野，
-          而这一列永远可见。收进 ⋯ 后主操作只剩三个（阅读/下载/删除）。
-        -->
-        <el-table-column label="操作" width="176" fixed="right">
+        <el-table-column label="操作" class-name="detail-cell actions-cell" width="168" fixed="right" align="center">
           <template #default="{ row }">
             <div class="row-actions">
-            <el-button v-if="isExplorerFolder(row)" link type="primary" @click="openExplorerRow(row)">打开</el-button>
-            <template v-else>
-              <el-button link type="primary" @click="openReader(row)">阅读</el-button>
-              <el-button link type="primary" @click="onDownload(row)">下载</el-button>
-            </template>
-            <el-dropdown trigger="click" :disabled="isReextracting(row)" @click.stop @dblclick.stop>
-              <el-button link type="primary" :loading="isReextractingInBackground(row)" :disabled="isReextracting(row)" :aria-busy="isReextractingInBackground(row)" :aria-label="isExplorerFolder(row) ? '文件夹操作' : '资料更多操作'">⋯</el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <template v-if="isExplorerFolder(row)">
-                    <el-dropdown-item @click="manageExplorerFolder('create', row)">新建子文件夹</el-dropdown-item>
-                    <el-dropdown-item @click="manageExplorerFolder('rename', row)">重命名</el-dropdown-item>
-                    <el-dropdown-item :disabled="!!row.childrenCount" @click="manageExplorerFolder('delete', row)">{{ row.childrenCount ? '含子文件夹，暂不可删除' : '删除文件夹' }}</el-dropdown-item>
-                  </template>
-                  <template v-else>
-                    <el-dropdown-item @click="openMove([row])">移动到文件夹</el-dropdown-item>
-                    <el-dropdown-item @click="onEditSummary(row)">说明</el-dropdown-item>
-                    <el-dropdown-item @click="onRename(row)">重命名</el-dropdown-item>
-                    <el-dropdown-item @click="openReaderTab(row, 'extraction')">数据清洗</el-dropdown-item>
-                  </template>
-                </el-dropdown-menu>
+              <el-button v-if="isExplorerFolder(row)" link type="primary" @click="openExplorerRow(row)">打开</el-button>
+              <template v-else>
+                <el-button link type="primary" @click="openReader(row)">阅读</el-button>
+                <el-button text :icon="Download" :aria-label="`下载 ${row.originName}`" title="下载" @click="onDownload(row)" />
+                <el-button text class="delete-file" :icon="Delete" :aria-label="`删除 ${row.originName}`" title="删除" @click="onDelete(row)" />
               </template>
-            </el-dropdown>
-            <el-button v-if="!isExplorerFolder(row)" link type="danger" @click="onDelete(row)">删除</el-button>
+              <el-dropdown trigger="click" :disabled="isReextracting(row)" @click.stop @dblclick.stop>
+                <el-button text :icon="MoreFilled" :loading="isReextractingInBackground(row)" :disabled="isReextracting(row)"
+                  :aria-busy="isReextractingInBackground(row)" :aria-label="isExplorerFolder(row) ? `${row.name} 的文件夹操作` : `${row.originName} 的资料更多操作`" />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <template v-if="isExplorerFolder(row)">
+                      <el-dropdown-item @click="manageExplorerFolder('create', row)">新建子文件夹</el-dropdown-item>
+                      <el-dropdown-item @click="manageExplorerFolder('rename', row)">重命名</el-dropdown-item>
+                      <el-dropdown-item divided class="delete-menu-item" :disabled="!!row.childrenCount" @click="manageExplorerFolder('delete', row)">
+                        {{ row.childrenCount ? '含子文件夹，暂不可删除' : '删除文件夹' }}
+                      </el-dropdown-item>
+                    </template>
+                    <template v-else>
+                      <el-dropdown-item @click="openMove([row])">移动到文件夹</el-dropdown-item>
+                      <el-dropdown-item @click="onEditSummary(row)">说明</el-dropdown-item>
+                      <el-dropdown-item @click="onRename(row)">重命名</el-dropdown-item>
+                      <el-dropdown-item @click="openReaderTab(row, 'extraction')">数据清洗</el-dropdown-item>
+                    </template>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
           </template>
         </el-table-column>
@@ -3362,8 +3487,8 @@ onBeforeUnmount(() => {
           :page-size="pager.size"
           :page-sizes="[20, 50, 100]"
           :total="pager.total"
+          :pager-count="5"
           layout="total, sizes, prev, pager, next, jumper"
-          background
           @current-change="onPageChange"
           @size-change="onPageSizeChange"
         />
@@ -3379,22 +3504,7 @@ onBeforeUnmount(() => {
     />
   </div>
 
-    <!--
-      资料阅读器（**全屏**）。
-      原来做成 62% 宽的抽屉 —— 实测没法看：PDF 被压在一个 430×280 的小框里，
-      里面还有一层滚动条，读论文等于用放大镜。阅读需要的是"整块视野"，所以改成全屏覆盖：
-      顶部一行工具（文件名 / 原文·正文切换 / 下载 / 新标签 / 关闭），其余全部给内容。
-    -->
-    <el-dialog
-      :model-value="!!reader"
-      fullscreen
-      :show-close="true"
-      :title="reader ? reader.originName : ''"
-      class="reader-dialog"
-      destroy-on-close
-      @close="closeReader"
-    >
-      <div v-if="reader" class="reader">
+    <section v-if="reader" class="reader" :aria-label="reader.originName">
         <!--
           工具条：与下面的 PDF 工具条（PdfReader 的 .reader-toolbar）用**同一套控件样式**。
           之前这里是 el-radio-group + el-button，和自研的 PDF 工具条叠在一起像两个拼盘：
@@ -3402,7 +3512,7 @@ onBeforeUnmount(() => {
         -->
         <div ref="readerTaskFocus" class="reader-toolbar reader-meta" tabindex="-1">
           <span class="reader-hint">{{ (reader.ext || '').toUpperCase() }} · {{ fmtSize(reader.size) }}</span>
-          <span v-if="readerTab === 'text'" class="reader-hint">
+          <span v-if="readerTab === 'text' && (markdownLoading || (readerMarkdown && !markdownMissing))" class="reader-hint">
             · {{ markdownLoading ? '正在加载所选版本…' : markdownVersionLabel }}
           </span>
           <span class="reader-sep" />
@@ -3413,6 +3523,14 @@ onBeforeUnmount(() => {
             结构化 MD
           </button>
           <button type="button" class="reader-btn" :class="{ on: readerTab === 'extraction' }" :aria-pressed="readerTab === 'extraction'" @click="switchReaderTab('extraction')">数据清洗</button>
+          <button v-if="outline.available" ref="outlineButton" type="button" class="reader-btn outline-toggle"
+            :class="{ on: outline.visible }" :aria-expanded="outline.visible"
+            :aria-controls="outline.visible ? 'reader-outline-' + reader.id : undefined" @click="toggleOutline">
+            <el-icon aria-hidden="true"><Fold v-if="outline.visible" /><Expand v-else /></el-icon>
+            {{ outline.visible ? '收起目录' : outline.current ? '目录' : '生成目录' }}
+          </button>
+          <OriginalReaderSearch ref="originalSearch" v-if="readerTab === 'doc' && ['pdf', 'word', 'epub', 'markdown'].includes(docKind)"
+            :key="reader.id" :reader="docKind === 'pdf' ? pdfReader : originalDocumentView" />
           <button v-if="readerTab === 'doc' && publicationRecoverySource" type="button" class="reader-btn" @click="returnToPublicationRecovery">返回公式处理</button>
           <button v-if="readerTab === 'doc' && !formulaCropEditor && locatedFormulaCrop" type="button" class="reader-btn" @click="reopenLocatedFormulaCrop">调整第 {{ locatedFormulaCrop.page }} 页公式截图</button>
           <span class="reader-spacer" />
@@ -3473,6 +3591,10 @@ onBeforeUnmount(() => {
           <el-button v-if="detachedFormulaError" size="small" @click="batchStatusRefresh++">重新查询状态</el-button>
         </section>
 
+        <div v-show="readerTab !== 'extraction'" class="reader-panes">
+        <ReaderOutline v-if="outline.visible" :id="'reader-outline-' + reader.id" ref="outlinePanel"
+          :key="readerTab" :model="outline" :jump="jumpToOutlineEntry" :chapter="docKind === 'epub'"
+          :page="readerTab === 'text' ? markdownSourcePage : pdfReader?.pageNo" @close="toggleOutline" />
         <!-- PDF 保留原版页面；流式文档从原文件渲染，共用右侧翻译。 -->
         <div v-if="originalOpened" v-show="readerTab === 'doc'" class="reader-body">
           <!-- 自己渲染（pdf.js 画到 canvas）：页码/缩放/翻页/适宽都由我们控制，
@@ -3483,6 +3605,9 @@ onBeforeUnmount(() => {
             :key="reader.id"
             :file-id="reader.id"
             :src="fileApi.rawUrl(reader.id)"
+            :filename="reader.originName"
+            :active="active && readerTab === 'doc'"
+            @find="originalSearch?.findText($event)"
             :initial="{ readPage: reader.readPage, readScale: reader.readScale, readMode: reader.readMode }"
             :translation-caps="transCaps"
             :source-location="readerLocation"
@@ -3496,12 +3621,17 @@ onBeforeUnmount(() => {
             :key="`${reader.id}-original`"
             :file-id="reader.id"
             :source-root="originalSourceRoot"
+            :active="active && readerTab === 'doc'"
+            :filename="reader.originName"
+            :chapter="docKind === 'epub'"
+            :findable="!!originalSearch"
+            @find="originalSearch?.findText($event)"
             :max-chars="transCaps.maxChars"
             :capabilities="transCaps"
             class="reader-frame"
           >
             <div ref="originalSourceRoot" class="reader-original-source">
-              <OriginalDocumentView :file-id="reader.id" :kind="docKind" :filename="reader.originName" :source-location="readerLocation" :active="readerTab === 'doc'" />
+              <OriginalDocumentView ref="originalDocumentView" :file-id="reader.id" :kind="docKind" :filename="reader.originName" :source-location="readerLocation" :active="active && readerTab === 'doc'" />
             </div>
           </ReaderTranslation>
           <div v-else-if="docKind === 'image'" class="reader-image-scroll reader-scroll-surface" tabindex="0" role="region" aria-label="图片原文">
@@ -3531,6 +3661,11 @@ onBeforeUnmount(() => {
           :key="`${reader.id}-text`"
           :file-id="reader.id"
           :source-root="textSourceRoot"
+          :active="active && readerTab === 'text'"
+          :filename="reader.originName"
+          :chapter="docKind === 'epub'"
+          :findable="!!markdownSearch"
+          @find="markdownSearch?.findText($event)"
           :max-chars="transCaps.maxChars"
           :capabilities="transCaps"
           class="reader-body reader-frame structured-translation"
@@ -3548,13 +3683,19 @@ onBeforeUnmount(() => {
               <el-radio-button value="source">源码</el-radio-button>
               <el-radio-button value="blocks">按块核对</el-radio-button>
             </el-radio-group>
+            <MarkdownReaderSearch
+              ref="markdownSearch"
+              v-if="readerTab === 'text' && markdownMode !== 'blocks' && readerMarkdown?.markdown && !markdownMissing"
+              :artifact="markdownArtifact" :sections="markdownSections" :mode="markdownMode" :preview="markdownPreview"
+              :open-source-section="openMarkdownSourceSection"
+            />
             <div class="structured-md-actions">
               <el-button size="small" :disabled="markdownLoading || !readerMarkdown?.markdown || markdownMissing" @click="copyMarkdown">复制全文 MD</el-button>
               <el-button size="small" :loading="markdownDownloading" :disabled="markdownLoading || !readerMarkdown || markdownMissing" @click="downloadMarkdown(false)">下载 MD</el-button>
               <el-button size="small" :disabled="markdownLoading || !readerMarkdown || markdownMissing || markdownDownloading" @click="downloadMarkdown(true)">下载图片包</el-button>
               <span v-if="docKind === 'epub' && epubScanComplete" class="epub-cleaning-summary" role="status">{{ epubScanSummary }}</span>
-              <el-button v-else-if="docKind === 'epub'" size="small" :loading="mediaStarting" :title="markdownIsCandidate ? '请先审核并发布清洗结果。' : undefined"
-                aria-describedby="epub-md-image-help"
+              <el-button v-else-if="docKind === 'epub' && readerMarkdown" size="small" :loading="mediaStarting" :title="markdownIsCandidate ? '请先审核并发布清洗结果。' : undefined"
+                :aria-describedby="'epub-md-image-help-' + reader.id"
                 :disabled="markdownIsCandidate || markdownLoading || mediaBusy || isReextracting(reader) || isStructuring(reader) || batchReviewBusyFor(reader) || !!epubScanUnavailable"
                 @click="processReaderMedia">{{ epubMediaAction }}</el-button>
               <template v-if="!markdownMissing && isPartialExtraction(readerCoverage)">
@@ -3562,8 +3703,8 @@ onBeforeUnmount(() => {
                 <el-button v-else size="small" @click="switchReaderTab('extraction')">查看清洗报告</el-button>
               </template>
             </div>
-            <p v-if="readerMarkdown && !markdownMissing" class="structured-md-hint">阅读 MD {{ readerMarkdown.markdown?.length || 0 }} 字 · 当前检索 MD {{ readerMarkdown.indexedMarkdown?.length || 0 }} 字</p>
-            <p v-if="docKind === 'epub' && !epubScanComplete" id="epub-md-image-help" class="structured-md-hint">{{ epubScanUnavailable || epubScanHelp }}
+            <p v-if="readerMarkdown && !markdownMissing" class="structured-md-hint">阅读 MD {{ readerMarkdown.markdown?.length || 0 }} 字 · 当前检索 MD {{ readerMarkdown.indexedMarkdownChars ?? readerMarkdown.indexedMarkdown?.length ?? 0 }} 字</p>
+            <p v-if="docKind === 'epub' && readerMarkdown && !epubScanComplete" :id="'epub-md-image-help-' + reader.id" class="structured-md-hint">{{ epubScanUnavailable || epubScanHelp }}
               <el-button v-if="!capsLoading && !epubScanAvailable" size="small" @click="loadExtractionCaps">重新检查本地识别服务</el-button>
               <template v-if="!mediaJob && epubImageStatus"> {{ epubImageStatus }}</template>
             </p>
@@ -3608,7 +3749,7 @@ onBeforeUnmount(() => {
             ref="markdownPreview"
             class="structured-markdown structured-md-content"
             aria-label="结构化 Markdown 预览"
-            :active="showMarkdownPreview"
+            :active="active && showMarkdownPreview"
             remember-position
             :initial-position="initialMarkdownPosition"
             :content-key="markdownArtifact"
@@ -3618,7 +3759,7 @@ onBeforeUnmount(() => {
             @visible-section="rememberVisibleMarkdownSection"
             @reading-position="trackMarkdownReadingPosition"
           />
-          <pre v-if="readerTab === 'text' && markdownMode === 'source' && readerMarkdown && !markdownMissing" :key="markdownSectionPage" class="structured-md-source structured-md-content reader-scroll-surface" tabindex="0" aria-label="Markdown 源码">{{ markdownSectionSource }}</pre>
+          <pre v-if="readerTab === 'text' && markdownMode === 'source' && readerMarkdown && !markdownMissing" :key="markdownSectionPage" ref="markdownSourceRoot" class="structured-md-source structured-md-content reader-scroll-surface" tabindex="0" aria-label="Markdown 源码">{{ markdownSectionSource }}</pre>
           <div v-if="blockViewOpened" v-show="markdownMode === 'blocks'" class="structured-block-review">
           <p v-if="!readerMarkdown?.selectedVersion && statusHint()" class="warn-line">{{ statusHint() }}</p>
           <p v-if="readerLayout && readerLayout.status === 'failed'" class="warn-line">
@@ -3676,12 +3817,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
         </ReaderTranslation>
+        </div>
 
-        <section v-if="extractionPanelOpened" v-show="readerTab === 'extraction'" class="extraction-panel reader-body reader-scroll-surface" aria-labelledby="document-cleaning-heading" :aria-busy="extractionLoading || !!reviewOperation">
+        <section v-if="extractionPanelOpened" v-show="readerTab === 'extraction'" class="extraction-panel reader-body reader-scroll-surface" :aria-labelledby="'document-cleaning-heading-' + reader.id" :aria-busy="extractionLoading || !!reviewOperation">
           <div class="extraction-heading">
             <div>
               <div class="extraction-title-line">
-                <h3 id="document-cleaning-heading">数据清洗</h3>
+                <h3 :id="'document-cleaning-heading-' + reader.id">数据清洗</h3>
                 <el-tag v-if="docKind === 'epub' && reportExtraction" size="small" :type="extractionState.type">{{ viewingScanCandidate ? '待审核 · ' : '' }}{{ extractionState.label }}</el-tag>
                 <div v-if="docKind === 'epub' && (!readerBodyLimited || cleanEpubImages) && !extractionLoading" class="epub-cleaning-summary">
                   <span v-if="cleanEpubImages && epubScanSummary" role="status">{{ epubScanSummary }}</span>
@@ -3706,13 +3848,13 @@ onBeforeUnmount(() => {
           <p v-if="scanResetError" class="task-error" role="alert">{{ scanResetError }}</p>
           <div v-if="docKind !== 'epub' && !readerBodyLimited" class="document-task cleaning-method">
             <div class="cleaning-method-actions">
-              <label v-if="structureSupported || deepSeekOcrSupported" class="cleaning-method-field" for="document-cleaning-method">
+              <label v-if="structureSupported || deepSeekOcrSupported" class="cleaning-method-field" :for="'document-cleaning-method-' + reader.id">
                 <span>识别方式</span>
                 <el-select
-                  id="document-cleaning-method"
+                  :id="'document-cleaning-method-' + reader.id"
                   v-model="readerCleaningMethod"
                   aria-label="识别方式"
-                  aria-describedby="document-cleaning-method-help"
+                  :aria-describedby="'document-cleaning-method-help-' + reader.id"
                   :disabled="isReextracting(reader) || isStructuring(reader)"
                 >
                   <el-option label="本地 OCR" value="ocr" />
@@ -3720,10 +3862,10 @@ onBeforeUnmount(() => {
                   <el-option v-if="deepSeekOcrSupported" :label="deepSeekOcrLabel" value="deepseek_ocr" :disabled="!deepSeekOcrAvailable" />
                 </el-select>
               </label>
-              <el-button v-if="!readerPageTaskActive" type="primary" :loading="isReextracting(reader)" :disabled="readerCleaningDisabled" :aria-describedby="structureSupported ? 'document-cleaning-formula-help' : undefined" @click="runReaderCleaning">{{ readerCleaningAction }}</el-button>
+              <el-button v-if="!readerPageTaskActive" type="primary" :loading="isReextracting(reader)" :disabled="readerCleaningDisabled" :aria-describedby="structureSupported ? 'document-cleaning-formula-help-' + reader.id : undefined" @click="runReaderCleaning">{{ readerCleaningAction }}</el-button>
             </div>
             <template v-if="structureSupported || deepSeekOcrSupported">
-              <p id="document-cleaning-method-help">
+              <p :id="'document-cleaning-method-help-' + reader.id">
                 <template v-if="readerCleaningMethod === 'deepseek_ocr'">
                   将{{ readerCleaningCanResume ? '尚未清洗通过的 PDF 页面' : '当前文件' }}发送给{{ deepSeekOcrLabel }}<template v-if="deepSeekOcrCapability?.profile">（{{ deepSeekOcrCapability.profile }}）</template>，使用富版面识别 <code>rich_layout_recognition</code>。{{ deepSeekOcrOfficial ? '按成功识别页数计费。' : '费用以当前服务为准。' }}
                   <template v-if="isPdfExtraction(reader)">
@@ -3742,7 +3884,7 @@ onBeforeUnmount(() => {
               </template>
               <p v-if="readerCanContinue && !readerCleaningCanResume">更换识别方式后将从首页开始，检索仍使用已发布正文。</p>
             </template>
-            <p v-if="structureSupported" id="document-cleaning-formula-help">{{ automaticFormulaReviewHelp }}</p>
+            <p v-if="structureSupported" :id="'document-cleaning-formula-help-' + reader.id">{{ automaticFormulaReviewHelp }}</p>
           </div>
           <el-radio-group v-if="scanCandidate" :model-value="extractionReportMode" size="small" :disabled="!!reviewOperation" aria-label="选择清洗报告版本" @update:model-value="selectExtractionReport">
             <el-radio-button value="published">已发布正文</el-radio-button>
@@ -3780,7 +3922,7 @@ onBeforeUnmount(() => {
             <p>重新扫描期间保留已发布检索版本，最新结果可直接阅读。公式仍需对照原图核对，检索发布单独审核。</p>
             <p v-if="structureCapability?.message">{{ structureCapability.message }}</p>
             <div v-if="!readerBodyLimited" class="structured-md-actions">
-              <el-button plain type="primary" size="small" aria-describedby="document-cleaning-formula-help" :loading="pageJobStarts[String(reader.id)] === 'structure'" :disabled="!!capsError || !structureCapability?.available || !canStartExtraction(reader)" @click="processReaderStructure">{{ readerCanContinue ? '继续扫描' : '重新扫描' }}</el-button>
+              <el-button plain type="primary" size="small" :aria-describedby="'document-cleaning-formula-help-' + reader.id" :loading="pageJobStarts[String(reader.id)] === 'structure'" :disabled="!!capsError || !structureCapability?.available || !canStartExtraction(reader)" @click="processReaderStructure">{{ readerCanContinue ? '继续扫描' : '重新扫描' }}</el-button>
               <el-button v-if="structureCapability?.configured && !structureCapability.available && !capsError" size="small" @click="loadExtractionCaps">重新检查状态</el-button>
             </div>
             <p v-if="!readerPageJob && readerPageTaskError" class="task-error" role="alert">{{ readerPageTaskError }}</p>
@@ -3854,7 +3996,7 @@ onBeforeUnmount(() => {
                   size="small"
                   :loading="batchAction?.action === 'cloud-formula-review'"
                   :disabled="!canStartCloudFormulaReview"
-                  aria-describedby="file-cloud-formula-review-hint"
+                  :aria-describedby="'file-cloud-formula-review-hint-' + reader.id"
                   @click="controlBatchRecognition('cloud-formula-review')"
                 >云端核对公式（整份报告）</el-button>
                 <el-radio-group v-model="blockFilter" size="small" :disabled="!!reviewOperation" aria-label="筛选内容块">
@@ -3864,11 +4006,11 @@ onBeforeUnmount(() => {
                 </el-radio-group>
               </div>
             </div>
-            <p v-if="batchScope && docKind !== 'epub' && hasPendingFormulaBlocks" id="file-cloud-formula-review-hint" class="extraction-hint">
+            <p v-if="batchScope && docKind !== 'epub' && hasPendingFormulaBlocks" :id="'file-cloud-formula-review-hint-' + reader.id" class="extraction-hint">
               <template v-if="!cloudFormulaEligibleCount">待核对公式需要有可定位的原文裁图和完整的 LaTeX。</template>
               <template v-else-if="capsLoading">正在检查云端公式核对能力…</template>
               <template v-else-if="!cloudFormulaAvailable">{{ capsError || cloudFormulaCapability?.reason || '请在设置中为资料多模态识别配置支持图片输入的云端模型。' }}</template>
-              <template v-else>将当前报告中最多 {{ cloudFormulaEligibleCount }} 条待核对公式的原文裁图和现有 LaTeX 发给 {{ cloudFormulaTarget }}，一致的公式会自动确认。</template>
+              <template v-else>将当前报告中最多 {{ cloudFormulaEligibleCount }} 条待核对公式的原文裁图和现有 LaTeX 发给 {{ cloudFormulaTarget }}。{{ cloudFormulaReviewHelp }}</template>
             </p>
             <ExtractionResultFilters v-if="extractionRows.length || publicationFormulaRows.length" v-model="resultFilters"
               :active="hasResultFilters" :invalid="invalidResultRange" :disabled="!!reviewOperation || !!batchAction" @clear="clearResultFilters" />
@@ -3877,7 +4019,7 @@ onBeforeUnmount(() => {
                 <strong>匹配 {{ matchingExtractionRows.length }} 项</strong>
                 <span>全部分页合计 · 可重新识别 {{ filteredRecognizableRows.length }} 项 · 可确认 {{ bulkConfirmSelection && !bulkCheck ? '待核验' : (bulkCheck?.confirmable || 0) + ' 项' }}</span>
                 <el-button v-if="batchScope" ref="batchToggle" type="primary" size="small" plain
-                  :disabled="!canStartBatch" :aria-expanded="batchPanelOpen" :aria-controls="batchPanelOpen ? 'file-batch-recognition-options' : undefined"
+                  :disabled="!canStartBatch" :aria-expanded="batchPanelOpen" :aria-controls="batchPanelOpen ? 'file-batch-recognition-options-' + reader.id : undefined"
                   @click="toggleBatchOptions">批量重新识别</el-button>
                 <el-button type="primary" size="small" plain :disabled="!bulkConfirmReady" :loading="reviewOperation?.type === 'bulk-confirm'"
                   @click="confirmFilteredResults">一键确认{{ bulkCheck?.confirmable ? '（' + bulkCheck.confirmable + ' 项）' : '' }}</el-button>
@@ -3906,11 +4048,11 @@ onBeforeUnmount(() => {
               {{ publicationRecoveryError }}
               <el-button v-if="publicationRecoveryReloadRequired" size="small" text @click="reloadPublicationRecovery">重新加载报告</el-button>
             </p>
-            <div v-if="batchPanelOpen" id="file-batch-recognition-options" class="batch-recognition-panel">
-              <label for="file-batch-recognition-method">批量识别方式</label>
+            <div v-if="batchPanelOpen" :id="'file-batch-recognition-options-' + reader.id" class="batch-recognition-panel">
+              <label :for="'file-batch-recognition-method-' + reader.id">批量识别方式</label>
               <div class="batch-recognition-actions">
                 <el-select
-                  id="file-batch-recognition-method"
+                  :id="'file-batch-recognition-method-' + reader.id"
                   ref="batchSelect"
                   v-model="batchMethod"
                   size="small"
@@ -3926,7 +4068,10 @@ onBeforeUnmount(() => {
                 <el-button size="small" :disabled="!!batchAction" @click="cancelBatchOptions">取消</el-button>
               </div>
               <p class="extraction-hint">只识别当前筛选中有可用原图的待核对项，每项生成候选，确认后收录。</p>
-              <p v-if="batchMethod === 'deepseek_ocr' || batchMethod === 'vision'" class="extraction-hint">将逐项向所选{{ batchMethod === 'vision' ? '多模态模型' : 'OCR 服务' }}发送{{ docKind === 'epub' ? '内嵌原图' : '原文裁图' }}。远程服务可能按调用计费。</p>
+              <p v-if="batchMethod === 'deepseek_ocr' || batchMethod === 'vision'" class="extraction-hint">
+                将逐项向所选{{ batchMethod === 'vision' ? '多模态模型' : 'OCR 服务' }}发送{{ docKind === 'epub' ? '内嵌原图' : '原文裁图' }}。远程服务可能按调用计费。
+                <template v-if="batchMethod === 'vision' && filteredRecognizableRows.some(row => row.type === 'formula')">仅对复杂公式额外核对，将原文裁图、LaTeX 和渲染图发给同一模型。有差异时最多重试 2 次，可能增加费用。</template>
+              </p>
               <p v-else-if="batchMethod === 'ocr'" class="extraction-hint">{{ extractionCaps?.localEndpoint === true ? '将使用本地 OCR 逐项识别。' : '将图片逐项提交给已配置的文字 OCR 服务。' }}</p>
             </div>
             <section v-if="batchJob" ref="batchProgress" class="batch-recognition-panel" tabindex="-1"
@@ -4064,11 +4209,18 @@ onBeforeUnmount(() => {
             <el-pagination v-if="matchingExtractionRows.length > 20" :current-page="blockPage" :page-size="20" :total="matchingExtractionRows.length" :pager-count="5" :disabled="!!reviewOperation" layout="prev, pager, next" small aria-label="内容块分页" @update:current-page="changeExtractionPage" />
           </template>
         </section>
-      </div>
-    </el-dialog>
+    </section>
+    <div v-else-if="readerSession" class="reader-pending" role="status">
+      <template v-if="sessionError">
+        无法打开资料
+        <el-button @click="followReaderLink">重试</el-button>
+        <el-button @click="emit('close-reader')">关闭标签</el-button>
+      </template>
+      <template v-else>正在打开资料…</template>
+    </div>
 
   <!-- break-ui 数据集切换条：只在 URL 带 ?data= 时渲染，正式界面看不到它 -->
-  <div v-if="devData" class="devdata-bar" role="group" aria-label="break-ui worst-case data">
+  <div v-if="devData && !readerSession" class="devdata-bar" role="group" aria-label="break-ui worst-case data">
     <span class="devdata-title">break-ui</span>
     <button
       v-for="f in DEV_FIXTURES"
@@ -4122,80 +4274,99 @@ onBeforeUnmount(() => {
 }
 /* Keep the final table controls scrollable above the floating agent button. */
 .page.file-library { min-width: 0; padding-bottom: 96px; }
-.library-header { gap: var(--space-sm) var(--space-md); margin-bottom: var(--space-md); }
-.library-heading { display: flex; align-items: baseline; flex: 1 1 320px; flex-wrap: wrap; gap: var(--space-xs) var(--space-md); min-width: 0; }
-.library-heading .page-h2 { font-size: var(--font-title); line-height: var(--lh-title); }
-.library-heading .tip { font-size: var(--font-caption); line-height: var(--lh-caption); color: var(--app-text-3); }
-.library-header-actions { display: flex; align-items: center; flex-wrap: wrap; flex: 0 0 auto; gap: var(--space-sm); width: max-content; max-width: 100%; margin-inline-start: auto; }
-.upload-category { flex: 0 0 var(--control-w); width: var(--control-w); max-width: 100%; }
-.library-header-actions :deep(.el-button), .collection-filters :deep(.el-button) { height: var(--control-h); margin-left: 0; font-size: var(--font-body); }
-.library-header-actions > .el-button { flex: 0 0 auto; }
-.collection-filters > .el-button { width: var(--control-w); max-width: 100%; }
-.library-header-actions :deep(.el-select__wrapper), .collection-filters :deep(.el-select__wrapper) { min-height: var(--control-h); font-size: var(--font-body); }
-.collection-filters :deep(.el-input) { --el-component-size: var(--control-h); font-size: var(--font-body); }
+.library-heading .head-sub { font-variant-numeric: tabular-nums; }
+.library-header-actions { display: flex; align-items: center; gap: var(--space-sm); }
+.upload-category { width: var(--control-w); min-width: 0; }
 .library-content { min-width: 0; container: file-collection / inline-size; }
-.library-content :deep(.el-card__body) { padding: var(--space-md); }
-.library-content :deep(.folder-explorer) { margin-bottom: var(--space-md); }
-.library-content :deep(.explorer-toolbar) { gap: var(--space-sm); padding: var(--space-sm); border-radius: var(--radius); }
-.collection-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); margin: 0 0 var(--space-md); min-height: var(--control-h); }
-.collection-title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); min-width: 0; max-width: 100%; }
-.collection-title > span { font-size: var(--font-caption); line-height: var(--lh-caption); color: var(--app-text-3); }
-.collection-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); margin-left: auto; min-width: 0; max-width: 100%; }
-.file-search { width: var(--control-search-w); max-width: 100%; }
-.file-category-filter { width: var(--control-w); max-width: 100%; }
-.selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); max-width: 100%; color: var(--app-brand); font-size: var(--font-caption); }
-.selection-actions > .el-button:not(.is-text) { width: var(--control-w); max-width: 100%; }
-.selection-actions .el-button + .el-button { margin-left: 0; }
-.file-table { font-size: var(--font-body); }
-.file-table :deep(.el-table__body tr) { height: 72px; }
-.file-table.with-locations :deep(.el-table__body tr) { height: 88px; }
-.file-table :deep(td.el-table__cell) { padding: 12px 0; }
-.file-table :deep(th.el-table__cell) { height: 44px; padding: var(--space-sm) 0; }
-.file-table :deep(.cell) { padding: 0 12px; line-height: 20px; }
-.file-table :deep(.el-table__header .cell) { font-size: var(--font-caption); font-weight: 600; letter-spacing: 0; }
+.library-content :deep(.el-card__body) { padding: 0; }
+.file-table :deep(.el-table__body tr) { height: 66px; }
+.file-table :deep(.el-table__body td) { padding: 10px 0; }
+.file-table :deep(.el-table__body tr:focus-within > td),
+.file-table :deep(.el-table__body tr:has(.el-checkbox.is-checked) > td) { background-color: var(--el-table-row-hover-bg-color); }
+.file-table :deep(.explorer-folder-row .el-checkbox) { visibility: hidden; }
+.file-table :deep(.el-scrollbar__wrap:focus-visible) { outline-offset: -2px; }
 .file-table :deep(.el-select__wrapper) { min-height: var(--control-h-inline); font-size: var(--font-caption); }
-.file-table :deep(.el-tag) { height: 24px; padding: 0 var(--space-sm); font-size: var(--font-caption); line-height: 22px; }
-.row-actions { display: flex; align-items: center; gap: var(--space-sm); white-space: nowrap; }
-.row-actions :deep(.el-button) { min-height: var(--control-h-inline); margin: 0; padding: 0; font-size: var(--font-body); }
-.row-actions :deep(.el-dropdown) { display: inline-flex; align-items: center; }
-.row-actions :deep(.el-dropdown .el-button) { min-width: 24px; }
-.folder-location { display: block; margin-top: var(--space-xs); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--app-text-3); font-size: var(--font-caption); line-height: 16px; }
-.folder-name { display: inline-flex; align-items: center; gap: var(--space-sm); max-width: 100%; padding: var(--space-xs) 0; border: 0; border-radius: var(--radius); background: transparent; color: var(--app-text-1); font: inherit; font-weight: 500; text-align: left; cursor: pointer; }
-.folder-name svg { width: 20px; height: 20px; flex-shrink: 0; fill: var(--app-brand-soft); stroke: var(--app-brand); stroke-width: 1.6; }
-.folder-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.folder-name:focus-visible { outline: 2px solid var(--app-brand); outline-offset: 3px; }
-.folder-kind, .folder-detail { color: var(--app-text-3); font-size: var(--font-caption); }
-.library-content :deep(.explorer-folder-row) { cursor: pointer; }
-.library-content :deep(.explorer-folder-row .el-table-column--selection .el-checkbox) { visibility: hidden; }
-/* 文件名：裁 2 行 + 只在必要时断行。
-   原来只有 `word-break: break-all` —— 那是"任意两个字符之间都能断"，于是 approved 会被切成
-   appro/ved，明明有空格和连字符可断。overflow-wrap: anywhere 只在真的放不下时才断。
-   裁切是必须的：origin_name 上限 255 字符，不裁的话一行能长到十几行（见 title 属性给全文）。 */
-.fname {
-  color: var(--app-text-1);
-  font-size: var(--font-body);
-  font-weight: 500;
-  line-height: 20px;
+.file-table :deep(.el-select__wrapper:not(:hover, .is-focused, .is-hovering)) { background: var(--app-bg); box-shadow: none; }
+.file-table :deep(.el-tag) {
+  max-width: 100%;
+  min-height: 24px;
+  height: auto;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--app-text-2);
+  font-size: var(--font-caption);
+  line-height: 18px;
+  white-space: normal;
   overflow-wrap: anywhere;
+}
+.file-table :deep(.el-tag::before) {
+  content: '';
+  flex: 0 0 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--el-tag-text-color);
+}
+.file-entry { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.entry-icon.el-icon {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  font-size: 19px;
+  color: var(--app-text-2);
+  background: color-mix(in srgb, currentColor 10%, var(--app-card));
+}
+.entry-icon.folder-entry-icon { color: color-mix(in srgb, var(--el-color-warning) 80%, var(--app-text-1)); }
+.entry-icon[data-kind="pdf"] { color: color-mix(in srgb, var(--el-color-danger) 82%, var(--app-text-1)); }
+.entry-icon[data-kind="markdown"], .entry-icon[data-kind="epub"] { color: var(--app-brand-deep); }
+.entry-icon[data-kind="image"], .entry-icon[data-kind="video"], .entry-icon[data-kind="audio"] { color: color-mix(in srgb, var(--el-color-success) 70%, var(--app-text-1)); }
+.entry-label { min-width: 0; flex: 1; line-height: 1.5; }
+/* Long filenames wrap at natural boundaries before falling back to mid-word breaks. */
+.entry-name {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  max-width: 100%;
+  min-height: 24px;
+  text-align: left;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--app-text-1);
+  font-weight: 550;
+  cursor: pointer;
 }
-/* 参与"一眼比大小"的数字用等宽数字，值变化时列不会左右跳 */
-.num { font-size: var(--font-caption); color: var(--app-text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-/* 分页条：右对齐、给表格一点呼吸 */
-.fpage { display: flex; justify-content: safe flex-end; min-width: 0; max-width: 100%; margin-top: var(--space-md); overflow-x: auto; scrollbar-width: thin; }
-.fpage :deep(.el-pagination) { flex: 0 0 auto; }
-.fsummary { margin-top: var(--space-xs); font-size: var(--font-caption); line-height: 16px; color: var(--app-text-3); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.entry-name:hover { color: var(--app-brand-deep); }
+.entry-name:focus-visible { outline: 2px solid var(--app-brand); outline-offset: 1px; border-radius: 3px; }
+.entry-detail, .empty-meta, .fsummary { color: var(--app-text-3); font-size: var(--font-caption); }
+.entry-detail, .fsummary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.entry-detail, .num { font-variant-numeric: tabular-nums; }
+.file-type { text-transform: uppercase; }
+.num { font-size: var(--font-caption); color: var(--app-text-2); white-space: nowrap; }
+.fsummary { margin-top: var(--space-xs); line-height: 16px; }
 .extraction-row-status { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
-.extraction-row-status :deep(.el-button) { margin: 0; padding: 0; font-size: var(--font-caption); }
+.extraction-row-status :deep(.el-button) { margin: 0; min-height: 24px; padding: 0; font-size: var(--font-caption); }
+.row-actions { display: flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap; }
+.row-actions .is-link { min-height: var(--control-h-inline); margin-right: 6px; font-size: 13px; }
+.row-actions .is-text { width: 32px; height: 32px; padding: 0; margin: 0; font-size: 16px; color: var(--app-text-2); }
+.row-actions .is-text:not(.is-disabled):is(:hover, :focus-visible) { color: var(--app-brand-deep); background: var(--app-brand-soft); }
+.row-actions .delete-file.is-text:is(:hover, :focus-visible) { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
+.delete-menu-item:not(.is-disabled) { color: var(--el-color-danger); }
+.fpage { display: flex; justify-content: safe flex-end; min-width: 0; max-width: 100%; padding: 14px 20px; overflow-x: auto; scrollbar-width: thin; }
+.fpage :deep(.el-pagination) { flex: 0 0 auto; }
 .spacer { flex: 1 1 auto; }
-:global(.reader-dialog.el-dialog) { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
-:global(.reader-dialog .el-dialog__header) { flex: 0 0 auto; }
-:global(.reader-dialog .el-dialog__body) { flex: 1 1 auto; min-height: 0; box-sizing: border-box; padding: 0; overflow: hidden; }
-.reader { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; }
+.reader { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; padding: 10px 14px; box-sizing: border-box; overflow: hidden; }
+.reader-pending { display: flex; justify-content: center; align-items: center; gap: 10px; height: 100%; color: var(--app-text-2); }
 .reader-meta { flex: 0 0 auto; flex-wrap: wrap; max-height: min(144px, 30dvh); overflow: auto; }
+.outline-toggle { display: inline-flex; align-items: center; gap: 5px; }
+.reader-panes { display: flex; position: relative; container: reader / inline-size; gap: 8px; min-width: 0; min-height: 0; flex: 1; }
+.reader-panes > .reader-body { flex: 1 1 0; }
 .reader-body { flex: 1 1 auto; min-width: 0; min-height: 0; }
 .reader-frame { width: 100%; height: 100%; min-height: 0; border: 0; border-radius: 8px; background: var(--app-bg); }
 .reader-original-source { height: 100%; min-height: 0; }
@@ -4306,6 +4477,8 @@ onBeforeUnmount(() => {
 .structured-md-toolbar :deep(.el-radio-group) { flex-wrap: wrap; }
 .structured-md-version { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; color: var(--app-text-2); }
 .structured-md-version :deep(.el-select) { width: 170px; }
+.structured-translation.collapsed .structured-md-version { max-width: calc(100% - 60px); }
+.structured-translation.collapsed .structured-md-version > span { flex-shrink: 0; }
 .structured-md-review { flex: 0 0 auto; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--app-border); border-radius: var(--radius); background: var(--app-card); font-size: 12px; color: var(--app-text-2); max-height: min(180px, 24dvh); overflow: auto; }
 .structured-md-review-heading, .structured-md-publication { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .structured-md-review-heading { color: var(--app-text-1); }
@@ -4399,38 +4572,32 @@ onBeforeUnmount(() => {
 .para-text { margin: 6px 0 0; font-size: 15px; line-height: 1.95; color: var(--app-text-1); white-space: pre-wrap; overflow-wrap: anywhere; }
 .warn-line { margin: 0 8px 8px; font-size: 12.5px; color: #b45309; }
 @media (max-width: 800px) {
-  .file-library { padding: var(--space-md); }
-  .library-heading { flex-direction: column; align-items: flex-start; gap: var(--space-xs); }
-  .collection-title { flex-basis: 100%; }
-  .collection-filters { flex: 1 1 100%; flex-wrap: wrap; }
-  .library-content :deep(.el-card__body) { padding: var(--space-sm); }
-  .fpage { justify-content: flex-start; }
-  :global(.reader-dialog.el-dialog) { padding: 10px; }
+  .reader { padding: 6px; }
   .reader-meta { gap: 5px; }
   .para { padding: 0 16px; }
-}
-@media (max-width: 1280px) {
-  .library-content :deep(.el-table-fixed-column--right) { position: static !important; right: auto !important; box-shadow: none !important; }
-  .library-content :deep(.el-table-fixed-column--right::before),
-  .library-content :deep(.el-table-fixed-column--right::after) { display: none !important; }
 }
 @media (max-width: 480px) {
   .structured-md-content { padding: 14px; font-size: 14px; }
   .extraction-panel { padding: 10px; }
   .extraction-heading > div { flex: 1 1 100%; }
   .extraction-metrics { gap: 6px; }
-  .library-header-actions { width: 100%; margin-inline-start: 0; }
-  .upload-category { flex-grow: 1; }
-  .selection-actions { flex-wrap: wrap; }
+}
+@media (max-width: 540px) {
+  .library-header-actions { width: 100%; }
+  .upload-category, .library-header-actions .el-button { flex: 1; }
 }
 @container file-collection (max-width: 760px) {
-  .collection-title { flex-basis: 100%; }
-  .collection-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 1 1 100%; margin-left: 0; }
-  .file-search { grid-column: 1 / -1; width: 100%; min-width: 0; max-width: 100%; }
-  .file-category-filter, .collection-filters > .el-button { width: 100%; min-width: 0; }
-  .file-category-filter:last-child { grid-column: 1 / -1; }
-  .file-table :deep(.el-table-fixed-column--right) { position: static !important; right: auto !important; box-shadow: none !important; }
-  .file-table :deep(.el-table-fixed-column--right::before),
-  .file-table :deep(.el-table-fixed-column--right::after) { display: none !important; }
+  .fpage { padding: 12px; }
+  .fpage :deep(.el-pagination) {
+    --el-pagination-button-width: 28px;
+    --el-pagination-item-gap: 0;
+    width: 100%;
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .fpage :deep(.el-pagination__total) { flex: 1 0 calc(100% - 128px); }
+  .fpage :deep(.el-pager) { flex: 1; justify-content: center; }
+  .fpage :deep(.el-pagination__jump) { flex: 1 1 100%; justify-content: center; }
 }
 </style>
+<style scoped src="./explorerCompact.css"></style>

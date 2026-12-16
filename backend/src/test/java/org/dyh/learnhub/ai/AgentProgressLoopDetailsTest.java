@@ -37,7 +37,7 @@ class AgentProgressLoopDetailsTest {
     @Mock WebPageService pages;
     @InjectMocks AgentService agent;
 
-    @Test void actualLoopPublishesRetrievedSourcesChosenToolsSearchWebsitesAndFetchFailures() throws Exception {
+    @Test void webOnlyLoopPublishesChosenToolsSearchWebsitesAndFetchFailuresWithoutKnowledgeRetrieval() throws Exception {
         ObjectMapper json = new ObjectMapper();
         ReflectionTestUtils.setField(agent, "objectMapper", json);
         agent.setWebPageService(pages);
@@ -45,8 +45,6 @@ class AgentProgressLoopDetailsTest {
         when(sessions.ensure(isNull(), isNull(), eq("合成联网任务"))).thenReturn("synthetic-details-session");
         when(settings.effective(SettingsService.KEY_CHAT_PROMPT)).thenReturn("合成系统约定");
         when(settings.webEnabled()).thenReturn(true);
-        when(retrieval.build("合成联网任务", 8, "fused", false, false)).thenReturn(new RetrievalContextService.Context(
-                List.of(), List.of(), List.of(Map.of("type", "note", "id", 751, "title", "合成检索笔记", "channels", List.of("keyword")))));
         when(routing.forTask(ModelRouting.TASK_CHAT)).thenReturn(new ModelRouting.ModelTarget(
                 "synthetic", "synthetic", "http://unused.invalid", "dummy", "mock", true));
         when(web.search("合成检索词")).thenReturn(List.of(new WebService.Source("https://example.com/synthetic-guide", "合成参考网站", "", "合成搜索摘要")));
@@ -70,8 +68,8 @@ class AgentProgressLoopDetailsTest {
         });
 
         JsonNode progress = json.valueToTree(response.getProgress());
-        JsonNode retrieved = find(progress, "title", "检索相关知识");
-        assertEquals(751, retrieved.path("sources").get(0).path("id").asInt());
+        verifyNoInteractions(retrieval);
+        assertTrue(response.getRetrieved().isEmpty());
         assertEquals("web_search", find(progress, "title", "分析请求").path("tools").get(0).path("name").asText());
         JsonNode searchStep = find(progress, "toolName", "web_search");
         assertEquals("https://example.com/synthetic-guide", searchStep.path("websites").get(0).path("url").asText());

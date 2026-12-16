@@ -80,14 +80,17 @@ public class DocumentBlockRecognitionJobs {
     }
 
     public synchronized ReviewLease beginIndividualReview(Long id) {
-        if (active.containsKey(id) || !reviewing.add(id)) throw new IllegalArgumentException("该资料正在识别或确认内容，请稍后再试");
+        if (active.containsKey(id)) throw new IllegalArgumentException("该资料已有批量核对或重新识别任务，请等待任务结束或停止任务");
+        if (!reviewing.add(id)) throw new IllegalArgumentException("该资料正在识别或保存核对结果，请稍后再试");
         return () -> { synchronized (this) { reviewing.remove(id); } };
     }
 
     private record StoredItem(String jobId, String sourceRevision, String fingerprint, Item item) { }
     private record Selection(String jobId, Set<BlockRecognitionRef> blocks) { }
 
-    private record StoredCloudCheck(String jobId, String sourceRevision, String fingerprint, String note) { }
+    // Keep corrections outside "items": the bulk confirmation path must never select them.
+    private record StoredCloudCheck(String jobId, String sourceRevision, String fingerprint, String note,
+                                    DocumentBlockRecognition.Preview correction) { }
 
     private record AutomaticReview(String sourceRevision) { }
 
@@ -108,7 +111,7 @@ public class DocumentBlockRecognitionJobs {
         int held;
         int awaitingCommit;
         String resultingArtifactRevision;
-        String status = "queued";
+        volatile String status = "queued";
         String error;
         Runnable runnable;
 
@@ -272,16 +275,22 @@ public class DocumentBlockRecognitionJobs {
                     && (!selected.contains(ref) || latest.id().equals(stored.jobId()))
                     && fingerprint.equals(stored.fingerprint())
                     && stored.item().page() == ref.page() && ref.blockId().equals(stored.item().blockId())) item = stored.item();
-            if (CLOUD_FORMULA_REVIEW.equals(latest.method())) {
-                var cloud = read(itemPath(scope, ref, "cloud-checks"), StoredCloudCheck.class, STATUS_FILE_LIMIT);
-                if (cloud != null && (latest.id().equals(cloud.jobId()) || latest.target() != null && !latest.target().equals(ref))
-                        && sourceRevision.equals(cloud.sourceRevision())
-                        && fingerprint.equals(cloud.fingerprint()))
-                    item = new Item(ref.page(), ref.blockId(), item == null ? null : item.preview(), cloud.note());
+            var cloud = currentCloudCheck(scope, latest, ref, fingerprint);
+            if (cloud != null) {
+                var preview = cloud.correction() != null || item == null ? cloud.correction() : item.preview();
+                item = new Item(ref.page(), ref.blockId(), preview, cloud.note());
             }
             if (item != null) result.add(item);
         }
         return List.copyOf(result);
+    }
+
+    private StoredCloudCheck currentCloudCheck(Scope scope, Status status, BlockRecognitionRef ref, String fingerprint) {
+        if (status == null || !CLOUD_FORMULA_REVIEW.equals(status.method())) return null;
+        var cloud = read(itemPath(scope, ref, "cloud-checks"), StoredCloudCheck.class, RESULT_FILE_LIMIT);
+        if (cloud == null || !scope.sourceRevision().equals(cloud.sourceRevision())
+                || !fingerprint.equals(cloud.fingerprint())) return null;
+        return status.id().equals(cloud.jobId()) || status.target() != null && !status.target().equals(ref) ? cloud : null;
     }
 
     private Set<BlockRecognitionRef> selectedRefs(Scope scope, Status status) {
@@ -307,25 +316,34 @@ public class DocumentBlockRecognitionJobs {
             lease = beginIndividualReview(id);
         }
         try (lease) {
-            Status status = latest(id, version, sourceRevision);
-            if (expectedJobId != null && (status == null || !expectedJobId.equals(status.id()) || !status.explicitSelection()))
-                throw new BlockRecognitionRevisionChanged();
-            Set<BlockRecognitionRef> selected = selectedRefs(scope, status);
-            return confirm.apply((target, required) -> {
-                var ref = target.block();
-                Path path = itemPath(scope, ref, "items");
-                StoredItem stored = read(path, StoredItem.class, RESULT_FILE_LIMIT);
-                boolean needsCurrent = selected.contains(ref) || Boolean.TRUE.equals(required);
-                if (stored == null && !needsCurrent && Files.notExists(path)) return null;
-                if (stored == null || stored.item() == null || !sourceRevision.equals(stored.sourceRevision())
-                        || !target.fingerprint().equals(stored.fingerprint()) || stored.item().page() != ref.page()
-                        || !ref.blockId().equals(stored.item().blockId())
-                        || needsCurrent && (status == null || !status.id().equals(stored.jobId()))) {
-                    return new Item(ref.page(), ref.blockId(), null, "该内容块缺少当前识别候选，请重新识别后核对");
-                }
-                return stored.item();
-            });
+            return readConfirmationCandidates(scope, expectedJobId, confirm);
         }
+    }
+
+    private <T> T readConfirmationCandidates(Scope scope, String expectedJobId,
+                                              Function<BiFunction<BlockRecognitionTarget, Boolean, Item>, T> confirm) {
+        Status status = latest(scope.id(), scope.version(), scope.sourceRevision());
+        if (expectedJobId != null && (status == null || !expectedJobId.equals(status.id()) || !status.explicitSelection()
+                || ACTIVE.contains(status.status()))) throw new BlockRecognitionRevisionChanged();
+        Set<BlockRecognitionRef> selected = selectedRefs(scope, status);
+        return confirm.apply((target, required) -> {
+            var ref = target.block();
+            var cloud = currentCloudCheck(scope, status, ref, target.fingerprint());
+            // Returning null would let confirmSelected accept the original formula instead.
+            if (cloud != null && cloud.correction() != null)
+                return new Item(ref.page(), ref.blockId(), null, "该公式有云端修正候选，请打开单项核对后确认");
+            Path path = itemPath(scope, ref, "items");
+            StoredItem stored = read(path, StoredItem.class, RESULT_FILE_LIMIT);
+            boolean needsCurrent = selected.contains(ref) || Boolean.TRUE.equals(required);
+            if (stored == null && !needsCurrent && Files.notExists(path)) return null;
+            if (stored == null || stored.item() == null || !scope.sourceRevision().equals(stored.sourceRevision())
+                    || !target.fingerprint().equals(stored.fingerprint()) || stored.item().page() != ref.page()
+                    || !ref.blockId().equals(stored.item().blockId())
+                    || needsCurrent && (status == null || !status.id().equals(stored.jobId()))) {
+                return new Item(ref.page(), ref.blockId(), null, "该内容块缺少当前识别候选，请重新识别后核对");
+            }
+            return stored.item();
+        });
     }
 
     private void run(Job job, List<BlockRecognitionTarget> targets) {
@@ -333,7 +351,7 @@ public class DocumentBlockRecognitionJobs {
         Map<BlockRecognitionTarget, DocumentBlockRecognition.Preview> formulas = new LinkedHashMap<>();
         try (var config = ocrRouting.pinBatch()) {
             if (!begin(job)) return;
-            if ("vision".equals(job.method)) releaseVision = vision.pinRecognitionTarget();
+            if ("vision".equals(job.method)) releaseVision = vision.pinRecognitionTarget(() -> "stopping".equals(job.status));
             for (var target : targets) {
                 if (stopIfRequested(job)) return;
                 Item item = recognize(job, target);
@@ -372,7 +390,7 @@ public class DocumentBlockRecognitionJobs {
                     return;
                 }
                 write(itemPath(job.scope, target.block(), "cloud-checks"),
-                        new StoredCloudCheck(job.id, job.scope.sourceRevision(), target.fingerprint(), check.note()));
+                        new StoredCloudCheck(job.id, job.scope.sourceRevision(), target.fingerprint(), check.note(), check.correction()));
                 synchronized (this) {
                     if (check.matchedLatex() != null) {
                         matched.put(target, check.matchedLatex());
@@ -399,7 +417,9 @@ public class DocumentBlockRecognitionJobs {
         }
     }
 
-    private record FormulaCheck(String matchedLatex, String note, boolean failed) { }
+    private record FormulaCheck(String matchedLatex, String note, boolean failed, DocumentBlockRecognition.Preview correction) {
+        FormulaCheck(String matchedLatex, String note, boolean failed) { this(matchedLatex, note, failed, null); }
+    }
 
     private FormulaCheck compareFormula(Job job, BlockRecognitionTarget target, DocumentFormulaComparison.Pinned comparator) {
         try {
@@ -408,13 +428,19 @@ public class DocumentBlockRecognitionJobs {
             if (evidence.possibleClipping()) {
                 return new FormulaCheck(null, "裁图可能不全，已跳过云端核对，请打开原文。", false);
             }
-            return switch (comparator.compare(evidence.png(), evidence.latex())) {
+            var review = comparator.review(evidence.png(), evidence.latex(), () -> "stopping".equals(job.status));
+            if (review.correction() != null)
+                return new FormulaCheck(null, "云端发现差异，重新识别的公式已通过渲染核对，请查看新结果并确认替换。", false,
+                        review.correction());
+            return switch (review.verdict()) {
                 case MATCHES -> new FormulaCheck(evidence.latex(), "云端对照判定一致，尚未保存确认。", false);
                 case DIFFERENT -> new FormulaCheck(null, "云端对照发现公式有差异，请核对原图。", false);
                 case UNCERTAIN -> new FormulaCheck(null, "云端模型无法确认公式一致，请核对原图。", false);
             };
         } catch (BlockRecognitionRevisionChanged outdated) {
             throw outdated;
+        } catch (DocumentBlockRecognition.AmbiguousCrop held) {
+            return new FormulaCheck(null, held.getMessage(), false);
         } catch (IllegalArgumentException | IllegalStateException unavailable) {
             return new FormulaCheck(null, "云端核对失败，请对照原图或稍后重试。", true);
         }
@@ -565,6 +591,9 @@ public class DocumentBlockRecognitionJobs {
 
     public FileStorageService.SelectedConfirmationResult confirmSelected(Long id, FileStorageService.SelectedConfirmations request) {
         if (request == null) throw new IllegalArgumentException("请选择待核对内容块");
+        if (request.dryRun())
+            return readConfirmationCandidates(scope(id, request.version(), request.sourceRevision()), request.recognitionJobId(),
+                    reader -> files.confirmSelected(id, request, reader));
         return withConfirmationCandidates(id, request.version(), request.sourceRevision(), request.recognitionJobId(),
                 reader -> files.confirmSelected(id, request, reader));
     }

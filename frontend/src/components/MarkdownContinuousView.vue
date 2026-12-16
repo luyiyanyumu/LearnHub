@@ -28,7 +28,8 @@ const track = ref(null)
 let pendingRestore = restorablePosition()
 let restoredPosition = null
 let restoredScrollTop = 0
-let reviewTarget = null
+let locationTarget = null
+let searchRange = null
 let lastReadingPosition = null
 let anchorsBySection = new WeakMap()
 const [openingFirst, openingLast] = openingWindow(pendingRestore)
@@ -164,16 +165,17 @@ async function restoreReadingPosition(scroller) {
   if (!section) return false
   const anchor = position.anchorId && sourcePageAnchors(section).find(item => item.id === position.anchorId)
   const offset = position.anchorId && !anchor ? 0 : position.offset
-  if (reviewTarget && !section.contains(reviewTarget)) {
-    reviewTarget.removeAttribute('data-current-md-location')
-    reviewTarget = null
+  if (locationTarget && !section.contains(locationTarget)) {
+    locationTarget.removeAttribute('data-current-md-location')
+    locationTarget = null
   }
-  const destination = reviewTarget?.getBoundingClientRect().top
+  if (searchRange && !section.contains(searchRange.startContainer)) searchRange = null
+  const destination = searchRange?.getBoundingClientRect().top ?? locationTarget?.getBoundingClientRect().top
     ?? Math.min((anchor?.node ?? section).getBoundingClientRect().top + offset, section.getBoundingClientRect().bottom - 1)
   const distance = destination - viewportTop(scroller)
   if (Math.abs(distance) > 0.5) scroller.scrollTop += distance
   restoredScrollTop = scroller.scrollTop
-  restoredPosition = reviewTarget ? readingPosition(section, viewportTop(scroller)) : { sectionIndex: position.sectionIndex, anchorId: anchor?.id ?? null, offset }
+  restoredPosition = locationTarget || searchRange ? readingPosition(section, viewportTop(scroller)) : { sectionIndex: position.sectionIndex, anchorId: anchor?.id ?? null, offset }
   pendingRestore = null
   return true
 }
@@ -181,10 +183,11 @@ async function restoreReadingPosition(scroller) {
 // The preceding virtual section can grow as its images decode. Keep using the saved
 // source anchor until the reader scrolls; an intermediate layout must never become a bookmark.
 function releaseRestore() {
+  searchRange = null
   pendingRestore = null
   restoredPosition = null
-  reviewTarget?.removeAttribute('data-current-md-location')
-  reviewTarget = null
+  locationTarget?.removeAttribute('data-current-md-location')
+  locationTarget = null
 }
 
 function releaseIfScrolled(scroller) {
@@ -342,10 +345,13 @@ async function jumpToTarget(index, locate, location = null) {
     const { target } = match
     scroller.scrollTop += target.getBoundingClientRect().top - viewportTop(scroller)
     if (match.range) target.setAttribute('tabindex', '-1')
-    target.focus({ preventScroll: true })
-    if (location) {
-      reviewTarget = target
-      reviewTarget.setAttribute('data-current-md-location', '')
+    if (match.kind !== 'search' && !match.outline) target.focus({ preventScroll: true })
+    if (location || match.outline) {
+      locationTarget = target
+      locationTarget.setAttribute('data-current-md-location', '')
+    }
+    if (match.kind === 'search') searchRange = target
+    if (locationTarget || searchRange) {
       restoredScrollTop = scroller.scrollTop
       restoredPosition = readingPosition(section, viewportTop(scroller))
     }
@@ -353,6 +359,50 @@ async function jumpToTarget(index, locate, location = null) {
   }
   schedule()
   return match?.kind || false
+}
+
+function searchSection(index) {
+  const mounted = sectionNode(index)?.querySelector('[data-md-body]')
+  if (mounted) return mounted
+  // Template content is inert; indexing offscreen sections never loads their images.
+  const template = root.value.ownerDocument.createElement('template')
+  template.innerHTML = (rendered.get(index) ?? props.renderSection(index)).html
+  return template.content
+}
+
+function jumpToSearchMatch(index, locateRange) {
+  return jumpToTarget(index, section => {
+    const range = locateRange(section.querySelector('[data-md-body]'))
+    return range && { target: range, kind: 'search' }
+  })
+}
+
+function jumpToOutlineEntry(entry) {
+  return jumpToTarget(entry?.section, section => {
+    // IDs repeat across virtual sections. Keep all lookups local and avoid
+    // interpolating title or bookmark text into a selector.
+    const body = section.querySelector('[data-md-body]')
+    if (entry.anchorId) {
+      const target = [...body.querySelectorAll('h1,h2,h3,h4,h5,h6')].find(node => node.id === entry.anchorId)
+      if (target) return { target, kind: 'heading', outline: true }
+    }
+    if (Number.isInteger(entry.paragraph) && entry.title) {
+      const paragraphs = body.querySelectorAll('p')
+      let target = paragraphs[entry.paragraph]
+      const title = entry.title.replace(/\s+/g, ' ').trim()
+      const matches = node => node?.textContent?.replace(/\s+/g, ' ').trim() === title
+      // The structured renderer can turn unsupported raw HTML into an extra
+      // paragraph. Recover by text only if the title is unique in this section.
+      if (!matches(target)) {
+        const alternatives = [...paragraphs].filter(matches)
+        if (alternatives.length === 1) target = alternatives[0]
+      }
+      if (target) return { target, kind: 'heading', outline: true }
+    }
+    if (!Number.isSafeInteger(entry.page) || entry.page < 1) return null
+    const markers = sourcePageAnchors(section).filter(item => item.id === `source-page-${entry.page}`)
+    return markers.length === 1 && { target: markers[0].node, kind: 'page', outline: true }
+  })
 }
 
 function jumpToSection(index, anchorId) {
@@ -392,7 +442,7 @@ function jumpToReviewBlock(index, location) {
   }, location)
 }
 
-defineExpose({ captureReadingPosition, jumpToSection, jumpToReviewBlock })
+defineExpose({ captureReadingPosition, jumpToSection, jumpToReviewBlock, searchSection, jumpToSearchMatch, jumpToOutlineEntry })
 
 watch([() => props.contentKey, () => props.sectionCount], () => {
   generation++
@@ -448,7 +498,7 @@ onBeforeUnmount(() => {
           <p v-if="row.content.errors?.length || row.content.blockedImages" class="markdown-continuous-warning" data-translation-ignore>
             部分公式或图片需核对，已保留源码和原文入口。<template v-for="error in row.content.errors" :key="error"> {{ error }}</template>
           </p>
-          <div v-html="row.content.html"></div>
+          <div data-md-body v-html="row.content.html"></div>
         </article>
         <div v-else class="markdown-continuous-spacer" :style="{ height: `${row.height}px` }" aria-hidden="true" data-translation-ignore></div>
       </template>

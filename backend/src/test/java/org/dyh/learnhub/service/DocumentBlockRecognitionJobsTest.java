@@ -8,6 +8,8 @@ import org.dyh.learnhub.service.FileStorageService.BlockRecognitionRevisionChang
 import org.dyh.learnhub.service.FileStorageService.BlockRecognitionTarget;
 import org.dyh.learnhub.service.FileStorageService.CloudFormulaReviewEvidence;
 import org.dyh.learnhub.service.FileStorageService.FormulaRecognitionConfirmation;
+import org.dyh.learnhub.service.FileStorageService.SelectedConfirmationResult;
+import org.dyh.learnhub.service.FileStorageService.SelectedConfirmations;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
@@ -47,7 +50,7 @@ class DocumentBlockRecognitionJobsTest {
         vision = mock(DocumentVisionClient.class);
         comparison = mock(DocumentFormulaComparison.class);
         when(ocrRouting.pinBatch()).thenReturn(() -> { });
-        when(vision.pinRecognitionTarget()).thenReturn(() -> { });
+        when(vision.pinRecognitionTarget(any())).thenReturn(() -> { });
         jobs = new DocumentBlockRecognitionJobs(files, ocrRouting, vision, comparison);
     }
 
@@ -124,7 +127,7 @@ class DocumentBlockRecognitionJobsTest {
         var entered = new CountDownLatch(1);
         var allowFinish = new CountDownLatch(1);
         var releasedVision = new CountDownLatch(1);
-        when(vision.pinRecognitionTarget()).thenReturn(releasedVision::countDown);
+        when(vision.pinRecognitionTarget(any())).thenReturn(releasedVision::countDown);
         when(files.planBlockRecognition(FILE, "candidate", SOURCE, REPORT))
                 .thenReturn(new BlockRecognitionPlan(List.of(first, target(2)), 0));
         when(files.recognizeExtractionBlock(eq(FILE), any())).thenAnswer(call -> {
@@ -152,7 +155,7 @@ class DocumentBlockRecognitionJobsTest {
         assertEquals("合成公式", jobs.results(FILE, "candidate", SOURCE, REPORT, visible).getFirst().preview().content());
         verify(files, times(1)).recognizeExtractionBlock(eq(FILE), any());
         verify(files, never()).confirmMatchingBlockFormulas(anyLong(), anyString(), anyString(), anyString(), anyMap());
-        verify(vision, times(1)).pinRecognitionTarget();
+        verify(vision, times(1)).pinRecognitionTarget(any());
     }
 
     @Test void finalizesMatchingFormulasOnceAndKeepsOtherDraftsAcrossTheRevisionChange() throws Exception {
@@ -249,10 +252,10 @@ class DocumentBlockRecognitionJobsTest {
             when(files.cloudFormulaReviewEvidence(FILE, "candidate", SOURCE, REPORT, targets.get(index)))
                     .thenReturn(new CloudFormulaReviewEvidence(crop, sources[index]));
         }
-        when(pinned.compare(crop, "x+1")).thenReturn(DocumentFormulaComparison.Verdict.MATCHES);
-        when(pinned.compare(crop, "y+1")).thenReturn(DocumentFormulaComparison.Verdict.DIFFERENT);
-        when(pinned.compare(crop, "z+1")).thenReturn(DocumentFormulaComparison.Verdict.UNCERTAIN);
-        when(pinned.compare(crop, "k+1")).thenThrow(new IllegalStateException("合成远端失败"));
+        when(pinned.review(eq(crop), eq("x+1"), any())).thenReturn(new DocumentFormulaComparison.Review(DocumentFormulaComparison.Verdict.MATCHES, null));
+        when(pinned.review(eq(crop), eq("y+1"), any())).thenReturn(new DocumentFormulaComparison.Review(DocumentFormulaComparison.Verdict.DIFFERENT, null));
+        when(pinned.review(eq(crop), eq("z+1"), any())).thenReturn(new DocumentFormulaComparison.Review(DocumentFormulaComparison.Verdict.UNCERTAIN, null));
+        when(pinned.review(eq(crop), eq("k+1"), any())).thenThrow(new IllegalStateException("合成远端失败"));
         when(files.confirmCloudReviewedFormulas(FILE, "candidate", SOURCE, REPORT, Map.of(same, "x+1")))
                 .thenReturn(new FormulaRecognitionConfirmation(1, REVIEWED));
 
@@ -280,6 +283,35 @@ class DocumentBlockRecognitionJobsTest {
         assertTrue(items.get(1).error().contains("无法确认"));
         assertTrue(items.get(2).error().contains("核对失败"));
         assertNull(jobs.latest(FILE, "published", SOURCE));
+    }
+
+    @Test void cloudCorrectionsAreVisibleForManualReviewButNeverBecomeBulkConfirmationCandidates() throws Exception {
+        var target = target(1);
+        var visible = List.of(target.block());
+        var crop = new byte[]{1, 2, 3};
+        var corrected = new DocumentBlockRecognition.Preview("a^3", "formula", "vision");
+        when(files.planCloudFormulaReview(FILE, "candidate", SOURCE, REPORT))
+                .thenReturn(new BlockRecognitionPlan(List.of(target), 0));
+        when(files.cloudFormulaReviewEvidence(FILE, "candidate", SOURCE, REPORT, target))
+                .thenReturn(new CloudFormulaReviewEvidence(crop, "a^2"));
+        when(files.blockRecognitionFingerprints(FILE, "candidate", SOURCE, REPORT, visible))
+                .thenReturn(Map.of(target.block(), target.fingerprint()));
+        when(comparison.pin()).thenReturn((png, latex, stopping) ->
+                new DocumentFormulaComparison.Review(DocumentFormulaComparison.Verdict.DIFFERENT, corrected));
+        jobs.startCloudFormulaReview(FILE, "candidate", SOURCE, REPORT);
+        var status = completed("candidate");
+        assertEquals(1, status.held());
+        assertEquals(0, status.confirmed());
+        var item = jobs.results(FILE, "candidate", SOURCE, REPORT, visible).getFirst();
+        assertEquals(corrected, item.preview());
+        assertTrue(item.error().contains("确认替换"));
+        var held = jobs.withConfirmationCandidates(FILE, "candidate", SOURCE, null, read -> read.apply(target, false));
+        assertNull(held.preview());
+        assertTrue(held.error().contains("单项核对"));
+        verify(files, never()).confirmCloudReviewedFormulas(anyLong(), anyString(), anyString(), anyString(), anyMap());
+        when(files.blockRecognitionFingerprints(FILE, "candidate", SOURCE, REPORT, visible))
+                .thenReturn(Map.of(target.block(), "stale"));
+        assertTrue(jobs.results(FILE, "candidate", SOURCE, REPORT, visible).isEmpty());
     }
 
     @Test void cloudReviewRejectsUnavailableCloudRouteBeforePlanningOrSendingImages() {
@@ -321,7 +353,7 @@ class DocumentBlockRecognitionJobsTest {
         var crop = new byte[]{1, 2};
         when(files.cloudFormulaReviewEvidence(FILE, "candidate", SOURCE, REPORT, block))
                 .thenReturn(new CloudFormulaReviewEvidence(crop, "x+1"));
-        when(pinned.compare(crop, "x+1")).thenReturn(DocumentFormulaComparison.Verdict.UNCERTAIN);
+        when(pinned.review(eq(crop), eq("x+1"), any())).thenReturn(new DocumentFormulaComparison.Review(DocumentFormulaComparison.Verdict.UNCERTAIN, null));
 
         var started = jobs.startAutomaticCloudFormulaReview(FILE, "candidate", SOURCE, REPORT);
         var completed = completed("candidate");
@@ -337,7 +369,7 @@ class DocumentBlockRecognitionJobsTest {
         jobs = new DocumentBlockRecognitionJobs(files, ocrRouting, vision, comparison);
 
         assertNull(jobs.startAutomaticCloudFormulaReview(FILE, "candidate", SOURCE, REPORT));
-        verify(pinned, times(1)).compare(crop, "x+1");
+        verify(pinned, times(1)).review(eq(crop), eq("x+1"), any());
     }
 
     @Test void skipsAutomaticReviewWhenTheCloudProfileIsUnavailableOrNoFormulaIsEligible() {
@@ -378,6 +410,38 @@ class DocumentBlockRecognitionJobsTest {
             Thread.sleep(10);
         } while (System.nanoTime() < deadline);
         throw new AssertionError("synthetic job did not finish");
+    }
+
+    @Test void bulkConfirmationDryRunDoesNotBlockSingleRecognitionButSavingStaysExclusive() throws Exception {
+        var blocks = List.of(target(1).block());
+        var dryRun = new SelectedConfirmations("candidate", SOURCE, REPORT, blocks, null, true);
+        var commit = new SelectedConfirmations("candidate", SOURCE, REPORT, blocks, null, false);
+        var preview = new SelectedConfirmationResult("candidate", REPORT, 1, 0, 0, List.of());
+        var saved = new SelectedConfirmationResult("candidate", REVIEWED, 1, 1, 0, List.of());
+        var previewStarted = new CountDownLatch(1);
+        var finishPreview = new CountDownLatch(1);
+        when(files.confirmSelected(eq(FILE), eq(dryRun), any())).thenAnswer(call -> {
+            previewStarted.countDown();
+            assertTrue(finishPreview.await(5, TimeUnit.SECONDS));
+            return preview;
+        });
+        when(files.confirmSelected(eq(FILE), eq(commit), any())).thenReturn(saved);
+
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var pending = executor.submit(() -> jobs.confirmSelected(FILE, dryRun));
+            try {
+                assertTrue(previewStarted.await(5, TimeUnit.SECONDS));
+                try (var recognizing = jobs.beginIndividualReview(FILE)) {
+                    assertFalse(pending.isDone());
+                    assertThrows(IllegalArgumentException.class, () -> jobs.confirmSelected(FILE, commit));
+                    verify(files, never()).confirmSelected(eq(FILE), eq(commit), any());
+                }
+            } finally {
+                finishPreview.countDown();
+            }
+            assertEquals(preview, pending.get(5, TimeUnit.SECONDS));
+        }
+        assertEquals(saved, jobs.confirmSelected(FILE, commit));
     }
 
     @Test void explicitSelectionKeepsFormulaDraftsAndRequiresTheRightJobForEverySelectedRef() throws Exception {

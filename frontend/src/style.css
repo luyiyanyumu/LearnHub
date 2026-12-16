@@ -2,6 +2,7 @@
    笔记预览都渲染 KaTeX 的 DOM，样式只有这一份来源 —— 所以放在全局样式的最前面统一引入。
    @import 必须出现在所有规则之前，故置于文件顶部。 */
 @import 'katex/dist/katex.min.css';
+@import './styles/noteCallout.css';
 
 /* 超长公式横向滚动，不要把正文栏撑宽（块级公式的外壳，见 utils/mathNodes.js） */
 .math-block { overflow-x: auto; overflow-y: hidden; }
@@ -17,43 +18,40 @@
 
 :root {
   /* --- 品牌主色（Element Plus 色阶）--- */
-  --el-color-primary: #0e9f8e;
+  --el-color-primary: var(--app-brand);
   /* EP 内部用它拼 rgba() 做淡色底，不覆盖的话某些半透明背景还会是 EP 默认蓝 */
-  --el-color-primary-rgb: 14, 159, 142;
-  --el-color-primary-light-3: #43b8a6;
-  --el-color-primary-light-5: #71ccbd;
-  --el-color-primary-light-7: #a0ddd2;
-  --el-color-primary-light-8: #bce8e0;
-  --el-color-primary-light-9: #dbf3ef;
-  --el-color-primary-dark-2: #0b7f72;
+  --el-color-primary-rgb: 4, 123, 110;
+  --el-color-primary-light-3: #319789;
+  --el-color-primary-light-5: #6db9ac;
+  --el-color-primary-light-7: #a2d6cc;
+  --el-color-primary-light-8: #bce5dd;
+  --el-color-primary-light-9: var(--app-brand-soft);
+  --el-color-primary-dark-2: var(--app-brand-deep);
 
   /* EP 默认 4px 圆角偏"工具感"，统一提到 8px（输入框/下拉/小按钮） */
   --el-border-radius-base: 8px;
   /* 小圆角档已下线，与 base 合并为 8px（P0 收敛：圆角只保留 8 / 12 / 16） */
   --el-border-radius-small: 8px;
 
-  /* --- 应用语义 token ---
-     2026-09-11 编辑页 UI 重构对齐 Notion/Linear 系：
-     底色更中性（#F7F8FA）、边框浅灰（#E8EAED）、圆角统一 8px */
-  --app-bg: #f7f8fa;          /* 页面底色：中性冷灰白 */
+  /* 画布、内容表面与青绿色交互状态 */
+  --app-bg: #f4f7f7;
   --app-side: #ffffff;        /* 侧栏 */
   --app-card: #ffffff;
-  --app-border: #e8eaed;      /* 常规描边 */
-  --app-border-weak: #eef0f2; /* 更弱的一档：卡片内部分隔线用 */
-  --app-text-1: #1f2d2a;      /* 主文本：带青的近黑，比纯黑柔和 */
-  --app-text-2: #5a6b67;      /* 次级文本 */
-  /* P5：原 #8a9995 对页面底色仅 2.8:1，远低于 AA 正文 4.5:1，现约 4.6:1 */
-  --app-text-3: #66746f;      /* 弱化文本（12px 以下文本请改用 --app-text-2） */
-  --app-brand: #0e9f8e;
-  --app-brand-deep: #0b7f72;
-  --app-brand-soft: #e2f5f1;
-  --app-brand-glow: rgba(14, 159, 142, 0.12);
-  --app-code-bg: #f2f4f5;
+  --app-border: #dfe7e6;
+  --app-border-weak: #eaf0ef;
+  --app-text-1: #182e31;
+  --app-text-2: #455e60;
+  --app-text-3: #607274;
+  --app-brand: #047b6e;
+  --app-brand-deep: #05685e;
+  --app-brand-soft: #e0f4ef;
+  --app-brand-glow: rgba(4, 123, 110, 0.12);
+  --app-code-bg: #eff4f4;
 
   /* --- 设计令牌：字号阶梯（P0）---
      全站字号只取这 6 档，行高按字号反比放大 */
   --font-display: 48px;  --lh-display: 1.15;   /* 首页主标题，每屏一次 */
-  --font-title:   28px;  --lh-title:   1.3;    /* 模块标题 */
+  --font-title:   24px;  --lh-title:   1.35;   /* 模块标题 */
   --font-heading: 20px;  --lh-heading: 1.4;    /* 卡片标题 */
   --font-body:    14px;  --lh-body:    1.75;   /* 正文 */
   --font-code:    13px;  --lh-code:    1.7;    /* 代码块与行内命令 */
@@ -68,8 +66,8 @@
   --space-xl: 32px;
   --space-2xl: 48px;
 
-  /* --- 控件尺寸：常规控件 35px 高，行内操作 32px 高 --- */
-  --control-h: 35px;
+  /* 常规控件与行内操作 */
+  --control-h: 36px;
   --control-h-inline: 32px;
   --control-w: 128px;
   --control-search-w: 320px;
@@ -78,7 +76,7 @@
   color-scheme: light;
 
   /* 分层阴影：两层小阴影叠出"浮起但不夸张"的质感（单层大阴影容易显得廉价） */
-  --shadow-sm: 0 1px 2px rgba(16, 63, 57, 0.04), 0 2px 6px rgba(16, 63, 57, 0.03);
+  --shadow-sm: 0 1px 2px rgb(20 51 48 / 3%), 0 4px 12px -6px rgb(20 51 48 / 6%);
   --shadow-md: 0 2px 4px rgba(16, 63, 57, 0.05), 0 12px 28px -8px rgba(16, 63, 57, 0.14);
   --shadow-lg: 0 4px 12px rgba(16, 63, 57, 0.06), 0 24px 56px -12px rgba(16, 63, 57, 0.2);
 
@@ -98,6 +96,20 @@
 /* 组件按需加载时也沿用应用的默认控件高度。 */
 html:root {
   --el-component-size: var(--control-h);
+  --el-text-color-primary: var(--app-text-1);
+  --el-text-color-regular: var(--app-text-2);
+  --el-text-color-secondary: var(--app-text-3);
+  --el-text-color-placeholder: color-mix(in srgb, var(--app-text-2) 87%, var(--app-card));
+  --el-border-color: color-mix(in srgb, var(--app-border) 87%, var(--app-text-2));
+  --el-border-color-light: var(--app-border);
+  --el-border-color-lighter: var(--app-border-weak);
+  --el-bg-color: var(--app-card);
+  --el-bg-color-page: var(--app-bg);
+  --el-bg-color-overlay: var(--app-card);
+  --el-fill-color-blank: var(--app-card);
+  --el-fill-color-light: var(--app-code-bg);
+  --el-fill-color-lighter: var(--app-bg);
+  --el-mask-color: rgb(11 33 36 / 38%);
 }
 
 html.dark {
@@ -113,23 +125,24 @@ html.dark {
   --el-color-primary-light-9: #0d4b47;
   --el-color-primary-dark-2: #7fe0d3;
 
-  --app-bg: #0e1514;
-  --app-side: #131b1a;
-  --app-card: #182221;
-  --app-border: #273331;
-  --app-border-weak: #1f2a28;
+  --app-bg: #0e171a;
+  --app-side: #121f22;
+  --app-card: #19272b;
+  --app-border: #304044;
+  --app-border-weak: #26373a;
   --app-text-1: #e7eeec;
   --app-text-2: #a2b3af;
   /* P5：原 #667974 对页面底色仅 4.1:1，现约 5.5:1 */
-  --app-text-3: #7c8f8a;
+  --app-text-3: #93aaab;
   --app-brand: #2dd4bf;
   /* 注意：深色下 brand-deep 是"更亮"（#5eead4），与浅色的"更深"语义相反 */
   --app-brand-deep: #5eead4;
-  --app-brand-soft: #12332e;
+  --app-brand-soft: #143e3a;
   --app-brand-glow: rgba(45, 212, 191, 0.14);
   /* P5：原 #0c1110 比页面底色 #0e1514 更深，会形成"洞"效应；
      现落在页面与卡片之间，构成 页面 < 代码块 < 卡片 的正常层级 */
-  --app-code-bg: #101817;
+  --app-code-bg: #132024;
+  --el-mask-color: rgb(0 10 13 / 60%);
   /* 深色模式的层级感靠表面描边而不是阴影（阴影在暗底上几乎不可见，过重会像“浮出黑洞”） */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.28);
@@ -168,21 +181,17 @@ body {
   background: color-mix(in srgb, var(--app-brand) 20%, transparent);
 }
 
-/* Reading selection stays visible against white pages and PDF's transparent text
-   layer. Only change the background: PDF glyphs are already drawn on its canvas. */
+/* Selection and its retained translation source follow the reader theme. */
 .reader-translation-layout .reader-original ::selection {
-  background-color: rgb(255 211 78 / 65%) !important;
-}
-.reader-translation-layout .reader-original .textLayer br::selection {
-  background-color: transparent !important;
+  background-color: color-mix(in srgb, var(--app-brand) 23%, transparent);
 }
 ::highlight(learnhub-reader-selection) {
-  background-color: rgb(255 211 78 / 55%);
+  background-color: color-mix(in srgb, var(--app-brand) 20%, transparent);
 }
 
 /* 键盘可达性：焦点环统一走品牌色（鼠标点击不出现，Tab 才出现） */
 :focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--app-brand) 55%, transparent);
+  outline: 2px solid var(--app-brand);
   outline-offset: 2px;
   border-radius: 4px;
 }
@@ -233,8 +242,7 @@ body {
 .page {
   min-width: 0;
   max-width: 100%;
-  /* 留白节奏：从 18/20 提到 24/28，内容与画布之间有呼吸感 */
-  padding: 24px 28px;
+  padding: 24px clamp(24px, 2vw, 32px) 32px;
   /* ⚠️ fill-mode 必须是 backwards，不能用 both / forwards：
      两者都会让动画结束后**继续应用 transform 的计算值**（即使终值是 none，浏览器也按单位矩阵算），
      而任何非 none 的 transform 都会让元素成为 fixed 后代的**包含块**。
@@ -242,13 +250,13 @@ body {
        1) .page 内的 el-dialog 遮罩被限制在 .page 盒子里 —— 盖不住侧栏与下方空白（只暗上半屏）；
        2) .tb-menu 这类按视口坐标定位的 fixed 菜单整体右移一个侧栏宽度（200px）。
      改成 backwards：入场动画照常播，播完就释放 transform，上面两处恢复按视口定位。 */
-  animation: pageIn var(--dur-slow) var(--ease) backwards;
+  animation: pageIn var(--dur) var(--ease) backwards;
 }
 
 @keyframes pageIn {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -257,12 +265,29 @@ body {
 }
 
 .page-h2 {
-  font-size: 22px;
-  font-weight: 650;
+  font-size: var(--font-title);
+  font-weight: 700;
+  line-height: var(--lh-title);
   letter-spacing: -0.015em;
   margin: 0;
   color: var(--app-text-1);
 }
+
+.page > .head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  margin-bottom: 20px;
+}
+.page > .head .head-sub {
+  margin: 4px 0 0;
+  color: var(--app-text-3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.page > .head > * { min-width: 0; max-width: 100%; }
 
 .toolbar {
   display: flex;
@@ -294,7 +319,9 @@ body {
 }
 
 @media (max-width: 480px) {
-  .page { padding: 12px 8px; }
+  .page { padding: 16px 12px; }
+  .page > .head { margin-bottom: 14px; }
+  .page-h2 { font-size: 21px; }
 }
 
 .tip {
@@ -317,7 +344,7 @@ body {
 .el-card.el-card {
   --el-card-border-color: var(--app-border);
   --el-card-bg-color: var(--app-card);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-sm) !important;
   transition: box-shadow var(--dur) var(--ease), transform var(--dur) var(--ease),
     border-color var(--dur) var(--ease);
@@ -329,10 +356,11 @@ body {
 }
 
 .el-table.el-table {
-  --el-table-header-bg-color: transparent;
+  --el-table-header-bg-color: color-mix(in srgb, var(--app-bg) 78%, var(--app-card));
+  --el-table-bg-color: var(--app-card);
   --el-table-tr-bg-color: var(--app-card);
-  --el-table-row-hover-bg-color: var(--app-brand-soft);
-  --el-table-border-color: var(--app-border);
+  --el-table-row-hover-bg-color: color-mix(in srgb, var(--app-brand-soft) 55%, var(--app-card));
+  --el-table-border-color: var(--app-border-weak);
   --el-table-text-color: var(--app-text-1);
   /* 表头刻意比正文更轻：数据表的"高级感"一半在安静的表头 */
   --el-table-header-text-color: var(--app-text-3);
@@ -341,7 +369,7 @@ body {
 
 .el-table.el-table .el-table__header th .cell {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   letter-spacing: 0.02em;
 }
 
@@ -510,10 +538,26 @@ body {
    设置面板里的「＋ 新建顶级分类」(plain) 和「改名」(link) 就是这么看不见的。 */
 .el-button--primary.el-button--primary:not(.is-plain):not(.is-link):not(.is-text) {
   --el-button-text-color: #ffffff;
+  --el-button-hover-bg-color: var(--app-brand-deep);
+  --el-button-hover-border-color: var(--app-brand-deep);
+  --el-button-hover-text-color: var(--el-button-text-color);
+  --el-button-active-text-color: var(--el-button-text-color);
+  font-weight: 600;
 }
 
 html.dark .el-button--primary:not(.is-plain):not(.is-link):not(.is-text) {
   --el-button-text-color: #06231f; /* 暗色主色偏亮，需深色文字保证对比度 */
+}
+
+.el-button--primary.is-link {
+  --el-button-hover-link-text-color: var(--app-brand-deep);
+}
+html.dark .el-radio-button {
+  --el-radio-button-checked-text-color: #06231f;
+}
+html.dark .el-pagination.is-background .el-pager li.is-active,
+html.dark .el-switch.is-checked .el-switch__inner-wrapper {
+  color: #06231f;
 }
 
 /* md-editor-v3 暗色适配：用语义变量覆盖其 CSS 变量组 */
@@ -1149,34 +1193,6 @@ html.dark .md-editor-preview.md-editor-preview .hljs-deletion {
   color: var(--app-brand-deep);
 }
 
-.md-callout {
-  margin: 12px 0;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: rgba(144, 147, 153, 0.08);
-}
-.md-callout p {
-  margin: 4px 0;
-}
-.md-callout-success {
-  background: rgba(82, 196, 26, 0.08);
-}
-.md-callout-info,
-.md-callout-note {
-  background: rgba(64, 158, 255, 0.08);
-}
-.md-callout-warning,
-.md-callout-attention {
-  background: rgba(230, 162, 60, 0.1);
-}
-.md-callout-danger,
-.md-callout-error {
-  background: rgba(245, 108, 108, 0.08);
-}
-.md-callout-tip {
-  background: rgba(19, 194, 194, 0.08);
-}
-
 /* ============ 下拉菜单图标（通用） ============
    Element Plus 的下拉面板会被 teleport 到 body，scoped 样式够不到，
    因此这里放全局类：菜单项左侧一枚 14px 线性图标，替代彩色 emoji。 */
@@ -1252,7 +1268,7 @@ html.dark .md-editor-preview.md-editor-preview .hljs-deletion {
 
 /* --- P5：深底会放大字重的视觉膨胀，同字重看起来更粗，标题降一档（字号不动）--- */
 html.dark .page-h2 {
-  font-weight: 500;
+  font-weight: 650;
 }
 
 /* --- P5：深色下 1.7px 细描边会被底色"吃掉"，空状态插画加粗一档 --- */
@@ -1302,29 +1318,30 @@ html.theme-switching *::after {
   gap: 6px;
   flex-wrap: wrap;
   padding: 6px 8px;
-  border: 1px solid var(--app-border-weak);
-  border-radius: var(--radius);
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
   background: var(--app-card);
   font-size: 12.5px;
 }
 
 .reader-btn,
 .pdf-btn {
-  border: 1px solid var(--app-border);
-  background: var(--app-bg);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--app-text-2);
   border-radius: 6px;
-  padding: 3px 9px;
-  font-size: 12.5px;
+  padding: 4px 8px;
+  font-family: inherit;
+  font-size: 13px;
   line-height: 1.5;
   cursor: pointer;
-  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: color var(--dur-fast), background-color var(--dur-fast);
 }
 
 .reader-btn:hover:not(:disabled),
 .pdf-btn:hover:not(:disabled) {
   color: var(--app-brand-deep);
-  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
+  background: var(--app-bg);
 }
 
 .reader-btn:disabled,
@@ -1338,7 +1355,8 @@ html.theme-switching *::after {
 .pdf-btn.on {
   background: var(--app-brand-soft);
   color: var(--app-brand-deep);
-  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--app-brand) 15%, transparent);
 }
 
 .reader-select {
@@ -1355,8 +1373,8 @@ html.theme-switching *::after {
 .reader-sep,
 .pdf-sep {
   width: 1px;
-  height: 16px;
-  background: var(--app-border-weak);
+  height: 19px;
+  background: var(--app-border);
 }
 
 .reader-spacer,
@@ -1378,7 +1396,25 @@ html.theme-switching *::after {
    原理：canvas 画像素，这一层叠同样位置的**透明文字**，于是可以选中/复制/搜索。
    关键点：容器要有 --scale-factor（pdf.js 用它算字号与位置，设错就完全选不中），
    span 用 transform 定位、颜色透明、只能看见选区背景。 */
-.pdf-textlayer.textLayer { z-index: 2; }
+/* PDF pages stay white even in dark mode. Multiply the entire selection layer
+   once so black glyphs stay black, including when spans overlap. */
+.pdf-page-box { --pdf-selection: #bcebe2; }
+html[data-skin="firefly"] .pdf-page-box { --pdf-selection: #c8ead5; }
+html[data-skin="mono"] .pdf-page-box { --pdf-selection: #d7dce0; }
+.pdf-textlayer.textLayer { z-index: 2; mix-blend-mode: multiply; }
+.reader-original .pdf-textlayer.textLayer ::selection {
+  background-color: var(--pdf-selection);
+  color: transparent;
+}
+.reader-original .pdf-textlayer.textLayer br::selection,
+.reader-original .pdf-selection.live + .pdf-textlayer.textLayer ::selection {
+  background-color: transparent;
+}
+.pdf-textlayer.textLayer ::highlight(learnhub-original-search),
+.pdf-textlayer.textLayer .md-search-match {
+  background-color: #ffe5a4;
+  color: transparent;
+}
 .pdf-textlayer > span { pointer-events: auto; }
 /* 连续模式：让页与页之间留白，滚动时能分清边界 */
 .pdf-pages.mode-continuous .pdf-page-box + .pdf-page-box {

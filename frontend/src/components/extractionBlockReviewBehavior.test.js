@@ -405,6 +405,26 @@ const syntheticMethods = [
   { value: 'vision', label: '多模态大模型', available: false },
 ]
 
+test('a formula explains cloud review and only discloses extra recognition checks for the vision method', async () => {
+  const { state, props, close } = setup({ type: 'formula', page: 3, latex: 'q+2' }, {
+    originalUrls: ['/api/crop'], recognitionKey: 'synthetic revision', cloudFormulaTarget: '合成视觉模型',
+    recognitionMethods: syntheticMethods.map(method => ({ ...method, available: true })), recognizeBlock: () => null,
+  })
+  try {
+    assert.match(state.cloudFormulaReviewHint, /原文裁图和现有 LaTeX 发给 合成视觉模型.*一致时自动确认.*复杂公式.*渲染图.*最多重试 2 次.*费用.*由你确认/)
+    await state.openRecognition()
+    for (const method of ['ocr', 'deepseek_ocr']) {
+      state.recognitionMethod = method
+      assert.equal(state.formulaRecognitionHint, '')
+    }
+    state.recognitionMethod = 'vision'
+    assert.match(state.formulaRecognitionHint, /仅对复杂公式额外核对.*原文裁图、LaTeX 和渲染图.*同一模型.*最多重试 2 次.*费用.*由你确认/)
+    props.block = { type: 'para', page: 3, cleanText: '合成段落' }
+    await vue.nextTick()
+    assert.equal(state.formulaRecognitionHint, '')
+  } finally { close() }
+})
+
 test('recognizing one crop uses the selected method and waits for explicit confirmation', async () => {
   const calls = []
   const { state, events, image, close } = setup({ type: 'para', page: 3, cleanText: '合成旧识别' }, {

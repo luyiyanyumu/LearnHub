@@ -71,6 +71,7 @@ async function harness(options = {}) {
     } },
     'md-editor-v3': {}, '../composables/useTheme': { isDark: vue.ref(false) }, '../composables/useViewMode': { focusMode: vue.ref(false) },
     '../composables/useNoteTabs.js': { ...tabUtils, ...manager },
+    '../composables/useNoteSelectionToolbar.js': { noteSelectionToolbarVisible: vue.ref(true) },
     '../api': {
       aiApi: options.aiApi || {},
       categoryApi: { tree: options.categoryTree || (async () => []) },
@@ -570,6 +571,43 @@ test('late metadata never mutates disposed editors, and independent note-detail 
     assert.equal(a.state.noteReady, true)
     assert.equal(a.state.form.content, '重试成功的合成正文')
   } finally { await failed.cleanup() }
+})
+
+test('pending formula and image dialogs cannot write after a tab round trip or layout change', async () => {
+  const h = await harness()
+  try {
+    const a = await h.mount({ noteId: 1, noteQuery: {}, tabKey: 'note:1', active: true })
+    const calls = []
+    let released = 0
+    a.state.blockPreviewRef = { captureToolbarTarget: () => ({
+      insertMath(tex, display) { calls.push({ tex, display }); return true },
+      runTool(name) { calls.push(name); return true },
+      restore() { calls.push('restore') }, release() { released++ },
+    }), flushContent() {} }
+    a.state.onToolbarCommand('formula')
+    const formula = a.state.insertion
+    a.props.active = false
+    await flush()
+    a.props.active = true
+    await flush()
+    a.state.onToolbarCommand('image')
+    const image = a.state.insertion
+    await formula.insert({ tex: 'x^2', display: false })
+    assert.equal(a.state.insertion, image)
+    a.state.readingMode = false
+    await flush()
+    await image.insert({ src: 'https://example.org/synthetic.png', alt: 'Synthetic' })
+    assert.deepEqual(calls, [])
+    a.state.readingMode = true
+    await flush()
+    a.state.onToolbarCommand('formula')
+    await a.state.insertion.close(false)
+    a.state.onToolbarCommand('formula')
+    await a.state.insertion.insert({ tex: 'x^2', display: true })
+    assert.deepEqual(calls, ['restore', { tex: 'x^2', display: true }])
+    assert.equal(released, 4)
+    assert.deepEqual(h.writes, [])
+  } finally { await h.cleanup() }
 })
 
 test('the flowchart toolbar targets only the active note and releases its captured editor selection', async () => {

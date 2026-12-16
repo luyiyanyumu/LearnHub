@@ -157,6 +157,7 @@ class DocumentBlockRecognitionFragmentTest {
     private void visionOutput(DocumentStructureClient.Block... blocks) {
         when(vision.recognizePage(eq(CROP), any(Duration.class))).thenReturn(
                 new DocumentStructureClient.Result(1000, 1000, List.of(blocks), List.of()));
+        formulaCropOutput(blocks);
     }
 
     private void formulaCropOutput(DocumentStructureClient.Block... blocks) {
